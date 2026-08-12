@@ -109,7 +109,7 @@ A skill earns its keep when:
 
 A skill does **not** earn its keep when the workflow is one CLI
 command + `--help`, or when it restates CLAUDE.md rules that
-auto-load every session. Of the current 12 in-repo skills (plus a
+auto-load every session. Of the current 13 in-repo skills (plus a
 handful of Claude Code builtins like `simplify`, `loop`, `schedule`),
 ten are the survivors of a 2026-05-19 audit that retired four skills
 for those exact failure modes (see `README.md` "Skill catalog" for
@@ -126,7 +126,7 @@ Skill index (in-repo):
 | Code quality | [`audit`](../.claude/skills/audit/SKILL.md), [`ai-codegen-smell-audit`](../.claude/skills/ai-codegen-smell-audit/SKILL.md) |
 | Git hygiene | [`copyright-scan`](../.claude/skills/copyright-scan/SKILL.md) |
 | Release / CI | [`release-cut`](../.claude/skills/release-cut/SKILL.md), [`release-bundle-audit`](../.claude/skills/release-bundle-audit/SKILL.md), [`ci-failure-triage`](../.claude/skills/ci-failure-triage/SKILL.md) |
-| Voice / TTS | [`voice-pack-finnish`](../.claude/skills/voice-pack-finnish/SKILL.md), [`narrate-texts`](../.claude/skills/narrate-texts/SKILL.md), [`pronunciation-corpus-add`](../.claude/skills/pronunciation-corpus-add/SKILL.md) |
+| Voice / TTS | [`voice-pack-finnish`](../.claude/skills/voice-pack-finnish/SKILL.md), [`narrate-texts`](../.claude/skills/narrate-texts/SKILL.md), [`pronunciation-corpus-add`](../.claude/skills/pronunciation-corpus-add/SKILL.md), [`word-bank`](../.claude/skills/word-bank/SKILL.md) |
 | Multi-session | [`work-session`](../.claude/skills/work-session/SKILL.md), [`worktree-launch`](../.claude/skills/worktree-launch/SKILL.md) |
 | End-user support | [`engine-venv-triage`](../.claude/skills/engine-venv-triage/SKILL.md) |
 
