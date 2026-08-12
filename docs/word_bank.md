@@ -99,13 +99,13 @@ The matcher allows one character of slack so a clipped `yks` still counts as
 `yksi`, but only when the first letter matches. Without that guard `olla`, a
 real Finnish word, is one edit away from `nolla` and would be accepted as it.
 
-## What we learned about the expression presets
+## Why a word on its own cannot be shouted
 
 The script ships twelve presets running from `scream` to `sleepy`. Each is a
 way of writing the word plus a set of generation settings.
 
-**They do not reliably produce the expression they name.** Measured across 22
-Finnish takes covering all twelve:
+The first batch asked for the word on its own and turned the knobs. It did not
+work. Measured across 22 Finnish takes covering all twelve expressions:
 
 | Word | Duration range | Loudness spread | Ordered by intensity? |
 |---|---|---|---|
@@ -117,9 +117,97 @@ of all twelve and `dreamy` came out louder than `excited`. For `yksi` the whole
 range is 5 dB, unordered, which is take-to-take randomness rather than a
 response to the settings.
 
-The honest description is **twelve variants**, not twelve expressions. If a
-project needs a genuinely loud clip and a genuinely quiet one, measure the
-clips and pick, rather than trusting the preset name.
+The reason is not a bad preset table. **Expression lives in the shape of a
+phrase**: where the pitch rises, which word gets stressed, how the ending
+falls away. Half a second holding one word has almost none of that shape to
+work with, so there is nowhere for the delivery to go.
+
+## Carrier sentences
+
+So the word is no longer asked for on its own. Each preset carries a sentence
+written for its expression, in both languages, with the word in it:
+
+| Preset | Finnish carrier |
+|---|---|
+| `scream` | `YKSI! Juokse heti!` |
+| `urgent` | `Kuule, Yksi, meidän täytyy mennä!` |
+| `narrate` | `Ja sitten hän sanoi Yksi, ja kaikki hiljenivät.` |
+| `sleepy` | `yksi... minä nukahdan kohta.` |
+
+The sentence is synthesized, faster-whisper reports where each word starts and
+ends, and the one we want is cut back out. It is the same recogniser pass that
+already had to run to check the take, so this costs nothing new.
+
+**A carrier must not let a neighbour fuse with the word.** `Sano Nolla. Heti.`
+came back as `sanonnolla` and `sanon olla`: Finnish runs the two together into
+something that is also a real word, so there was no boundary left to cut on and
+all four takes failed. `Oliko se Nolla?` failed differently, losing the word's
+initial `n` into the preceding `se`, and the cut clip transcribed as `Orla`.
+Both were rewritten so nothing sits immediately before the word: `Toista: {w}.
+Heti.` and `{w}? Oliko se todella niin?`
+
+Three details make the cut safe:
+
+- **Each end is snapped to the quietest point nearby**, within 50 ms, before
+  anything is padded. In continuous speech there is no silence between two
+  words, so a cut on the reported boundary lands wherever the recogniser
+  guessed; a word boundary is almost always the quietest moment in its
+  neighbourhood even when it is not quiet.
+- **The cut is padded, then trimmed.** 80 ms is kept in front and 140 ms
+  behind, and the ordinary dead-air trim then pulls it back to the speech.
+- **A pad never reaches into the neighbouring word.** It shrinks to half the
+  gap instead. Bleed does not fail loudly: it produces a clip that says two
+  words, which the transcript check throws away after the render is paid for.
+- **A sentence that loses its word is a failed take.** If the word is not in
+  the transcript, there is nothing to cut, and the take is rolled again.
+
+`basic` deliberately keeps no carrier. It is the one clip per word rendered
+exactly as the audiobook runner would render it, which is what the other
+eleven get compared against.
+
+If every carrier take fails for a preset, the run falls back to the bare word
+rather than leaving a hole in the bank, and records `"carrier": false` for
+that clip so the difference is visible rather than assumed.
+
+The uncut sentences are kept under `<lang>/carriers/`. A cut word cannot tell
+you whether the sentence delivered the expression it was written for, and
+rewriting a carrier that did not is how this table gets better.
+
+## Did it work
+
+Both routes, same twelve presets, same words, 48 roots each. **Spread** is the
+loudest kept clip minus the quietest. **Ordered** is the rank correlation
+between the order the presets are written in, loudest first, and the loudness
+that came back: −1.0 would mean the delivery followed the table exactly, 0.0
+that the table predicted nothing.
+
+| Word | Spread, alone | Spread, carrier | Ordered, alone | Ordered, carrier | Held for, alone | Held for, carrier |
+|---|---|---|---|---|---|---|
+| `nolla` | 17.0 LU | 9.6 LU | −0.38 | **−0.57** | 0.45–1.25 s | 0.46–1.00 s |
+| `yksi` | 5.1 LU | 5.0 LU | **+0.29** | **−0.31** | 0.47–0.54 s | **0.47–0.98 s** |
+| `one` | 7.2 LU | **12.1 LU** | −0.18 | **−0.75** | 0.36–0.54 s | 0.36–0.55 s |
+| `zero` | 7.6 LU | **13.1 LU** | −0.60 | −0.41 | 0.48–0.63 s | 0.42–0.68 s |
+
+Three of the four words now track the table, and the average correlation goes
+from −0.22 to −0.51. Read the rest carefully rather than as a win:
+
+- **A bigger spread is not automatically better.** `nolla` alone spanned 17 LU,
+  the widest number in the table, and it was mostly noise: `basic` came out
+  quietest of all twelve and `dreamy` louder than `excited`. The carrier run
+  spans less and means more.
+- **`zero` got worse on ordering** while nearly doubling its range.
+- **`yksi` barely moved on loudness at all.** What moved was how long the word
+  was held, from a 0.07 s range across all twelve expressions to 0.51 s. A
+  loudness meter cannot see the difference between a clipped command and a
+  drawn-out sleepy reading, and that difference is most of what the carriers
+  bought here.
+- **The metric is unfair to two presets.** `command` and `narrate` come out
+  quietest of the twelve, which drags the correlation down, and both are
+  arguably right: a clipped order and a flat narration should be quiet. They
+  sit mid-table because the table is ordered by intensity, not volume.
+
+So: genuinely twelve deliveries now rather than twelve labels, but not twelve
+deliveries that a single number can rank.
 
 Two smaller findings, both worth keeping:
 
@@ -182,6 +270,12 @@ from 0.90 to 0.99, the median shift asked of a clip fell from 8.5 semitones to
 Finnish first, then English, never together. The Finnish path loads a finetune
 into the engine and the two voices cannot share one loaded model, and each
 holds roughly 6 GB of graphics memory.
+
+Carriers are on by default. `--no-carrier` renders each word on its own, which
+is faster and gives twelve clips that sound much more alike. `--no-verify`
+implies it, since cutting the word out needs the recogniser that flag turns
+off; the run says so rather than quietly rendering whole sentences and keeping
+them.
 
 English gets more takes because short English words hit the engine crash more
 often than Finnish ones do.

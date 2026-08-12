@@ -94,12 +94,29 @@ delete root wavs expecting to regenerate them.
 take comes back at whatever pitch the model chose, and every other pitch is
 made downstream by transposing it.
 
-**The expression names are weaker than they look.** They record what the engine
-was asked for, not what it did. Measured over 22 Finnish takes across 12
-requested expressions, loudness spread within one word was 17.0 dB for `nolla`
-and 5.1 dB for `yksi`, and neither ordered by the intensity requested: `basic`
-came out quietest of all for `nolla`, and `dreamy` louder than `excited`. Say
-"twelve variants" rather than "twelve expressions" unless you have listened.
+**A word on its own has no expression to give.** Asking for one word and
+turning the intensity knobs produced a 5.1 dB loudness spread across all twelve
+requested expressions on `yksi`, unordered by the intensity asked for. Prosody
+lives in the shape of a phrase, and half a second of one word has almost none
+of it. So each preset also carries a **sentence** written for that expression
+(`{w}! Juokse heti!`, `Ja sitten hän sanoi {w}, ja kaikki hiljenivät.`), the
+sentence is rendered, and the word is cut back out by its whisper word
+timestamps. `--no-carrier` renders the bare word instead, which is what the
+first batch did.
+
+The run prints the spread, how long the word was held, and a rank correlation
+between the preset order and the loudness that came back. Quote those numbers
+rather than the preset names. Measured over both routes: the average
+correlation went from −0.22 to −0.51, three of four words improved, `zero` got
+worse, and `yksi`'s loudness did not move at all while its duration range went
+from 0.07 s to 0.51 s. A wider spread is not automatically better either:
+`nolla` alone spanned 17 LU with `basic` the quietest of all twelve, which is
+noise wearing a big number.
+
+**Write a carrier so nothing can fuse with the word.** `Sano Nolla.` came back
+as `sanonnolla`, one word with no boundary to cut on, and `Oliko se Nolla?`
+lost the initial `n` into `se` and cut as `Orla`. Both cost every take of that
+preset. Put the word first, or after a colon or comma.
 
 **A trailing comma makes the model keep talking.** `"Nolla,"` was heard as
 `'Ja nolla.'`, `'On nolla.'` and `'Hyvää nolla.'`, and all four takes were
@@ -158,6 +175,11 @@ wrong with the handover and the bank should not be sung from yet.
 ```
 .local/word_bank/roots.json                  every keeper, both languages
 .local/word_bank/<lang>/roots/<word>_<expr>.wav
+.local/word_bank/<lang>/carriers/<word>_<expr>_t<n>.wav   the uncut sentences
 .local/word_bank/<lang>/contact_<word>.mp3   all expressions, in order
 .local/scratch/word_bank_<lang>.log          full run log
 ```
+
+Keep the carriers. A cut word cannot show whether the sentence delivered the
+expression it was written for, and rewriting a carrier that did not is the
+main way this table gets better.
