@@ -279,6 +279,331 @@ def test_a_crashed_take_is_never_selectable():
 
 
 # ---------------------------------------------------------------------------
+# Carrier sentences, and cutting the word back out
+# ---------------------------------------------------------------------------
+
+
+def test_every_carrier_covers_both_languages():
+    """A preset with a Finnish sentence and no English one would silently
+    render English alone and land a flat clip next to eleven shaped ones."""
+    for preset in bwb.PRESETS:
+        if not preset.carriers:
+            continue
+        assert {lang for lang, _ in preset.carriers} == {"fi", "en"}, preset.name
+
+
+def test_every_carrier_holds_exactly_one_word_slot():
+    for preset in bwb.PRESETS:
+        for lang, template in preset.carriers:
+            assert template.count(bwb.CARRIER_SLOT) == 1, (preset.name, lang)
+
+
+def test_the_neutral_anchor_has_no_carrier():
+    """`basic` is the one clip rendered exactly as the audiobook runner would
+    render it, which is what the other eleven are compared against."""
+    basic = next(p for p in bwb.PRESETS if p.name == "basic")
+    assert basic.carriers == ()
+
+
+def test_most_expressions_have_a_carrier():
+    with_carrier = [p for p in bwb.PRESETS if p.carriers]
+    assert len(with_carrier) >= 10
+
+
+def test_carrier_puts_the_word_in_the_presets_own_case():
+    preset = bwb.Preset("t", "upper", "!", 0.5, 0.5, 0.5,
+                        (("fi", "{w}! Juokse heti!"),))
+    assert preset.carrier_for("yksi", "fi") == "YKSI! Juokse heti!"
+
+
+def test_carrier_drops_the_bare_suffix():
+    """The sentence supplies its own punctuation. Keeping the bare form's
+    suffix as well produced "Yksi. , ja kaikki hiljenivät"."""
+    preset = bwb.Preset("t", "title", ".", 0.5, 0.5, 0.5,
+                        (("fi", "Han sanoi {w}, ja kaikki hiljenivat."),))
+    assert preset.carrier_for("yksi", "fi") == (
+        "Han sanoi Yksi, ja kaikki hiljenivat.")
+
+
+def test_carrier_for_an_unlisted_language_is_none():
+    preset = bwb.Preset("t", "title", ".", 0.5, 0.5, 0.5,
+                        (("fi", "{w}!"),))
+    assert preset.carrier_for("yksi", "sv") is None
+
+
+def test_locate_word_finds_the_target_in_a_sentence():
+    spans = [("Kuule,", 0.0, 0.4), ("yksi,", 0.5, 0.9),
+             ("meidän", 1.0, 1.3), ("täytyy", 1.3, 1.6)]
+    assert bwb.locate_word(spans, "yksi") == 1
+
+
+def test_locate_word_accepts_a_digit_reading():
+    """Whisper writes numbers as digits often enough that this is the normal
+    case, not an edge one."""
+    spans = [("Say", 0.0, 0.2), ("1.", 0.3, 0.6), ("Now.", 0.7, 1.0)]
+    assert bwb.locate_word(spans, "one") == 1
+
+
+def test_locate_word_returns_none_when_the_sentence_lost_it():
+    spans = [("Kuule,", 0.0, 0.4), ("meidän", 0.5, 0.9)]
+    assert bwb.locate_word(spans, "yksi") is None
+
+
+def _sentence(sr: int, spans, level=0.5, floor=0.001):
+    """Silence with a burst of tone wherever a word is, so a cut can be
+    judged by what audio it did and did not take."""
+    total = int((max(e for _, _, e in spans) + 0.3) * sr)
+    out = np.full(total, floor, dtype="float32")
+    for _, start, end in spans:
+        lo, hi = int(start * sr), int(end * sr)
+        t = np.arange(hi - lo) / sr
+        out[lo:hi] = (level * np.sin(2 * np.pi * 180 * t)).astype("float32")
+    return out
+
+
+def _rms(samples, sr, lo_s, hi_s):
+    lo, hi = int(lo_s * sr), int(hi_s * sr)
+    if hi <= lo:
+        return 0.0
+    return float(np.sqrt(np.mean(samples[lo:hi].astype("float64") ** 2)))
+
+
+def test_cut_span_keeps_the_whole_word():
+    sr = 24000
+    spans = [("a", 0.0, 0.4), ("yksi", 1.0, 1.6), ("b", 2.2, 2.6)]
+    out = bwb.cut_span(_sentence(sr, spans), sr, spans, 1)
+    # The word is 0.6 s; the cut is longer, because both pads fit in the
+    # silence around it, and never shorter, because that would clip a
+    # phoneme off one end.
+    assert 0.6 <= out.size / sr <= 0.6 + bwb.CARRIER_HEAD_PAD_S \
+        + bwb.CARRIER_TAIL_PAD_S + 2 * bwb.CARRIER_SNAP_S
+    assert _rms(out, sr, 0.05, 0.6) > 0.2, "the word itself is gone"
+
+
+def test_cut_span_leaves_the_neighbours_behind():
+    """Bleed does not fail quietly: it produces a clip that says two words,
+    which the transcript check throws away after the render is paid for."""
+    sr = 24000
+    spans = [("a", 0.70, 0.95), ("yksi", 1.0, 1.6), ("b", 1.65, 1.9)]
+    audio = _sentence(sr, spans)
+    out = bwb.cut_span(audio, sr, spans, 1)
+
+    kept_s = out.size / sr
+    assert kept_s < 0.95, f"cut ran to {kept_s:.2f}s, into a neighbour"
+    # Nothing from either neighbour's tone survives at the edges.
+    assert _rms(out, sr, 0.0, 0.02) < 0.05, "the previous word bled in"
+    assert _rms(out, sr, kept_s - 0.02, kept_s) < 0.05, "the next word bled in"
+
+
+def test_snap_moves_a_cut_point_into_the_dip_between_two_words():
+    """The failure this exists for: whisper put the boundary a little late on
+    "se Nolla", the cut lost the word's n, and the clip transcribed as
+    "Orla"."""
+    sr = 24000
+    loud = np.ones(int(0.20 * sr), dtype="float32")
+    quiet = np.full(int(0.02 * sr), 0.02, dtype="float32")
+    samples = np.concatenate([loud, quiet, loud])
+    dip = 0.20 + 0.01
+
+    snapped = bwb.snap_to_quiet(samples, sr, dip + 0.02, 0.05, 0.025) / sr
+    assert abs(snapped - dip) < 0.012
+
+
+def test_snap_ignores_zero_crossings():
+    """Every waveform's quietest single sample is a zero crossing, which says
+    nothing about where a word starts."""
+    sr = 24000
+    t = np.arange(int(0.3 * sr)) / sr
+    samples = (np.sin(2 * np.pi * 200 * t) * 0.5).astype("float32")
+    samples[int(0.15 * sr):int(0.17 * sr)] *= 0.01
+
+    snapped = bwb.snap_to_quiet(samples, sr, 0.20, 0.06, 0.02) / sr
+    assert 0.145 < snapped < 0.175
+
+
+def test_snap_stays_put_when_there_is_nowhere_to_look():
+    sr = 24000
+    samples = np.ones(10, dtype="float32")
+    assert bwb.snap_to_quiet(samples, sr, 0.0, 0.05, 0.05) == 0
+
+
+def test_cut_span_clamps_to_the_clip():
+    sr = 1000
+    samples = np.arange(1000, dtype="float32")
+    spans = [("yksi", 0.0, 1.0)]
+    out = bwb.cut_span(samples, sr, spans, 0)
+    assert out.size == 1000
+
+
+class _Whisper:
+    """Stand-in for faster-whisper: replays word timings we choose."""
+
+    def __init__(self, spans):
+        self.spans = spans
+
+    def transcribe(self, path, **kwargs):
+        class _Word:
+            def __init__(self, word, start, end):
+                self.word, self.start, self.end = word, start, end
+
+        class _Seg:
+            def __init__(self, spans):
+                self.words = [_Word(*s) for s in spans]
+                self.text = " ".join(w for w, _, _ in spans)
+
+        return [_Seg(self.spans)], None
+
+
+def test_a_carrier_take_is_the_word_cut_out_of_the_sentence(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("soundfile")
+    engine = _Engine([1.6])
+    preset = next(p for p in bwb.PRESETS if p.name == "scream")
+    whisper = _Whisper([("YKSI!", 0.1, 0.7), ("Juokse", 0.9, 1.3),
+                        ("heti!", 1.35, 1.6)])
+    cutter = bwb.make_cutter(whisper, "yksi", "fi", tmp_path, "yksi_scream")
+
+    takes = bwb.render_takes(engine, None, "yksi", preset, "fi", 1,
+                             bwb.duration_band("yksi"), verbose=False,
+                             carrier=preset.carrier_for("yksi", "fi"),
+                             cutter=cutter)
+
+    assert takes[0]["carrier"] is True
+    assert takes[0]["word_span_s"] == [0.1, 0.7]
+    # The 1.6 s sentence is kept whole; the take is only the word.
+    assert takes[0]["duration_s"] < 1.0
+    assert (tmp_path / "yksi_scream_t0.wav").is_file(), (
+        "the uncut sentence must survive: it is the only way to hear whether "
+        "the carrier produced the expression"
+    )
+
+
+def test_a_carrier_that_loses_the_word_is_a_failed_take(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("soundfile")
+    engine = _Engine([1.6])
+    preset = next(p for p in bwb.PRESETS if p.name == "scream")
+    whisper = _Whisper([("Juokse", 0.9, 1.3), ("heti!", 1.35, 1.6)])
+    cutter = bwb.make_cutter(whisper, "yksi", "fi", tmp_path, "yksi_scream")
+
+    takes = bwb.render_takes(engine, None, "yksi", preset, "fi", 1,
+                             bwb.duration_band("yksi"), verbose=False,
+                             carrier="YKSI! Juokse heti!", cutter=cutter)
+
+    assert takes[0]["samples"] is None
+    assert takes[0]["in_band"] is False
+    assert "word not found" in takes[0]["error"]
+    assert "Juokse" in takes[0]["error"], "the error must quote what was heard"
+
+
+def test_a_bare_take_is_not_marked_as_a_carrier():
+    pytest.importorskip("torch")
+    engine = _Engine([0.5])
+    preset = next(p for p in bwb.PRESETS if p.name == "basic")
+    takes = bwb.render_takes(engine, None, "yksi", preset, "fi", 1,
+                             bwb.duration_band("yksi"), verbose=False)
+    assert takes[0]["carrier"] is False
+    assert takes[0]["word_span_s"] is None
+
+
+# ---------------------------------------------------------------------------
+# Choosing a take
+# ---------------------------------------------------------------------------
+
+
+def test_choose_take_skips_a_take_that_says_the_wrong_word(tmp_path):
+    pytest.importorskip("soundfile")
+
+    class _Heard:
+        def __init__(self, texts):
+            self.texts = list(texts)
+
+        def transcribe(self, path, **kwargs):
+            class _Seg:
+                def __init__(self, text):
+                    self.text = text
+            return [_Seg(self.texts.pop(0))], None
+
+    takes = [
+        {"take": 0, "samples": _tone(24000, 0.4), "in_band": True,
+         "duration_s": 0.4},
+        {"take": 1, "samples": _tone(24000, 0.5), "in_band": True,
+         "duration_s": 0.5},
+    ]
+    chosen = choose = bwb.choose_take(
+        takes, tmp_path / "yksi_basic.wav", "yksi", "fi", 24000,
+        _Heard(["kaksi.", "yksi."]))
+    assert choose is not None and chosen["take"] == 1
+    assert chosen["verified"] is True
+    assert takes[0]["transcript"] == "kaksi."
+
+
+def test_choose_take_returns_none_when_nothing_is_in_band(tmp_path):
+    takes = [{"take": 0, "samples": None, "in_band": False, "duration_s": 0.0}]
+    assert bwb.choose_take(takes, tmp_path / "x.wav", "yksi", "fi", 24000,
+                           None) is None
+
+
+# ---------------------------------------------------------------------------
+# Did the expressions actually differ?
+# ---------------------------------------------------------------------------
+
+
+def _kept(word, pairs):
+    return [{"word": word, "expression": name, "lufs": lufs,
+             "duration_s": 0.5}
+            for name, lufs in pairs]
+
+
+def test_spread_is_the_loudest_minus_the_quietest():
+    rows = expression = bwb.expression_spread(
+        _kept("yksi", [("scream", -12.0), ("basic", -20.0), ("sleepy", -30.0)]))
+    assert expression[0]["spread_lu"] == 18.0
+    assert rows[0]["n"] == 3
+
+
+def test_a_table_that_predicts_the_delivery_scores_near_one():
+    """PRESETS is written loudest first, so a run that follows it should
+    correlate strongly and negatively with loudness."""
+    rows = bwb.expression_spread(
+        _kept("yksi", [("scream", -10.0), ("shout", -14.0),
+                       ("basic", -22.0), ("sleepy", -30.0)]))
+    assert rows[0]["ordered"] < -0.9
+
+
+def test_a_table_that_predicts_nothing_scores_near_zero():
+    rows = bwb.expression_spread(
+        _kept("yksi", [("scream", -20.0), ("shout", -21.0),
+                       ("basic", -20.5), ("sleepy", -20.2)]))
+    assert abs(rows[0]["ordered"]) < 0.6
+
+
+def test_unmeasurable_clips_are_left_out_rather_than_counted_as_zero():
+    rows = bwb.expression_spread([
+        {"word": "yksi", "expression": "scream", "lufs": -10.0,
+         "duration_s": 0.5},
+        {"word": "yksi", "expression": "basic", "lufs": None,
+         "duration_s": 0.5},
+        {"word": "yksi", "expression": "sleepy", "lufs": -30.0,
+         "duration_s": 0.5},
+    ])
+    assert rows[0]["n"] == 2
+
+
+def test_how_long_the_word_was_held_is_reported_too():
+    """A loudness meter cannot tell a sleepy reading from an urgent one at
+    the same level; how long the word was held can."""
+    rows = bwb.expression_spread([
+        {"word": "yksi", "expression": "scream", "lufs": -10.0,
+         "duration_s": 0.46},
+        {"word": "yksi", "expression": "sleepy", "lufs": -30.0,
+         "duration_s": 0.98},
+    ])
+    assert rows[0]["shortest_s"] == 0.46
+    assert rows[0]["longest_s"] == 0.98
+
+
+# ---------------------------------------------------------------------------
 # The engine self-heal
 # ---------------------------------------------------------------------------
 

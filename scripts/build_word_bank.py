@@ -97,6 +97,25 @@ MAX_S_PER_SYLLABLE = 0.55
 REPETITION_PENALTY = 1.5
 
 
+# A carrier sentence's own punctuation, so the template decides how the word
+# is delivered. `{w}` is replaced by the word in the preset's case and
+# nothing else.
+CARRIER_SLOT = "{w}"
+
+# How much audio to keep either side of the word span whisper reports. Its
+# boundaries run a little late on an onset and a little short on a final
+# consonant, so the cut is padded wide and `trim_and_fade` pulls it back to
+# where the speech actually is. Both pads shrink to half the gap when a
+# neighbouring word is closer than this, so the cut cannot eat into one.
+CARRIER_HEAD_PAD_S = 0.08
+CARRIER_TAIL_PAD_S = 0.14
+
+# How far either side of a reported boundary to look for the quietest point
+# to cut on. Wide enough to cover the recogniser being a syllable out, short
+# enough that it cannot walk into the middle of a neighbouring word.
+CARRIER_SNAP_S = 0.05
+
+
 @dataclass(frozen=True)
 class Preset:
     """One expression: a way of writing the word, plus generation knobs.
@@ -104,6 +123,13 @@ class Preset:
     Punctuation and case carry as much of the expression as the numeric
     knobs do, which is why the text form is part of the preset rather than
     something the caller supplies.
+
+    `carriers` is the same expression written as a sentence, per language.
+    An isolated word has almost no prosody to carry an expression: measured
+    over the first batch, twelve requested expressions produced a loudness
+    spread of 5.1 dB on one word, unordered by the intensity asked for. A
+    word inside a sentence has a role, and the model delivers it. The word is
+    then cut back out by its whisper timestamps.
     """
 
     name: str
@@ -112,15 +138,25 @@ class Preset:
     exaggeration: float
     cfg_weight: float
     temperature: float
+    carriers: tuple[tuple[str, str], ...] = ()   # (language, template)
+
+    def body_for(self, word: str) -> str:
+        if self.case == "upper":
+            return word.upper()
+        if self.case == "title":
+            return word[:1].upper() + word[1:]
+        return word.lower()
 
     def text_for(self, word: str) -> str:
-        if self.case == "upper":
-            body = word.upper()
-        elif self.case == "title":
-            body = word[:1].upper() + word[1:]
-        else:
-            body = word.lower()
-        return body + self.suffix
+        """The word alone, as this preset writes it."""
+        return self.body_for(word) + self.suffix
+
+    def carrier_for(self, word: str, language: str) -> str | None:
+        """The word inside this preset's sentence, or None if it has none."""
+        for lang, template in self.carriers:
+            if lang == language:
+                return template.replace(CARRIER_SLOT, self.body_for(word))
+        return None
 
 
 # Ordered loudest/most extreme first, calmest last. `basic` is the measured
@@ -133,26 +169,76 @@ class Preset:
 # calm end of this table is compressed and `sleepy` may land close to `soft`.
 # Treat the numbers as a starting point to revise after hearing a batch, not
 # as measured constants like the duration band in the audiobook runner.
+#
+# Each preset also carries the same expression as a sentence, in both
+# languages. Where the word sits in the sentence is part of the expression:
+# first with an exclamation for the loud end, mid-sentence and unstressed for
+# `narrate`, trailing into an ellipsis for the calm end. `basic` deliberately
+# has no carrier, so there is always one clip per word rendered exactly as
+# the audiobook runner would render it, to compare the rest against.
 PRESETS: tuple[Preset, ...] = (
-    Preset("scream",  "upper", "!!!", 1.60, 0.20, 0.90),
-    Preset("shout",   "upper", "!",   1.30, 0.25, 0.80),
-    Preset("urgent",  "title", "!",   1.00, 0.30, 0.70),
-    Preset("excited", "title", "!",   0.90, 0.35, 0.75),
-    Preset("command", "title", ".",   0.80, 0.50, 0.60),
-    Preset("bright",  "title", "!",   0.70, 0.45, 0.60),
+    Preset("scream",  "upper", "!!!", 1.60, 0.20, 0.90, (
+        ("fi", "{w}! Juokse heti!"),
+        ("en", "{w}! Run, right now!"),
+    )),
+    Preset("shout",   "upper", "!",   1.30, 0.25, 0.80, (
+        ("fi", "{w}! Kuuletko sinä minua?"),
+        ("en", "{w}! Can you hear me?"),
+    )),
+    Preset("urgent",  "title", "!",   1.00, 0.30, 0.70, (
+        ("fi", "Kuule, {w}, meidän täytyy mennä!"),
+        ("en", "Listen, {w}, we have to go!"),
+    )),
+    Preset("excited", "title", "!",   0.90, 0.35, 0.75, (
+        ("fi", "{w}! Tämä on aivan mahtavaa!"),
+        ("en", "{w}! This is absolutely brilliant!"),
+    )),
+    # "Sano Nolla" ran together into "sanonnolla" and the word could not be
+    # cut out of its own sentence. A carrier must not put the target where a
+    # neighbour can fuse with it, so the word that precedes it ends in a
+    # vowel the target does not start with, and a colon buys a small pause.
+    Preset("command", "title", ".",   0.80, 0.50, 0.60, (
+        ("fi", "Toista: {w}. Heti."),
+        ("en", "Repeat: {w}. Now."),
+    )),
+    Preset("bright",  "title", "!",   0.70, 0.45, 0.60, (
+        ("fi", "{w}! Kiva nähdä sinua taas."),
+        ("en", "{w}! Lovely to see you again."),
+    )),
     Preset("basic",   "title", ".",   0.50, 0.30, 0.50),
     # A full stop rather than a comma. A trailing comma on a single isolated
     # word reads as an unfinished phrase and the model obliges: every take of
     # "Nolla," was heard as a continuation ("Ja nolla.", "On nolla.",
-    # "Hyvää nolla.") and all four were rejected.
-    Preset("narrate", "title", ".",   0.45, 0.40, 0.50),
-    Preset("asking",  "title", "?",   0.60, 0.35, 0.60),
-    Preset("soft",    "lower", ".",   0.35, 0.50, 0.45),
-    Preset("dreamy",  "lower", "...", 0.30, 0.60, 0.40),
-    # `dreamy` and `sleepy` share a text form on purpose: a literal "…" is
-    # one token Chatterbox has no verified handling for, and the two presets
-    # are already separated by every generation knob.
-    Preset("sleepy",  "lower", "...", 0.20, 0.70, 0.35),
+    # "Hyvää nolla.") and all four were rejected. Inside a carrier the same
+    # comma is fine, because the sentence says where it is going.
+    Preset("narrate", "title", ".",   0.45, 0.40, 0.50, (
+        ("fi", "Ja sitten hän sanoi {w}, ja kaikki hiljenivät."),
+        ("en", "And then somebody said {w}, and the room went quiet."),
+    )),
+    # The word leads, so nothing can fuse into its onset: "Oliko se Nolla?"
+    # cut as "Orla" and "Korva", the initial n lost into the preceding "se".
+    # A question mark straight after the word is also where the rising
+    # intonation this preset exists for actually lands.
+    Preset("asking",  "title", "?",   0.60, 0.35, 0.60, (
+        ("fi", "{w}? Oliko se todella niin?"),
+        ("en", "{w}? Was it really that?"),
+    )),
+    Preset("soft",    "lower", ".",   0.35, 0.50, 0.45, (
+        ("fi", "{w}... anna minun levätä hetki."),
+        ("en", "{w}... let me rest for a moment."),
+    )),
+    Preset("dreamy",  "lower", "...", 0.30, 0.60, 0.40, (
+        ("fi", "{w}... kaikki tuntuu niin kaukaiselta."),
+        ("en", "{w}... everything feels so far away."),
+    )),
+    # `dreamy` and `sleepy` share a bare text form on purpose: a literal "…"
+    # is one token Chatterbox has no verified handling for, and the two
+    # presets are already separated by every generation knob. Their carriers
+    # differ, which is most of what separates them now.
+    Preset("sleepy",  "lower", "...", 0.20, 0.70, 0.35, (
+        ("fi", "{w}... minä nukahdan kohta."),
+        ("en", "{w}... I am falling asleep."),
+    )),
 )
 
 
@@ -345,9 +431,15 @@ def _to_mono_numpy(wav):
 
 
 def render_takes(engine, ref_wav, word: str, preset: Preset, language: str,
-                 takes: int, band: tuple[float, float], verbose: bool) -> list[dict]:
-    """Roll `takes` attempts and return every one, measured and trimmed."""
-    text = preset.text_for(word)
+                 takes: int, band: tuple[float, float], verbose: bool,
+                 carrier: str | None = None, cutter=None) -> list[dict]:
+    """Roll `takes` attempts and return every one, measured and trimmed.
+
+    With a carrier, what the engine is asked for is a whole sentence and what
+    comes back as a take is the one word cut out of it. A render whose word
+    cannot be found in its own sentence is a failed take like any other.
+    """
+    text = carrier or preset.text_for(word)
     lo, hi = band
     out = []
     for i in range(takes):
@@ -378,13 +470,31 @@ def render_takes(engine, ref_wav, word: str, preset: Preset, language: str,
                 print(f"      take {i}: engine error, {type(exc).__name__}",
                       flush=True)
             continue
-        samples = trim_and_fade(_to_mono_numpy(wav), engine.sr)
+        raw = _to_mono_numpy(wav)
+        span = None
+        if cutter is not None:
+            raw, span, heard = cutter(raw, engine.sr, i)
+            if raw is None:
+                out.append({
+                    "take": i, "samples": None, "text": text, "in_band": False,
+                    "duration_s": 0.0, "peak_dbfs": None, "lufs": None,
+                    "render_s": round(time.time() - t0, 2),
+                    "error": f"word not found in carrier, heard {heard!r}",
+                })
+                if verbose:
+                    print(f"      take {i}: carrier lost the word, "
+                          f"heard {heard!r}", flush=True)
+                continue
+
+        samples = trim_and_fade(raw, engine.sr)
         info = measure(samples, engine.sr)
         in_band = lo <= info["duration_s"] <= hi
         out.append({
             "take": i,
             "samples": samples,
             "text": text,
+            "carrier": carrier is not None,
+            "word_span_s": span,
             "in_band": in_band,
             "render_s": round(time.time() - t0, 2),
             **info,
@@ -489,6 +599,154 @@ def transcribe(model, path: Path, language: str) -> str:
     return " ".join(seg.text.strip() for seg in segments).strip()
 
 
+def word_spans(model, path: Path, language: str) -> list[tuple[str, float, float]]:
+    """(token, start, end) for every word in a clip, in order.
+
+    The same recogniser and the same pass that verifies a take, asked for its
+    word timings as well. Nothing else here needs a second model.
+    """
+    segments, _ = model.transcribe(str(path), language=language, beam_size=5,
+                                   temperature=0.0, word_timestamps=True)
+    out: list[tuple[str, float, float]] = []
+    for seg in segments:
+        for w in (getattr(seg, "words", None) or []):
+            out.append((w.word.strip(), float(w.start), float(w.end)))
+    return out
+
+
+def locate_word(spans, expected: str) -> int | None:
+    """Which span is the word we asked for. None if the sentence lost it.
+
+    Matched with the same rule that decides whether a finished clip says its
+    own word, so a token cannot be good enough to cut on and then not good
+    enough to keep.
+    """
+    for i, (token, _, _) in enumerate(spans):
+        if transcript_matches(expected, token):
+            return i
+    return None
+
+
+def snap_to_quiet(samples, sr: int, at_s: float, back_s: float,
+                  forward_s: float) -> int:
+    """Move a cut point to the quietest moment near it, and return a sample.
+
+    In continuous speech there is no silence between two words, so a cut on
+    a reported boundary lands wherever the recogniser guessed. Guessing late
+    on `se Nolla` cost the word its `n`, and the clip then transcribed as
+    "Orla". A word boundary is nearly always the quietest point in its
+    neighbourhood even when it is not quiet, so the boundary is searched for
+    in the audio rather than trusted from the transcript.
+    """
+    import numpy as np
+
+    lo = max(0, int((at_s - back_s) * sr))
+    hi = min(samples.size, int((at_s + forward_s) * sr) + 1)
+    if hi - lo < 2:
+        return max(0, min(samples.size, int(at_s * sr)))
+
+    window = np.abs(samples[lo:hi])
+    frame = max(1, int(0.004 * sr))
+    margin = 0
+    if window.size >= frame * 4:
+        # Smooth first: the quietest single sample is a zero crossing, which
+        # every waveform has everywhere and which says nothing about words.
+        kernel = np.ones(frame, dtype="float32") / frame
+        window = np.convolve(window, kernel, mode="same")
+        # ...and then ignore the smoothed edges. Convolution pads with zeros,
+        # so both ends of the window read quieter than they are, and the
+        # search would otherwise land on whichever edge it started from.
+        margin = frame // 2 + 1
+        window = window[margin:window.size - margin]
+    return lo + margin + int(np.argmin(window))
+
+
+def cut_span(samples, sr: int, spans, index: int):
+    """The word at `index`, padded, without reaching into its neighbours.
+
+    Whisper's boundaries are approximate, so each end is first snapped to the
+    quietest point nearby and then padded, and `trim_and_fade` pulls the
+    padding back to the speech afterwards. A pad that would cross into the
+    neighbouring word is halved into the gap instead: bleed from the next
+    word does not fail quietly, it produces a clip that says two words.
+    """
+    _, start, end = spans[index]
+    prev_end = spans[index - 1][2] if index > 0 else None
+    next_start = spans[index + 1][1] if index + 1 < len(spans) else None
+
+    # Search backwards further than forwards at the start, and the other way
+    # at the end: losing a phoneme is the failure seen in practice, and
+    # keeping a few extra milliseconds of quiet costs nothing.
+    start = snap_to_quiet(samples, sr, start, CARRIER_SNAP_S,
+                          CARRIER_SNAP_S / 2.0) / sr
+    end = snap_to_quiet(samples, sr, end, CARRIER_SNAP_S / 2.0,
+                        CARRIER_SNAP_S) / sr
+
+    head = CARRIER_HEAD_PAD_S
+    tail = CARRIER_TAIL_PAD_S
+    if prev_end is not None:
+        head = min(head, max(0.0, (start - prev_end) / 2.0))
+    if next_start is not None:
+        tail = min(tail, max(0.0, (next_start - end) / 2.0))
+
+    lo = max(0, int((start - head) * sr))
+    hi = min(samples.size, int((end + tail) * sr) + 1)
+    if hi <= lo:
+        return samples[0:0]
+    return samples[lo:hi].copy()
+
+
+def choose_take(takes: list[dict], target: Path, word: str, language: str,
+                sr: int, whisper) -> dict | None:
+    """The first take that clears the band and says its own word, written out.
+
+    In-band takes first, shortest first inside that group: a clean short take
+    is a better sample than a clean long one, less to trim and a tighter
+    trigger.
+    """
+    ordered = sorted(takes, key=lambda t: (not t["in_band"], t["duration_s"]))
+    for cand in ordered:
+        if not cand["in_band"]:
+            continue
+        write_wav(target, cand["samples"], sr)
+        if whisper is None:
+            cand["transcript"] = None
+            cand["verified"] = False
+            return cand
+        text = transcribe(whisper, target, language)
+        cand["transcript"] = text
+        if transcript_matches(word, text):
+            cand["verified"] = True
+            return cand
+        print(f"      rejected take {cand['take']}: heard {text!r}", flush=True)
+    return None
+
+
+def make_cutter(whisper, word: str, language: str, carrier_dir: Path,
+                stem: str):
+    """A callable that turns one carrier render into one word.
+
+    The uncut sentence is kept. It is the only way to hear whether the
+    carrier actually produced the expression it was written for, which is the
+    thing this whole route exists to fix, and a cut word cannot show it.
+    """
+
+    def cut(samples, sr: int, take: int):
+        path = carrier_dir / f"{stem}_t{take}.wav"
+        write_wav(path, samples, sr)
+        spans = word_spans(whisper, path, language)
+        index = locate_word(spans, word)
+        heard = " ".join(t for t, _, _ in spans)
+        if index is None:
+            return None, None, heard
+        piece = cut_span(samples, sr, spans, index)
+        if piece.size == 0:
+            return None, None, heard
+        return piece, [round(spans[index][1], 3), round(spans[index][2], 3)], heard
+
+    return cut
+
+
 # --------------------------------------------------------------------------
 # manifest
 # --------------------------------------------------------------------------
@@ -555,6 +813,78 @@ def build_contact_sheet(out_mp3: Path, clips: list[tuple[str, Path]],
 
 
 # --------------------------------------------------------------------------
+# did the expressions actually differ?
+# --------------------------------------------------------------------------
+
+
+def _spearman(order: list[int], values: list[float]) -> float | None:
+    """Rank correlation, without pulling in scipy for eleven numbers."""
+    n = len(order)
+    if n < 3 or len(values) != n:
+        return None
+
+    def rank(xs):
+        pairs = sorted(range(n), key=lambda i: xs[i])
+        out = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and xs[pairs[j + 1]] == xs[pairs[i]]:
+                j += 1
+            shared = (i + j) / 2.0
+            for k in range(i, j + 1):
+                out[pairs[k]] = shared
+            i = j + 1
+        return out
+
+    a, b = rank([float(x) for x in order]), rank(values)
+    mean_a, mean_b = sum(a) / n, sum(b) / n
+    num = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b))
+    den = (sum((x - mean_a) ** 2 for x in a) *
+           sum((y - mean_b) ** 2 for y in b)) ** 0.5
+    return None if den == 0 else num / den
+
+
+def expression_spread(kept: list[dict]) -> list[dict]:
+    """Per word: how far apart the twelve expressions actually landed.
+
+    The preset table makes a measurable claim, so it gets measured rather
+    than described. `spread` is the loudest kept clip minus the quietest, in
+    LU. `ordered` is the rank correlation between the order the presets are
+    written in, loudest first, and the loudness that came back: 1.0 would
+    mean the delivery followed the table exactly, 0.0 that the table
+    predicted nothing.
+    """
+    names = [p.name for p in PRESETS]
+    by_word: dict[str, list[dict]] = {}
+    for row in kept:
+        if row.get("lufs") is not None:
+            by_word.setdefault(row["word"], []).append(row)
+
+    out = []
+    for word, rows in sorted(by_word.items()):
+        rows.sort(key=lambda r: names.index(r["expression"]))
+        lufs = [r["lufs"] for r in rows]
+        seconds = [r["duration_s"] for r in rows]
+        out.append({
+            "word": word,
+            "n": len(rows),
+            "quietest": min(lufs),
+            "loudest": max(lufs),
+            "spread_lu": round(max(lufs) - min(lufs), 1),
+            "ordered": _spearman([names.index(r["expression"]) for r in rows],
+                                 lufs),
+            # How long the word was held is the other half of a delivery, and
+            # it is the half a loudness meter cannot see: a sleepy reading and
+            # an urgent one can sit at the same level and still be nothing
+            # alike.
+            "shortest_s": round(min(seconds), 2),
+            "longest_s": round(max(seconds), 2),
+        })
+    return out
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -587,6 +917,11 @@ def parse_args(argv=None):
     p.add_argument("--no-verify", action="store_true",
                    help="skip the transcript check. The bank is then "
                         "unverified; say so wherever you report the result.")
+    p.add_argument("--no-carrier", action="store_true",
+                   help="render each word alone instead of inside its "
+                        "preset's sentence. Faster, and the expressions come "
+                        "out much closer together; this is what produced a "
+                        "5.1 dB spread across all twelve on one word.")
     p.add_argument("--no-contact-sheet", action="store_true")
     p.add_argument("--keep-rejects", action="store_true",
                    help="also write discarded takes, for debugging presets")
@@ -626,10 +961,18 @@ def main(argv=None) -> int:
         lo, hi = duration_band(w)
         print(f"[plan]   {w}: {count_syllables(w)} syllable(s), "
               f"accept {lo:.2f}s..{hi:.2f}s", flush=True)
+    use_carriers = not args.no_carrier and not args.no_verify
+    if args.no_verify and not args.no_carrier:
+        # Cutting the word out needs the recogniser that --no-verify turns
+        # off. Falling back silently would render a whole batch of sentences
+        # and keep them whole.
+        print("[plan] --no-verify: carriers need word timings from the "
+              "recogniser, so every word is rendered alone", flush=True)
     if args.dry_run:
         for w in words:
             for p in presets:
-                print(f"  {w}_{p.name}: {p.text_for(w)!r} "
+                spoken = (use_carriers and p.carrier_for(w, lang)) or p.text_for(w)
+                print(f"  {w}_{p.name}: {spoken!r} "
                       f"ex={p.exaggeration} cfg={p.cfg_weight} "
                       f"temp={p.temperature}")
         return 0
@@ -658,46 +1001,43 @@ def main(argv=None) -> int:
         for word in words:
             band = duration_band(word)
             for preset in presets:
-                print(f"[render] {word} / {preset.name} "
-                      f"({preset.text_for(word)!r})", flush=True)
-                takes = render_takes(engine, ref_wav, word, preset, lang,
-                                     args.takes, band, verbose=True)
-
-                # In-band takes first, shortest first inside that group. A
-                # clean short take is a better sample than a clean long one:
-                # less to trim, tighter trigger.
-                ordered = sorted(
-                    takes,
-                    key=lambda t: (not t["in_band"], t["duration_s"]),
-                )
+                carrier = preset.carrier_for(word, lang) if use_carriers else None
+                stem = f"{word}_{preset.name}"
+                target = roots_dir / f"{stem}.wav"
 
                 chosen = None
-                for cand in ordered:
-                    if not cand["in_band"]:
-                        continue
-                    tmp_path = roots_dir / f"{word}_{preset.name}.wav"
-                    write_wav(tmp_path, cand["samples"], engine.sr)
-                    if whisper is None:
-                        cand["transcript"] = None
-                        cand["verified"] = False
-                        chosen = cand
+                takes: list[dict] = []
+                # The carrier first, the word on its own only if every
+                # carrier take failed. A preset missing from the bank is
+                # worse than one whose expression came out weaker than the
+                # sentence asked for.
+                for spoken in ([carrier, None] if carrier else [None]):
+                    text = spoken or preset.text_for(word)
+                    print(f"[render] {word} / {preset.name} ({text!r})",
+                          flush=True)
+                    cutter = None
+                    if spoken:
+                        cutter = make_cutter(whisper, word, lang,
+                                             out_root / lang / "carriers", stem)
+                    round_takes = render_takes(
+                        engine, ref_wav, word, preset, lang, args.takes, band,
+                        verbose=True, carrier=spoken, cutter=cutter)
+                    takes.extend(round_takes)
+                    chosen = choose_take(round_takes, target, word, lang,
+                                         engine.sr, whisper)
+                    if chosen is not None:
                         break
-                    text = transcribe(whisper, tmp_path, lang)
-                    cand["transcript"] = text
-                    if transcript_matches(word, text):
-                        cand["verified"] = True
-                        chosen = cand
-                        break
-                    print(f"      rejected take {cand['take']}: "
-                          f"heard {text!r}", flush=True)
+                    if spoken:
+                        print(f"[retry] {word}/{preset.name}: no take survived "
+                              f"the carrier, rendering the word alone",
+                              flush=True)
 
                 if chosen is None:
-                    target = roots_dir / f"{word}_{preset.name}.wav"
                     if target.exists():
                         target.unlink()
                     errors = sum(1 for t in takes if t.get("error"))
                     reason = (f"{lang}/{word}/{preset.name}: no take passed "
-                              f"({args.takes} rolled"
+                              f"({len(takes)} rolled"
                               + (f", {errors} engine error(s)" if errors else "")
                               + ")")
                     failures.append(reason)
@@ -718,6 +1058,11 @@ def main(argv=None) -> int:
                     "lufs": chosen["lufs"],
                     "transcript": chosen.get("transcript"),
                     "verified": chosen.get("verified", False),
+                    # Whether this clip was cut out of a sentence or spoken on
+                    # its own. Two clips in the same bank can differ this way,
+                    # because a carrier that keeps failing falls back.
+                    "carrier": bool(chosen.get("carrier")),
+                    "word_span_s": chosen.get("word_span_s"),
                     "params": {
                         "exaggeration": preset.exaggeration,
                         "cfg_weight": preset.cfg_weight,
@@ -778,6 +1123,19 @@ def main(argv=None) -> int:
     else:
         verified = sum(1 for r in kept if r["verified"])
         print(f"[done] transcript-verified: {verified}/{len(kept)}", flush=True)
+    if use_carriers:
+        cut = sum(1 for r in kept if r.get("carrier"))
+        print(f"[done] cut out of a carrier sentence: {cut}/{len(kept)}; "
+              f"the rest were rendered alone", flush=True)
+    # The claim the preset table makes, measured. A correlation near zero
+    # means the names are labels rather than deliveries, whatever they say.
+    for row in expression_spread(kept):
+        order = "n/a" if row["ordered"] is None else f"{row['ordered']:+.2f}"
+        print(f"[done] {row['word']}: {row['n']} expressions span "
+              f"{row['spread_lu']} LU "
+              f"({row['quietest']:.1f} to {row['loudest']:.1f}) and "
+              f"{row['shortest_s']:.2f}s to {row['longest_s']:.2f}s, "
+              f"ordered as written {order}", flush=True)
     for f in failures:
         print(f"[done] missing: {f}", flush=True)
     return 1 if failures else 0
