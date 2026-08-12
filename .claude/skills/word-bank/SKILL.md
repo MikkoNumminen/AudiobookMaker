@@ -145,6 +145,14 @@ work:
 anything named in that project's `BANKS`. A generated clip and a hand-named one
 look identical in a folder, and only one of them can be made again.
 
+**Do not let the ladder's pitches be measured.** `tts_bank` writes a
+`pitch.json` beside the clips and `build_bank` reads it. A rung is its root
+moved by a known interval, so its pitch is arithmetic; measuring it instead put
+208 of 1200 clips more than a semitone out, the worst by 19, and a wrong pitch
+there is not noise, it is the word landing on the wrong note. If a build
+reports pitches measured rather than taken from `pitch.json`, something is
+wrong with the handover and the bank should not be sung from yet.
+
 ## Output layout
 
 ```

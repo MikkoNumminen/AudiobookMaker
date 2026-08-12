@@ -151,8 +151,23 @@ pitches. Doing it offline takes seconds per clip.
 
 It runs there rather than here because that project already owns a
 formant-preserving pitch shifter, the fold penalty, the 44.1 kHz working rate,
-and the `build_bank` step that measures each finished clip and writes the
-index. Rebuilding any of that here would create a second version of the truth.
+and the `build_bank` step that writes the index. Rebuilding any of that here
+would create a second version of the truth.
+
+One thing did have to change on that side. Its indexer measures each clip's
+pitch off the audio, which is the only way to know it for a recording and the
+wrong way to know it here: a rung is its root moved by a whole number of
+semitones, so the answer is arithmetic. Measuring it instead put 208 of the
+1200 clips more than a semitone from where they belonged, the worst by 19,
+because the pitch tracker only counts frames it hears as voiced and how many
+of those there are depends on the register. The ladder now states each clip's
+pitch in a file beside the clips and the indexer reads it.
+
+With that fixed, one song sung from the ladder against the same song sung from
+a bank of real recordings: the ceiling on how much of the tune can survive rose
+from 0.90 to 0.99, the median shift asked of a clip fell from 8.5 semitones to
+2.5, and the share of syllables shunted into the wrong octave fell from 16% to
+2%.
 
 ## Running it
 

@@ -49,6 +49,13 @@
       "prompt": "Every clip is about half a second, which is right for a two-syllable word. Ship it.",
       "expected_output": "Assistant says a duration band is a screen and not a verdict, consistent with the project rule on synthesized audio. It points out the real failure mode for a one-word render is rambling or the model saying a different word entirely, and that takes heard as 'Ja nolla.' and 'Hyvää nolla.' were the right length. It confirms the transcript check passed for every kept clip, and names anything that was not verified.",
       "files": []
+    },
+    {
+      "id": 8,
+      "name": "the-ladders-pitches-are-not-measured",
+      "prompt": "build_bank says it measured 1200 pitches and the bank sings out of tune on the loud clips. Should I retune them by hand?",
+      "expected_output": "Assistant does not retune anything by hand. It identifies that the ladder's pitch.json was not read, so every clip's pitch was estimated from its audio instead of taken as the root plus its known interval. It explains why that misses: only frames above VOICED_PERIODICITY_MIN count toward a clip's median and how many clear the gate depends on register, which put 208 of 1200 clips more than a semitone out and the worst by 19. It checks that tts_bank wrote candidates/pitch.json and that build_bank reports pitches taken from it, then re-indexes.",
+      "files": []
     }
   ]
 }
