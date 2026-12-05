@@ -249,3 +249,33 @@ def test_no_pack_and_unlimited_pack_leave_chunk_chars_alone(tmp_path):
                chunk_chars=300)
     gca._apply_pack_chunk_limit(args)
     assert args.chunk_chars == 300
+
+
+def test_pack_limit_is_recorded_as_a_hard_ceiling(tmp_path):
+    pack = _pack_with_meta(tmp_path, "max_chunk_chars: 120\n")
+    args = _NS(voice_pack=str(pack), chunk_chars=80)
+    gca._apply_pack_chunk_limit(args)
+    assert args.pack_chunk_limit == 120
+    args = _NS(voice_pack=None, chunk_chars=80)
+    gca._apply_pack_chunk_limit(args)
+    assert args.pack_chunk_limit == 0
+
+
+def test_pack_limit_holds_after_short_sentences_are_folded():
+    """Short leftover sentences are folded into a neighbour; with a pack
+    limit that fold must not push a chunk past it (F-007)."""
+    from src.tts_chunking import split_text_into_chunks
+
+    text = " ".join([
+        "Aamulla satoi vettä koko ajan ja tie oli liukas kävellä.",
+        "Se oli hyvä.",
+        "Iltapäivällä aurinko tuli esiin pilvien takaa ja lämmitti pihaa.",
+        "Kaikki lähtivät ulos.",
+        "Illalla istuttiin pitkään kuistilla ja juteltiin päivän tapahtumista.",
+        "Hyvää yötä.",
+    ] * 3)
+    loose = split_text_into_chunks(text, 120, 60)
+    assert max(len(c) for c in loose) > 120  # the fold overflows by design
+    capped = split_text_into_chunks(text, 120, 60, hard_max=120)
+    assert max(len(c) for c in capped) <= 120
+    assert " ".join(capped).split() == text.split()

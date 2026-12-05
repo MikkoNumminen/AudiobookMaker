@@ -42,7 +42,8 @@ _ABBREVIATIONS = {
 
 
 def split_text_into_chunks(
-    text: str, max_chars: int = MAX_CHUNK_CHARS, min_chars: int = 0
+    text: str, max_chars: int = MAX_CHUNK_CHARS, min_chars: int = 0,
+    hard_max: int = 0,
 ) -> list[str]:
     """Split text into chunks, each at most max_chars characters.
 
@@ -60,6 +61,9 @@ def split_text_into_chunks(
             for 10+ seconds on a 7-char input). Off by default so the online
             engines (which chunk at 3000 chars and never see fragments this
             small) are unaffected; the Chatterbox runner opts in.
+        hard_max: If > 0, folding never makes a chunk longer than this. A
+            voice pack's declared limit is a ceiling, not a target: a LoRA
+            pack can end an over-long chunk in garbled sound.
 
     Returns:
         List of text chunks.
@@ -97,11 +101,12 @@ def split_text_into_chunks(
     if current.strip():
         chunks.append(current.strip())
 
-    return _merge_short_chunks([c for c in chunks if c], max_chars, min_chars)
+    return _merge_short_chunks([c for c in chunks if c], max_chars, min_chars,
+                               hard_max)
 
 
 def _merge_short_chunks(
-    chunks: list[str], max_chars: int, min_chars: int
+    chunks: list[str], max_chars: int, min_chars: int, hard_max: int = 0
 ) -> list[str]:
     """Fold sub-``min_chars`` chunks into a neighbor.
 
@@ -113,10 +118,13 @@ def _merge_short_chunks(
     overflow past ``max_chars`` (a 230-char chunk reads fine; a 7-char one does
     not). A short chunk is only left standalone if folding it would exceed the
     overflow ceiling — rare, and the synth-side band guard catches the rest.
+    ``hard_max`` (when > 0) caps that ceiling.
     """
     if min_chars <= 0 or len(chunks) <= 1:
         return chunks
     ceiling = max_chars + min_chars
+    if hard_max > 0:
+        ceiling = min(ceiling, hard_max)
     out: list[str] = []
     for ch in chunks:
         if (
@@ -410,6 +418,7 @@ def split_blocks_into_chunks(
     blocks: list[tuple[str, bool]],
     max_chars: int = MAX_CHUNK_CHARS,
     min_chars: int = 0,
+    hard_max: int = 0,
 ) -> tuple[list[str], set[int]]:
     """Chunk pre-classified blocks. Returns ``(chunks, heading_indices)``.
 
@@ -437,7 +446,8 @@ def split_blocks_into_chunks(
         # Re-joined with the blank line so the sentence splitter still sees
         # the paragraph structure inside this run of blocks.
         joined = "\n\n".join(pending)
-        chunks.extend(split_text_into_chunks(joined, max_chars, min_chars))
+        chunks.extend(split_text_into_chunks(joined, max_chars, min_chars,
+                                             hard_max))
         pending.clear()
 
     for text, is_heading in blocks:

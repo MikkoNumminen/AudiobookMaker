@@ -384,12 +384,13 @@ def test_explicit_chunk_limit_wins_and_zero_disables(tmp_path: Path) -> None:
         assert _packed_meta(result)["max_chunk_chars"] == limit
 
 
-def test_negative_chunk_limit_is_refused_before_anything_is_written(
+def test_out_of_range_chunk_limit_is_refused_before_anything_is_written(
     tmp_path: Path,
 ) -> None:
     kwargs = _common_kwargs(tmp_path, tier="full_lora", with_adapter=True)
-    with pytest.raises(ValueError, match="max_chunk_chars"):
-        voice_pack_package.package(**kwargs, max_chunk_chars=-1)
+    for bad in (-1, 1, 59):
+        with pytest.raises(ValueError, match="max_chunk_chars"):
+            voice_pack_package.package(**kwargs, max_chunk_chars=bad)
     assert not (tmp_path / "out").exists()
 
 

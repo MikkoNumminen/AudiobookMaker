@@ -543,3 +543,9 @@ def test_meta_max_chunk_chars_roundtrips() -> None:
     meta = VoicePackMeta.from_dict(_meta_data(max_chunk_chars=120))
     assert meta.max_chunk_chars == 120
     assert VoicePackMeta.from_dict(meta.to_dict()) == meta
+
+
+def test_meta_unreadable_max_chunk_chars_means_no_limit() -> None:
+    for bad in ("lots", "-5", [1]):
+        assert VoicePackMeta.from_dict(
+            _meta_data(max_chunk_chars=bad)).max_chunk_chars == 0

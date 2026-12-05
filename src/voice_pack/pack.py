@@ -44,6 +44,18 @@ class VoicePackError(Exception):
     """Raised by load/install helpers when a voice pack is malformed."""
 
 
+def _non_negative_int(value: Any) -> int:
+    """``value`` as an int >= 0; anything unreadable counts as 0 (no limit).
+
+    Matches how the runner reads the same key, so a hand-edited value can
+    never make the app refuse a pack the runner would happily use.
+    """
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 @dataclass
 class VoicePackMeta:
     """Structured view of a voice pack's ``meta.yaml`` file."""
@@ -90,7 +102,7 @@ class VoicePackMeta:
             format_version=int(data.get("format_version", VOICE_PACK_FORMAT_VERSION)),
             created_at=str(data.get("created_at", "")),
             notes=str(data.get("notes", "")),
-            max_chunk_chars=int(data.get("max_chunk_chars") or 0),
+            max_chunk_chars=_non_negative_int(data.get("max_chunk_chars")),
         )
 
 

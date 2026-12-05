@@ -557,7 +557,7 @@ def _select_chapters(book, only: set[int] | None):
 
 
 def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
-                            language: str = "fi"):
+                            language: str = "fi", hard_max: int = 0):
     """Normalize + chunk a chapter's content.
 
     Returns ``(chunks, heading_indices)`` — NOT a bare list. Callers that
@@ -609,6 +609,7 @@ def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
         list(zip(norm_blocks, flags)),
         max_chars=chunk_chars,
         min_chars=CHUNK_MIN_CHARS,
+        hard_max=hard_max,
     )
     if chunks_cap and chunks_cap > 0:
         chunks = chunks[:chunks_cap]
@@ -671,7 +672,9 @@ def _dry_run(args) -> int:
     for pos, ch in selected:
         chunks, _ = _prepare_chapter_chunks(ch, args.chunk_chars,
                                             args.chunks_per_chapter,
-                                            language=args.language)
+                                            language=args.language,
+                                            hard_max=getattr(
+                                                args, "pack_chunk_limit", 0))
         total_chars += len(ch.content)
         total_chunks += len(chunks)
         title_preview = ch.title[:60] if ch.title else f"chapter {ch.index}"
@@ -1095,10 +1098,18 @@ def _voice_pack_max_chunk_chars(voice_pack_dir: Path) -> int:
 
 
 def _apply_pack_chunk_limit(args) -> None:
-    """Lower ``args.chunk_chars`` to the voice pack's declared limit."""
+    """Apply the voice pack's declared chunk limit to ``args``.
+
+    Sets ``args.pack_chunk_limit`` (0 = none), which chunking uses as a hard
+    ceiling, and lowers ``args.chunk_chars`` to it. The ceiling matters on
+    its own: short leftover sentences are normally folded into a neighbour
+    even past ``--chunk-chars``.
+    """
+    args.pack_chunk_limit = 0
     if not getattr(args, "voice_pack", None):
         return
     limit = _voice_pack_max_chunk_chars(Path(args.voice_pack))
+    args.pack_chunk_limit = limit
     if limit and args.chunk_chars > limit:
         print(
             f"[voice-pack] pack says at most {limit} characters per chunk; "
@@ -2650,6 +2661,7 @@ def _run() -> int:
         chunks, heading_indices = _prepare_chapter_chunks(
             ch, args.chunk_chars, args.chunks_per_chapter,
             language=args.language,
+            hard_max=getattr(args, "pack_chunk_limit", 0),
         )
         if not chunks:
             continue

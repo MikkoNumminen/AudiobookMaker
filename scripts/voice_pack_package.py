@@ -79,18 +79,23 @@ def _utc_now_iso() -> str:
 # LoRA packs can end a two-sentence chunk in garbled sound while one
 # sentence per chunk ends cleanly (docs/FINDINGS.md F-007).
 DEFAULT_LORA_MAX_CHUNK_CHARS = 120
+# The runner folds pieces shorter than this into a neighbour (a tiny input
+# makes the engine ramble), so a smaller limit could never be kept.
+MIN_MAX_CHUNK_CHARS = 60
 
 
 def default_max_chunk_chars(tier: str, requested: int | None) -> int:
     """Return the chunk limit to record: the requested one, else the tier's.
 
     ``None`` means "not given": LoRA tiers get
-    :data:`DEFAULT_LORA_MAX_CHUNK_CHARS`, few-shot packs no limit. A
-    negative value is refused.
+    :data:`DEFAULT_LORA_MAX_CHUNK_CHARS`, few-shot packs no limit. Values
+    between 0 and :data:`MIN_MAX_CHUNK_CHARS` are refused.
     """
     if requested is not None:
-        if requested < 0:
-            raise ValueError("max_chunk_chars must be 0 (no limit) or more")
+        if requested != 0 and requested < MIN_MAX_CHUNK_CHARS:
+            raise ValueError(
+                f"max_chunk_chars must be 0 (no limit) or at least "
+                f"{MIN_MAX_CHUNK_CHARS}")
         return requested
     return DEFAULT_LORA_MAX_CHUNK_CHARS if tier in ("full_lora", "reduced_lora") else 0
 
@@ -186,7 +191,7 @@ def package(
     ValueError
         If ``tier`` is not one of :data:`VALID_TIERS`, if the tier-specific
         asset is missing (``adapter_path`` for LoRA tiers; ``reference_path``
-        for ``few_shot``), or if ``max_chunk_chars`` is negative.
+        for ``few_shot``), or if ``max_chunk_chars`` is out of range.
     FileNotFoundError
         If any supplied input file does not exist.
     FileExistsError
@@ -371,7 +376,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "longest text chunk the pack should say in one generation; the "
             "runner splits text at or below it. Default: "
             f"{DEFAULT_LORA_MAX_CHUNK_CHARS} for LoRA tiers, no limit for "
-            "few_shot. 0 means no limit."
+            f"few_shot. 0 means no limit; otherwise at least "
+            f"{MIN_MAX_CHUNK_CHARS}."
         ),
     )
     parser.add_argument("--notes", default="", help="free-form notes")
