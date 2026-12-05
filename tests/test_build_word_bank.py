@@ -969,6 +969,32 @@ def test_a_dead_render_thread_stops_the_run_instead_of_hanging(tmp_path):
                      lambda job: None, pipelined=True)
 
 
+def test_the_renderer_stays_at_most_two_rounds_ahead(tmp_path):
+    """A slow recogniser must not let a whole bank's raw audio pile up."""
+    pytest.importorskip("soundfile")
+    import time as _time
+
+    engine = _ReplayEngine()
+    preset = next(p for p in bwb.PRESETS if p.name == "basic")
+    jobs = [bwb.Job(index=k, word="yksi", preset=preset, carrier=None,
+                    band=(0.0, 99.0), target=tmp_path / f"yksi_{k}.wav",
+                    stem=f"yksi_{k}") for k in range(10)]
+    rendered_by_first_done = []
+
+    def on_done(job):
+        if not rendered_by_first_done:
+            _time.sleep(0.5)   # long enough for an unbounded renderer to finish
+            with engine.lock:
+                rendered_by_first_done.append(sum(engine.seen.values()))
+
+    n_takes = 2
+    bwb.run_jobs(jobs, engine, None, "fi", n_takes, None, tmp_path, on_done,
+                 pipelined=True)
+    # One round consumed, two queued, one rendered and waiting for room.
+    assert rendered_by_first_done[0] <= 4 * n_takes
+    assert sum(engine.seen.values()) == 10 * n_takes
+
+
 # ---------------------------------------------------------------------------
 # Manifest merging
 # ---------------------------------------------------------------------------

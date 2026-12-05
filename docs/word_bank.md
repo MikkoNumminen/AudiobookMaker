@@ -297,7 +297,9 @@ same samples. That was checked by replaying one finished run's saved carrier
 sentences through both modes. Two things change: a word that needs its bare
 fallback round gets it at the end of the queue instead of straight away, and
 the log lines of the two halves interleave. `--serial` brings back the old
-order.
+order. The card renders about three times faster than the recogniser checks,
+so it is held at most two rounds ahead; otherwise a large bank's raw audio
+would pile up in memory waiting to be cut.
 
 `roots.json` is rewritten after every root, so a run that dies halfway leaves a
 manifest describing what it kept, and an existing manifest in a foreign format

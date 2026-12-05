@@ -787,13 +787,6 @@ class Job:
     chosen: dict | None = None
 
 
-class _RendererDied:
-    """Put on the result queue when the render thread fails outside a take."""
-
-    def __init__(self, exc: BaseException):
-        self.exc = exc
-
-
 def run_jobs(jobs: list[Job], engine, ref_wav, language: str, n_takes: int,
              whisper, carrier_dir: Path, on_done, *, pipelined: bool) -> None:
     """Render every job, choose its take, and call ``on_done(job)`` once each.
@@ -855,9 +848,23 @@ def run_jobs(jobs: list[Job], engine, ref_wav, language: str, n_takes: int,
     import queue
     import threading
 
-    results: "queue.Queue" = queue.Queue()
+    # The renderer outpaces the recogniser about three to one, so an unbounded
+    # queue would hold most of a large bank's raw audio at once. Two rounds of
+    # lead keep the GPU fed and the memory flat.
+    results: "queue.Queue" = queue.Queue(maxsize=2 * n_takes)
     ready = threading.Condition()
     stop = threading.Event()
+    died: list[BaseException] = []
+
+    def hand_over(item) -> bool:
+        """Queue a take, waiting for room. False if the run stopped first."""
+        while not stop.is_set():
+            try:
+                results.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def render_loop():
         try:
@@ -878,9 +885,12 @@ def run_jobs(jobs: list[Job], engine, ref_wav, language: str, n_takes: int,
                                                    job.preset, language), None
                     except Exception as exc:
                         raw, error = None, exc
-                    results.put((job, spoken, text, i, t0, raw, error))
+                    if not hand_over((job, spoken, text, i, t0, raw, error)):
+                        return
         except BaseException as exc:  # never leave the consumer waiting
-            results.put(_RendererDied(exc))
+            # Recorded aside rather than queued: a full queue must not be
+            # able to swallow the news that nothing more is coming.
+            died.append(exc)
 
     renderer = threading.Thread(target=render_loop, name="word-bank-render",
                                 daemon=True)
@@ -893,9 +903,10 @@ def run_jobs(jobs: list[Job], engine, ref_wav, language: str, n_takes: int,
             try:
                 item = results.get(timeout=0.5)
             except queue.Empty:
+                # Takes it queued before dying are still finished first.
+                if died:
+                    raise RuntimeError("the render thread died") from died[0]
                 continue
-            if isinstance(item, _RendererDied):
-                raise RuntimeError("the render thread died") from item.exc
             job, spoken, text, i, t0, raw, error = item
             key = (job.index, spoken is not None)
             take = finish_take(raw, error, i, t0, text, engine.sr, job.band,
