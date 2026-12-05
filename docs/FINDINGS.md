@@ -41,7 +41,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-008 | open | synthesis | Single takes with a LoRA pack sometimes drop words |
 | F-009 | open | verification | Whisper writes dialect in standard Finnish |
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
-| F-011 | open | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
+| F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
 
 ## Entries
 
@@ -165,7 +165,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-011: Synthesis scripts do not take the one-heavy-ML-process lock
 
-- **Status:** open.
+- **Status:** fixed. The runner waits for the lock before loading the
+  engine (PR #218); `build_word_bank.py` takes it and refuses a second
+  run (PR #217, on `feat/word-bank-generator`, not yet in master).
 - **Found:** 2026-12-05.
 - **What:** `src/process_lock.single_ml_subprocess_lock` is taken by
   `voice_pack_analyze.py` and `voice_pack_train.py` only. Neither
