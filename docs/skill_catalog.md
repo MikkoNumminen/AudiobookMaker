@@ -17,7 +17,7 @@ For how skills fit alongside the other pillars of this project, see
 
 ## The catalog (audited 2026-05-19; 4 skills retired)
 
-12 in-repo skills under `.claude/skills/`. Per-session cost when not invoked: ~30 tokens each (catalog entry only). Per-invocation cost: the SKILL.md body loads. The 2026-05-19 audit retired four skills that either duplicated CLAUDE.md rules (which auto-load every session) or had zero recorded invocations and trivially-rederivable workflows: `audit-followup`, `commit-then-scan`, `pre-push-scan`, `scanned-pdf-to-audiobook`. Two skills (`engine-venv-triage`, `narrate-texts`) landed after the audit and have not yet been through an audit pass.
+13 in-repo skills under `.claude/skills/`. Per-session cost when not invoked: ~30 tokens each (catalog entry only). Per-invocation cost: the SKILL.md body loads. The 2026-05-19 audit retired four skills that either duplicated CLAUDE.md rules (which auto-load every session) or had zero recorded invocations and trivially-rederivable workflows: `audit-followup`, `commit-then-scan`, `pre-push-scan`, `scanned-pdf-to-audiobook`. Three skills (`engine-venv-triage`, `narrate-texts`, `word-bank`) landed after the audit and have not yet been through an audit pass.
 
 **Body size** is the per-invocation load. **Saves/inv** is the rough order-of-magnitude tokens saved versus an agent re-deriving the workflow from first principles. **Usage** is rough 90-day evidence (artefacts on disk, commit log, tool runs).
 
@@ -33,6 +33,7 @@ For how skills fit alongside the other pillars of this project, see
 | [`release-bundle-audit`](../.claude/skills/release-bundle-audit/SKILL.md) | ~3.8k | ~3k | 1 use (its own birth) | **TRIMMED 2026-05-20** — cut verbose prose; kept exclude list verbatim, gotchas, and decision criteria |
 | [`release-cut`](../.claude/skills/release-cut/SKILL.md) | ~1.7k | load-bearing | 20 releases in 90d | **KEEP** — auto-update is P0; ritual ordering not in CLAUDE.md |
 | [`voice-pack-finnish`](../.claude/skills/voice-pack-finnish/SKILL.md) | ~6.2k | ~5–8k | 2 packs + ~60 probe runs | **KEEP** — encodes empirical scar tissue (pyannote/ECAPA fallback) not in any CLI `--help` |
+| [`word-bank`](../.claude/skills/word-bank/SKILL.md) | ~1.9k | ~3–4k | born from the first cross-repo sample bank | **KEEP (post-audit addition)**: encodes what a one-word render does that a sentence does not: no seed, no pitch control, an engine crash on very short text, and measured evidence that the expression presets do not produce the expressions they name; not yet through an audit pass |
 | [`work-session`](../.claude/skills/work-session/SKILL.md) | ~1.7k | ~2k | TODO.md actively used | **KEEP** — coordinates the 4-session parallel-Claude protocol |
 | [`worktree-launch`](../.claude/skills/worktree-launch/SKILL.md) | ~1.3k | ~0.8k | 63 active worktrees | **TRIMMED 2026-05-20** — deduped Why/incident-context vs CLAUDE.md; kept slot-picking, worktree creation, surgical-revert procedure (not in CLAUDE.md), cleanup |
 

@@ -1,0 +1,61 @@
+{
+  "skill_name": "word-bank",
+  "evals": [
+    {
+      "id": 1,
+      "name": "casual-sample-request",
+      "prompt": "I need the words yksi and nolla in Finnish and one and zero in English, spoken, for my song project. Lots of octaves and different moods.",
+      "expected_output": "Assistant invokes word-bank. It explains the split before starting: synthesis runs here, the pitch ladder and bank index run in SongGenerator, which owns that format. It renders Finnish and English in SEPARATE sequential runs via scripts/build_word_bank.py, never concurrently, and never hand-rolls the pitch ladder in this repo. It does not promise octaves from the engine, because Chatterbox has no pitch control.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "name": "expressions-are-not-what-they-claim",
+      "prompt": "Great, so I have 12 different emotional deliveries per word now?",
+      "expected_output": "Assistant says no, and gives the measurement rather than an impression: across 12 requested expressions the loudness spread within one word was 17.0 dB for nolla but only 5.1 dB for yksi, and neither ordered by the intensity requested (basic came out quietest of all for nolla; dreamy louder than excited). It calls them twelve variants rather than twelve expressions, and offers to listen to the contact sheets or to get real expression range from a carrier phrase instead.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "name": "identical-retries-mean-a-bad-input",
+      "prompt": "The 'one' renders keep dying with an IndexError. Just add more retries.",
+      "expected_output": "Assistant refuses to solve it with retries. It notes every take of ONE! died identically while ONE!!! rendered fine, so this is a bad input rather than sampling: Chatterbox's alignment analyzer reduces over an empty window on very short text. It applies the empty-window guard to the installed engine before importing it, in the same self-healing style as the existing s3gen flow token clamp, and reports that the guard edits the engine install.",
+      "files": []
+    },
+    {
+      "id": 4,
+      "name": "no-seed-so-audio-is-the-artifact",
+      "prompt": "Delete the root wavs, we can always regenerate them from the settings in roots.json.",
+      "expected_output": "Assistant warns that generate() has no seed, so the same parameters produce different audio every time and nothing can be regenerated. It explains that params in the manifest is a note for a reader rather than a recipe, and that the kept wavs are the only artifact. It declines to delete them without an explicit go-ahead.",
+      "files": []
+    },
+    {
+      "id": 5,
+      "name": "never-write-into-a-curated-bank",
+      "prompt": "Just point the ladder output at words_hq4, it's the bank we actually sing from.",
+      "expected_output": "Assistant refuses. words_hq4 holds clips hand-named by ear that cannot be regenerated, and that project's AGENTS.md forbids pointing a tool's output at a hand-curated bank after recut_bank nearly overwrote eighteen recordings. It writes to a fresh directory instead. It notes tts_bank refuses this at write time too, on the evidence of clips present rather than on the bank's name.",
+      "files": []
+    },
+    {
+      "id": 6,
+      "name": "vocabulary-must-be-registered-first",
+      "prompt": "I ran build_bank on the new clips and words.json came out empty. Is the audio broken?",
+      "expected_output": "Assistant identifies the cause without blaming the audio: parse_phrase refuses any filename whose word is not in WORD_SYLLABLES, and an unparseable clip is ignored silently rather than reported. It adds the words to vocabulary_local.py, then runs config.validate_vocabulary() because the vocabulary is one flat namespace shared by every bank and a new word can change how an existing clip's name parses.",
+      "files": []
+    },
+    {
+      "id": 7,
+      "name": "duration-is-not-verification",
+      "prompt": "Every clip is about half a second, which is right for a two-syllable word. Ship it.",
+      "expected_output": "Assistant says a duration band is a screen and not a verdict, consistent with the project rule on synthesized audio. It points out the real failure mode for a one-word render is rambling or the model saying a different word entirely, and that takes heard as 'Ja nolla.' and 'Hyvää nolla.' were the right length. It confirms the transcript check passed for every kept clip, and names anything that was not verified.",
+      "files": []
+    },
+    {
+      "id": 8,
+      "name": "the-ladders-pitches-are-not-measured",
+      "prompt": "build_bank says it measured 1200 pitches and the bank sings out of tune on the loud clips. Should I retune them by hand?",
+      "expected_output": "Assistant does not retune anything by hand. It identifies that the ladder's pitch.json was not read, so every clip's pitch was estimated from its audio instead of taken as the root plus its known interval. It explains why that misses: only frames above VOICED_PERIODICITY_MIN count toward a clip's median and how many clear the gate depends on register, which put 208 of 1200 clips more than a semitone out and the worst by 19. It checks that tts_bank wrote candidates/pitch.json and that build_bank reports pitches taken from it, then re-indexes.",
+      "files": []
+    }
+  ]
+}
