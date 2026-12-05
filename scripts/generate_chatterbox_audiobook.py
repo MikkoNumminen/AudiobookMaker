@@ -931,6 +931,21 @@ def _bundled_grandmom_ref() -> str | None:
     return None
 
 
+def _adapter_load_summary(missing_keys, unexpected_keys) -> str:
+    """Describe an adapter load by its LoRA weights only.
+
+    ``set_peft_model_state_dict`` reports every weight of the wrapped model
+    that the adapter file does not contain, which includes all the base
+    model's own weights. Those are not supposed to be in an adapter, so
+    counting them made a complete load read like a partial one
+    (docs/FINDINGS.md F-012). Only missing ``lora_`` weights mean the
+    adapter is incomplete.
+    """
+    missing_lora = sum(1 for k in missing_keys if "lora_" in k)
+    return (f"missing LoRA weights={missing_lora}, "
+            f"unexpected={len(unexpected_keys)}")
+
+
 def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
     """Apply a trained LoRA adapter to ``engine.t3.tfmr`` in place.
 
@@ -1036,12 +1051,12 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
         # it), so the plain ``load_state_dict`` fallback won't silently
         # leave the LoRA deltas at their zero initialization.
         incompat = set_peft_model_state_dict(engine.t3.tfmr, state)
-        missing = getattr(incompat, "missing_keys", []) or []
-        unexpected = getattr(incompat, "unexpected_keys", []) or []
         _say(
-            "[voice-pack] loaded adapter state (missing=%d, unexpected=%d)",
-            len(missing),
-            len(unexpected),
+            "[voice-pack] loaded adapter state (%s)",
+            _adapter_load_summary(
+                getattr(incompat, "missing_keys", []) or [],
+                getattr(incompat, "unexpected_keys", []) or [],
+            ),
         )
         engine.t3.tfmr = engine.t3.tfmr.merge_and_unload()
         _say("[voice-pack] adapter merged and unloaded")
