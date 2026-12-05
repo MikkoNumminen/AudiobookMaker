@@ -76,6 +76,30 @@ def _utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
 
+# LoRA packs can end a two-sentence chunk in garbled sound while one
+# sentence per chunk ends cleanly (docs/FINDINGS.md F-007).
+DEFAULT_LORA_MAX_CHUNK_CHARS = 120
+# The runner folds pieces shorter than this into a neighbour (a tiny input
+# makes the engine ramble), so a smaller limit could never be kept.
+MIN_MAX_CHUNK_CHARS = 60
+
+
+def default_max_chunk_chars(tier: str, requested: int | None) -> int:
+    """Return the chunk limit to record: the requested one, else the tier's.
+
+    ``None`` means "not given": LoRA tiers get
+    :data:`DEFAULT_LORA_MAX_CHUNK_CHARS`, few-shot packs no limit. Values
+    between 0 and :data:`MIN_MAX_CHUNK_CHARS` are refused.
+    """
+    if requested is not None:
+        if requested != 0 and requested < MIN_MAX_CHUNK_CHARS:
+            raise ValueError(
+                f"max_chunk_chars must be 0 (no limit) or at least "
+                f"{MIN_MAX_CHUNK_CHARS}")
+        return requested
+    return DEFAULT_LORA_MAX_CHUNK_CHARS if tier in ("full_lora", "reduced_lora") else 0
+
+
 def build_meta(
     *,
     name: str,
@@ -87,6 +111,7 @@ def build_meta(
     base_model: str = "chatterbox-multilingual",
     notes: str = "",
     now_iso: str | None = None,
+    max_chunk_chars: int = 0,
 ) -> VoicePackMeta:
     """Build a :class:`VoicePackMeta` with sensible defaults.
 
@@ -107,6 +132,7 @@ def build_meta(
         format_version=VOICE_PACK_FORMAT_VERSION,
         created_at=created_at,
         notes=notes,
+        max_chunk_chars=int(max_chunk_chars),
     )
 
 
@@ -156,15 +182,16 @@ def package(
     slug: str | None = None,
     overwrite: bool = False,
     now_iso: str | None = None,
+    max_chunk_chars: int | None = None,
 ) -> Path:
     """Produce a voice pack folder at ``out_dir/<slug>`` and return its path.
 
     Raises
     ------
     ValueError
-        If ``tier`` is not one of :data:`VALID_TIERS`, or if the tier-specific
+        If ``tier`` is not one of :data:`VALID_TIERS`, if the tier-specific
         asset is missing (``adapter_path`` for LoRA tiers; ``reference_path``
-        for ``few_shot``).
+        for ``few_shot``), or if ``max_chunk_chars`` is out of range.
     FileNotFoundError
         If any supplied input file does not exist.
     FileExistsError
@@ -186,6 +213,7 @@ def package(
             raise ValueError(
                 "tier 'few_shot' requires --reference (reference_path) to be supplied"
             )
+    chunk_limit = default_max_chunk_chars(tier, max_chunk_chars)
 
     sample = Path(sample_path)
     _require_file(sample, "sample")
@@ -224,6 +252,7 @@ def package(
         base_model=base_model,
         notes=notes,
         now_iso=now_iso,
+        max_chunk_chars=chunk_limit,
     )
 
     shutil.copy2(sample, destination / "sample.wav")
@@ -339,6 +368,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
              "run's config.json next to --adapter, else "
              "chatterbox-multilingual)",
     )
+    parser.add_argument(
+        "--max-chunk-chars",
+        type=int,
+        default=None,
+        help=(
+            "longest text chunk the pack should say in one generation; the "
+            "runner splits text at or below it. Default: "
+            f"{DEFAULT_LORA_MAX_CHUNK_CHARS} for LoRA tiers, no limit for "
+            f"few_shot. 0 means no limit; otherwise at least "
+            f"{MIN_MAX_CHUNK_CHARS}."
+        ),
+    )
     parser.add_argument("--notes", default="", help="free-form notes")
     parser.add_argument(
         "--slug",
@@ -405,6 +446,7 @@ def main(argv: Sequence[str] | list[str] | None = None) -> int:
                 or "chatterbox-multilingual"
             ),
             notes=args.notes,
+            max_chunk_chars=args.max_chunk_chars,
             slug=args.slug,
             overwrite=args.overwrite,
         )
