@@ -36,7 +36,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-003 | open | tests | Analyze CLI test uses the real machine-wide ML lock |
 | F-004 | open | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
 | F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
-| F-006 | open | voice-pack export | Training data is dominated by 2-second ASR fragments |
+| F-006 | fixed | voice-pack export | Training data is dominated by 2-second ASR fragments |
 | F-007 | open | synthesis | LoRA packs break down at the end of long chunks |
 | F-008 | open | synthesis | Single takes with a LoRA pack sometimes drop words |
 | F-009 | open | verification | Whisper writes dialect in standard Finnish |
@@ -106,7 +106,8 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-006: Training data is dominated by 2-second ASR fragments
 
-- **Status:** open.
+- **Status:** fixed on branch `feat/export-join-fragments`:
+  `voice_pack_export.py --join-fragments` applies the join below.
 - **What:** the analyze step can emit long runs of segments that are
   exactly 2.0 s long, cut mid-sentence, and they can make up most of a
   dataset. Training on them is a likely cause of synthesis that stops
@@ -114,7 +115,6 @@ Status values: `open`, `fixed`, `dropped`.
 - **Workaround used:** join consecutive chunks when the gap is under
   0.35 s, the earlier chunk does not end a sentence, and the joined clip
   stays under 12 s. The retrained adapter kept whole sentences.
-- **Fix idea:** add that join as an option in `voice_pack_export.py`.
 
 ### F-007: LoRA packs break down at the end of long chunks
 
