@@ -286,10 +286,12 @@ For longer text, the audiobook runner has the same idea built in:
 transcript matches best. It needs `faster-whisper` in the venv (the
 chatterbox dev venv has it, the shipped engine does not) and turns off the
 duration-based retries and Pass R for that run, because the transcript
-has already chosen.
+has already chosen. A `--takes` run caches its chunks separately from a
+one-take run, so rerunning an old output folder with `--takes` renders
+everything again instead of reusing unchecked chunks.
 
 ```bash
-.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py   --text-file story.txt --out .local/audiobooks/story   --voice-pack .local/voice_packs/<pack> --takes 3
+.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py \n  --text-file story.txt --out .local/audiobooks/story \n  --voice-pack .local/voice_packs/<pack> --takes 3
 ```
 
 ## What still needs a human

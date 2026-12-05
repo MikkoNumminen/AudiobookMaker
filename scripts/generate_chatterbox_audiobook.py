@@ -1387,6 +1387,16 @@ def _generate_chunk(engine, text: str, language: str, ref_wav_path):
     return wav, wav.shape[-1] / engine.sr, dt
 
 
+def _take_judge_available() -> bool:
+    """True when faster-whisper can be imported (without importing it)."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("faster_whisper") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 # A kept take whose transcript matches its text less than this gets a warning:
 # every take of the chunk was missing something.
 TAKES_LOW_MATCH = 0.8
@@ -1433,6 +1443,7 @@ def _best_of_takes(engine, text: str, language: str, ref_wav_path,
         scores, kept_index)``.
     """
     from src.take_scoring import similarity
+    from src.tts_normalizer import normalize_text
 
     generate = generate or _generate_chunk
     rendered = []
@@ -1440,7 +1451,10 @@ def _best_of_takes(engine, text: str, language: str, ref_wav_path,
     for i in range(takes):
         wav, audio_s, dt = generate(engine, text, language, ref_wav_path)
         total_dt += dt
-        score = similarity(text, judge(wav, engine.sr))
+        # The chunk text is normalized (numbers spelled out) while the
+        # recogniser often writes digits; normalize what it heard the same way.
+        heard = normalize_text(judge(wav, engine.sr), language)
+        score = similarity(text, heard)
         rendered.append((score, -_ratio_badness(audio_s, len(text)), -i,
                          wav, audio_s, dt))
     best = max(rendered, key=lambda r: r[:3])
@@ -2159,6 +2173,10 @@ def _voice_key(args) -> str:
         f"e={FI_EXAGGERATION}",
         f"c={FI_CFG_WEIGHT}",
         f"engine={engine_rev}",
+        # A --takes run keeps transcript-checked audio. Its own key keeps a
+        # one-take cache from being reused as if it had been checked, and
+        # leaves existing one-take caches valid.
+        *([f"takes={args.takes}"] if getattr(args, "takes", 1) > 1 else []),
     ])
 
 
@@ -2686,6 +2704,13 @@ def _run() -> int:
     # Pre-compute chunks for each selected chapter (deterministic, cheap).
     plan = []  # [(pos, chapter, chunks, heading_indices, cache_keys)]
     total_chunks = 0
+    # The number of takes is part of the cache key, so settle it before any
+    # key is made: without a recogniser the run is a plain one-take run.
+    if args.takes > 1 and not _take_judge_available():
+        print(f"[warn] --takes {args.takes} needs faster-whisper, which is "
+              f"not installed here; making one take per chunk", flush=True)
+        args.takes = 1
+
     # The voice is fixed for the whole run; derive it once. The occurrence
     # counter spans the whole book so two chapters cannot share a key.
     voice_key = _voice_key(args)
@@ -2771,15 +2796,25 @@ def _run() -> int:
             install_fast_decode(engine, log=lambda line: print(line, flush=True))
     takes, judge = 1, None
     if args.takes > 1:
-        judge = _make_take_judge(args.takes_whisper_model, device, args.language)
-        if judge is None:
-            print(f"[warn] --takes {args.takes} needs faster-whisper, which is "
-                  f"not installed here; making one take per chunk", flush=True)
+        try:
+            judge = _make_take_judge(args.takes_whisper_model, device,
+                                     args.language)
+        except Exception as exc:  # noqa: BLE001 - download, CUDA libs, ...
+            judge, reason = None, exc
         else:
-            takes = args.takes
-            print(f"[setup] {takes} takes per chunk, judged by transcript "
-                  f"({args.takes_whisper_model}); duration retries and Pass R "
-                  f"are off for this run", flush=True)
+            reason = "faster-whisper did not import"
+        if judge is None:
+            # The cache keys already say these chunks are checked; a silent
+            # fallback would store unchecked takes under them.
+            print(f"[error] --takes {args.takes}: could not load the "
+                  f"{args.takes_whisper_model} recogniser ({reason}). Run "
+                  f"without --takes, or fix the recogniser install.",
+                  flush=True)
+            return 2
+        takes = args.takes
+        print(f"[setup] {takes} takes per chunk, judged by transcript "
+              f"({args.takes_whisper_model}); duration retries and Pass R "
+              f"are off for this run", flush=True)
     vad_model, get_speech_timestamps = _make_vad()
 
     wall_start = time.time()
@@ -2794,7 +2829,9 @@ def _run() -> int:
             cache_path = _chunk_cache_path(chunks_dir, keys[chi])
             if not cache_path.exists():
                 continue
-            if _cached_chunk_healthy(cache_path, len(chunk_text)):
+            # A --takes chunk was chosen by its transcript; its length is not
+            # a reason to throw it away and render every take again.
+            if takes > 1 or _cached_chunk_healthy(cache_path, len(chunk_text)):
                 cached_done += 1
             else:
                 stale_unhealthy += 1
@@ -2840,9 +2877,9 @@ def _run() -> int:
                 # its text). A stale truncation is treated as a miss and
                 # re-synthesized; the ta.save at the end of this block
                 # overwrites the bad file.
-                if cache_path.exists() and _cached_chunk_healthy(
+                if cache_path.exists() and (takes > 1 or _cached_chunk_healthy(
                     cache_path, len(chunk_text)
-                ):
+                )):
                     continue
 
                 take_scores: list[float] = []
@@ -2922,6 +2959,16 @@ def _run() -> int:
                         f"after {MIN_AUDIO_MAX_RETRIES} retries "
                         f"(s_per_char={ratio:.4f}); shipping best attempt "
                         f"— text: {chunk_text[:60]!r}",
+                        flush=True,
+                    )
+                elif not retry_budget and _ratio_badness(
+                    best_audio_s, chunk_chars
+                ) > 0.0:
+                    print(
+                        f"[info] ch{pos:02d} chunk{chi:04d}: kept take is "
+                        f"outside the usual length for its text "
+                        f"(s_per_char={best_audio_s / chunk_chars:.4f}); kept "
+                        f"because its transcript matched best",
                         flush=True,
                     )
 

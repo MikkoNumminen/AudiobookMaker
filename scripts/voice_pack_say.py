@@ -277,7 +277,9 @@ def main(argv=None) -> int:
     best = [choose_best([t for t in rendered if t.line == i]) for i in range(len(lines))]
     report = {
         "voice_pack": str(args.voice_pack),
-        "lines": [{"text": lines[i], "scored_against": scoring[i],
+        "lines": [{"text": lines[i],
+                   "scored_against": [lines[i]] + (
+                       [scoring[i]] if scoring[i] != lines[i] else []),
                    "chosen_take": best[i].take,
                    "takes": [asdict(t) for t in rendered if t.line == i]}
                   for i in range(len(lines))],
