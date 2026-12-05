@@ -257,6 +257,25 @@ but usable for short sources where training data is insufficient.
 For sources over five minutes, use the `full_lora` (or `reduced_lora`)
 path in Steps 3–5 above.
 
+## Saying short lines in a pack's voice
+
+For test lines, samples, or anything where every word must land, use
+`scripts/voice_pack_say.py` instead of the audiobook runner. It renders
+each line of a text file as its own generation (lines over 120
+characters are refused, because long chunks are where packs end in
+garbled sound), makes several takes of each, transcribes them, and keeps
+the take whose words match best.
+
+```bash
+.venv-chatterbox/Scripts/python.exe scripts/voice_pack_say.py   --text-file lines.txt --voice-pack .local/voice_packs/<pack>   --out .local/voice_runs/say_test --takes 3
+```
+
+For dialect text, add `--gloss-file` with a standard-language version of
+each line: the recogniser writes dialect as standard Finnish, so takes
+are scored against the gloss. The dialect itself still has to be judged
+by ear. Output: every take, `best.mp3`, and `report.json` with what was
+heard in each take.
+
 ## What still needs a human
 
 - **Speaker selection.** The analyzer gives you a report, not a pick.
