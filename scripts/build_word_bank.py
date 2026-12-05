@@ -61,7 +61,7 @@ import re
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -440,70 +440,90 @@ def render_takes(engine, ref_wav, word: str, preset: Preset, language: str,
     cannot be found in its own sentence is a failed take like any other.
     """
     text = carrier or preset.text_for(word)
-    lo, hi = band
     out = []
     for i in range(takes):
         t0 = time.time()
         try:
-            wav = engine.generate(
-                text,
-                language_id=language,
-                audio_prompt_path=ref_wav,
-                repetition_penalty=REPETITION_PENALTY,
-                temperature=preset.temperature,
-                exaggeration=preset.exaggeration,
-                cfg_weight=preset.cfg_weight,
-            )
+            raw, error = generate_take(engine, ref_wav, text, preset,
+                                       language), None
         except Exception as exc:
-            # A very short input can make the alignment analyzer slice an
-            # empty tensor and raise ("Expected reduction dim 1 to have
-            # non-zero size"), which is a property of one-word text rather
-            # than of this word. A take that dies is a failed take: record
-            # it and roll again, rather than losing the whole run to it.
-            out.append({
+            raw, error = None, exc
+        out.append(finish_take(raw, error, i, t0, text, engine.sr, band,
+                               verbose, carrier=carrier, cutter=cutter))
+    return out
+
+
+def generate_take(engine, ref_wav, text: str, preset: Preset, language: str):
+    """One engine render of `text`, as mono float32. The GPU half of a take."""
+    wav = engine.generate(
+        text,
+        language_id=language,
+        audio_prompt_path=ref_wav,
+        repetition_penalty=REPETITION_PENALTY,
+        temperature=preset.temperature,
+        exaggeration=preset.exaggeration,
+        cfg_weight=preset.cfg_weight,
+    )
+    return _to_mono_numpy(wav)
+
+
+def finish_take(raw, error, i: int, t0: float, text: str, sr: int,
+                band: tuple[float, float], verbose: bool,
+                carrier: str | None = None, cutter=None) -> dict:
+    """Turn one render into a take: cut, trim, measure. The CPU half.
+
+    `raw` is what `generate_take` returned, or None with the exception it
+    raised in `error`. Kept apart from the render so the two halves can run
+    on different threads; given the same audio this returns the same take
+    whichever thread rendered it.
+    """
+    lo, hi = band
+    if error is not None:
+        # A very short input can make the alignment analyzer slice an
+        # empty tensor and raise ("Expected reduction dim 1 to have
+        # non-zero size"), which is a property of one-word text rather
+        # than of this word. A take that dies is a failed take: record
+        # it and roll again, rather than losing the whole run to it.
+        if verbose:
+            print(f"      take {i}: engine error, {type(error).__name__}",
+                  flush=True)
+        return {
+            "take": i, "samples": None, "text": text, "in_band": False,
+            "duration_s": 0.0, "peak_dbfs": None, "lufs": None,
+            "render_s": round(time.time() - t0, 2),
+            "error": f"{type(error).__name__}: {error}",
+        }
+    span = None
+    if cutter is not None:
+        raw, span, heard = cutter(raw, sr, i)
+        if raw is None:
+            if verbose:
+                print(f"      take {i}: carrier lost the word, "
+                      f"heard {heard!r}", flush=True)
+            return {
                 "take": i, "samples": None, "text": text, "in_band": False,
                 "duration_s": 0.0, "peak_dbfs": None, "lufs": None,
                 "render_s": round(time.time() - t0, 2),
-                "error": f"{type(exc).__name__}: {exc}",
-            })
-            if verbose:
-                print(f"      take {i}: engine error, {type(exc).__name__}",
-                      flush=True)
-            continue
-        raw = _to_mono_numpy(wav)
-        span = None
-        if cutter is not None:
-            raw, span, heard = cutter(raw, engine.sr, i)
-            if raw is None:
-                out.append({
-                    "take": i, "samples": None, "text": text, "in_band": False,
-                    "duration_s": 0.0, "peak_dbfs": None, "lufs": None,
-                    "render_s": round(time.time() - t0, 2),
-                    "error": f"word not found in carrier, heard {heard!r}",
-                })
-                if verbose:
-                    print(f"      take {i}: carrier lost the word, "
-                          f"heard {heard!r}", flush=True)
-                continue
+                "error": f"word not found in carrier, heard {heard!r}",
+            }
 
-        samples = trim_and_fade(raw, engine.sr)
-        info = measure(samples, engine.sr)
-        in_band = lo <= info["duration_s"] <= hi
-        out.append({
-            "take": i,
-            "samples": samples,
-            "text": text,
-            "carrier": carrier is not None,
-            "word_span_s": span,
-            "in_band": in_band,
-            "render_s": round(time.time() - t0, 2),
-            **info,
-        })
-        if verbose:
-            flag = "ok " if in_band else "BAND"
-            print(f"      take {i}: {info['duration_s']:.2f}s {flag} "
-                  f"({time.time() - t0:.1f}s)", flush=True)
-    return out
+    samples = trim_and_fade(raw, sr)
+    info = measure(samples, sr)
+    in_band = lo <= info["duration_s"] <= hi
+    if verbose:
+        flag = "ok " if in_band else "BAND"
+        print(f"      take {i}: {info['duration_s']:.2f}s {flag} "
+              f"({time.time() - t0:.1f}s)", flush=True)
+    return {
+        "take": i,
+        "samples": samples,
+        "text": text,
+        "carrier": carrier is not None,
+        "word_span_s": span,
+        "in_band": in_band,
+        "render_s": round(time.time() - t0, 2),
+        **info,
+    }
 
 
 def _alignment_py_for_active_install():
@@ -748,6 +768,168 @@ def make_cutter(whisper, word: str, language: str, carrier_dir: Path,
 
 
 # --------------------------------------------------------------------------
+# scheduling: which render runs when
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Job:
+    """One root: a word in one expression, and everything rolled for it."""
+
+    index: int
+    word: str
+    preset: Preset
+    carrier: str | None
+    band: tuple[float, float]
+    target: Path
+    stem: str
+    takes: list = field(default_factory=list)
+    chosen: dict | None = None
+
+
+def run_jobs(jobs: list[Job], engine, ref_wav, language: str, n_takes: int,
+             whisper, carrier_dir: Path, on_done, *, pipelined: bool) -> None:
+    """Render every job, choose its take, and call ``on_done(job)`` once each.
+
+    A job is rendered in rounds: its carrier sentence first, then the word on
+    its own only if no carrier take survived. Each take has a GPU half
+    (``generate_take``) and a CPU half (``finish_take`` and ``choose_take``,
+    where the recogniser runs).
+
+    Serial, the halves alternate and the GPU waits for the recogniser after
+    every take; that is the order the script always had. Pipelined, one
+    thread renders while this one cuts and verifies, so the GPU starts the
+    next take while the last is still being checked. The CPU half is the same
+    code on the same audio either way, and the recogniser is only ever called
+    from this thread, so where a word is cut and which take is kept do not
+    depend on the mode. Two things do: a fallback round joins the end of the
+    queue rather than running next, and log lines from the two threads
+    interleave.
+    """
+    from collections import deque
+
+    rounds = deque((job, job.carrier) for job in jobs)
+
+    def finish_round(job: Job, spoken: str | None, round_takes: list) -> bool:
+        """Choose from a round's takes. True when the job needs another round."""
+        job.takes.extend(round_takes)
+        job.chosen = choose_take(round_takes, job.target, job.word, language,
+                                 engine.sr, whisper)
+        if job.chosen is None and spoken:
+            print(f"[retry] {job.word}/{job.preset.name}: no take survived "
+                  f"the carrier, rendering the word alone", flush=True)
+            return True
+        on_done(job)
+        return False
+
+    def announce(job: Job, spoken: str | None) -> str:
+        text = spoken or job.preset.text_for(job.word)
+        print(f"[render] {job.word} / {job.preset.name} ({text!r})", flush=True)
+        return text
+
+    def cutter_for(job: Job, spoken: str | None):
+        if not spoken:
+            return None
+        return make_cutter(whisper, job.word, language, carrier_dir, job.stem)
+
+    if not pipelined:
+        while rounds:
+            job, spoken = rounds.popleft()
+            text = announce(job, spoken)
+            round_takes = render_takes(
+                engine, ref_wav, job.word, job.preset, language, n_takes,
+                job.band, verbose=True, carrier=spoken,
+                cutter=cutter_for(job, spoken))
+            if finish_round(job, spoken, round_takes):
+                # Straight after its carrier round, as it always ran.
+                rounds.appendleft((job, None))
+        return
+
+    import queue
+    import threading
+
+    # The renderer outpaces the recogniser about three to one, so an unbounded
+    # queue would hold most of a large bank's raw audio at once. Two rounds of
+    # lead keep the GPU fed and the memory flat.
+    results: "queue.Queue" = queue.Queue(maxsize=2 * n_takes)
+    ready = threading.Condition()
+    stop = threading.Event()
+    died: list[BaseException] = []
+
+    def hand_over(item) -> bool:
+        """Queue a take, waiting for room. False if the run stopped first."""
+        while not stop.is_set():
+            try:
+                results.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def render_loop():
+        try:
+            while True:
+                with ready:
+                    while not rounds and not stop.is_set():
+                        ready.wait()
+                    if stop.is_set():
+                        return
+                    job, spoken = rounds.popleft()
+                text = announce(job, spoken)
+                for i in range(n_takes):
+                    if stop.is_set():
+                        return
+                    t0 = time.time()
+                    try:
+                        raw, error = generate_take(engine, ref_wav, text,
+                                                   job.preset, language), None
+                    except Exception as exc:
+                        raw, error = None, exc
+                    if not hand_over((job, spoken, text, i, t0, raw, error)):
+                        return
+        except BaseException as exc:  # never leave the consumer waiting
+            # Recorded aside rather than queued: a full queue must not be
+            # able to swallow the news that nothing more is coming.
+            died.append(exc)
+
+    renderer = threading.Thread(target=render_loop, name="word-bank-render",
+                                daemon=True)
+    renderer.start()
+    pending: dict[tuple[int, bool], list] = {}
+    open_jobs = len(jobs)
+    try:
+        while open_jobs:
+            # A bare get() blocks Ctrl+C on Windows until the next take lands.
+            try:
+                item = results.get(timeout=0.5)
+            except queue.Empty:
+                # Takes it queued before dying are still finished first.
+                if died:
+                    raise RuntimeError("the render thread died") from died[0]
+                continue
+            job, spoken, text, i, t0, raw, error = item
+            key = (job.index, spoken is not None)
+            take = finish_take(raw, error, i, t0, text, engine.sr, job.band,
+                               True, carrier=spoken,
+                               cutter=cutter_for(job, spoken))
+            pending.setdefault(key, []).append(take)
+            if len(pending[key]) < n_takes:
+                continue
+            if finish_round(job, spoken, pending.pop(key)):
+                with ready:
+                    rounds.append((job, None))
+                    ready.notify()
+            else:
+                open_jobs -= 1
+    finally:
+        stop.set()
+        with ready:
+            ready.notify()
+        # The renderer stops between takes, so this waits for at most one.
+        renderer.join()
+
+
+# --------------------------------------------------------------------------
 # manifest
 # --------------------------------------------------------------------------
 
@@ -762,6 +944,27 @@ def load_manifest(path: Path) -> dict:
             f"{MANIFEST_FORMAT!r}. Move it aside rather than mixing formats."
         )
     return data
+
+
+def merge_manifest(base: dict, replaced: set, kept: list[dict]) -> dict:
+    """`base` with every root keyed in `replaced` swapped for `kept`.
+
+    A key is (language, word, expression). A replaced key with nothing in
+    `kept` drops out, which is right: its clip failed this run and was
+    deleted. Roots of other words and languages are carried over untouched.
+    """
+    roots = [
+        r for r in base.get("roots", [])
+        if (r.get("language"), r.get("word"), r.get("expression"))
+        not in replaced
+    ]
+    roots.extend(kept)
+    roots.sort(key=lambda r: (r["language"], r["word"], r["expression"]))
+    merged = dict(base)   # key order kept, so the file diffs as before
+    merged["roots"] = roots
+    merged["sample_rate"] = 24000
+    merged["presets"] = [asdict(p) for p in PRESETS]
+    return merged
 
 
 def save_manifest(path: Path, data: dict) -> None:
@@ -926,6 +1129,10 @@ def parse_args(argv=None):
                         "preset's sentence. Faster, and the expressions come "
                         "out much closer together; this is what produced a "
                         "5.1 dB spread across all twelve on one word.")
+    p.add_argument("--serial", action="store_true",
+                   help="render and verify in turn on one thread, as before "
+                        "the pipeline. Same cuts and choices, slower: the GPU "
+                        "waits for the recogniser after every take")
     p.add_argument("--no-contact-sheet", action="store_true")
     p.add_argument("--keep-rejects", action="store_true",
                    help="also write discarded takes, for debugging presets")
@@ -981,6 +1188,24 @@ def main(argv=None) -> int:
                       f"temp={p.temperature}")
         return 0
 
+    # One heavy GPU process per machine, the rule analyze and train already
+    # enforce. Two word-bank runs once shared the GPU for minutes unnoticed.
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from src.process_lock import LockHeld, single_ml_subprocess_lock
+
+    try:
+        with single_ml_subprocess_lock():
+            return _build(args, words, presets, lang, out_root, roots_dir,
+                          total, use_carriers)
+    except LockHeld as exc:
+        print(f"[error] {exc}", flush=True)
+        return 1
+
+
+def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
+           total: int, use_carriers: bool) -> int:
+    """Load the models, render every root, write the manifest and report."""
     # Before the first chatterbox import, or the already-loaded module keeps
     # the unguarded code for this whole process.
     ensure_alignment_empty_guard()
@@ -999,112 +1224,98 @@ def main(argv=None) -> int:
     if not args.no_verify:
         whisper = _load_whisper(args.whisper_model, args.whisper_device)
 
-    kept: list[dict] = []
-    failures: list[str] = []
+    # Read before rendering, not after: a manifest in a foreign format used
+    # to be discovered only once every take had been paid for.
+    manifest_path = out_root / MANIFEST_NAME
+    base_manifest = load_manifest(manifest_path)
 
+    jobs = []
+    for word in words:
+        band = duration_band(word)
+        for preset in presets:
+            stem = f"{word}_{preset.name}"
+            jobs.append(Job(
+                index=len(jobs), word=word, preset=preset,
+                carrier=preset.carrier_for(word, lang) if use_carriers else None,
+                band=band, target=roots_dir / f"{stem}.wav", stem=stem))
+
+    # Indexed by job, so the order they finish in (which the pipeline changes)
+    # never reaches the manifest or the report.
+    kept_by_job: dict[int, dict] = {}
+    failed_by_job: dict[int, str] = {}
+    done_keys: set[tuple[str, str, str]] = set()
+
+    def on_done(job: Job) -> None:
+        word, preset, chosen, takes = job.word, job.preset, job.chosen, job.takes
+        done_keys.add((lang, word, preset.name))
+        if chosen is None:
+            if job.target.exists():
+                job.target.unlink()
+            errors = sum(1 for t in takes if t.get("error"))
+            reason = (f"{lang}/{word}/{preset.name}: no take passed "
+                      f"({len(takes)} rolled"
+                      + (f", {errors} engine error(s)" if errors else "")
+                      + ")")
+            failed_by_job[job.index] = reason
+            print(f"[fail] {reason}", flush=True)
+        else:
+            rel = f"{lang}/roots/{word}_{preset.name}.wav"
+            kept_by_job[job.index] = {
+                "file": rel,
+                "language": lang,
+                "word": word,
+                "expression": preset.name,
+                "text": chosen["text"],
+                "take": chosen["take"],
+                "takes_rolled": len(takes),
+                "duration_s": chosen["duration_s"],
+                "peak_dbfs": chosen["peak_dbfs"],
+                "lufs": chosen["lufs"],
+                "transcript": chosen.get("transcript"),
+                "verified": chosen.get("verified", False),
+                # Whether this clip was cut out of a sentence or spoken on
+                # its own. Two clips in the same bank can differ this way,
+                # because a carrier that keeps failing falls back.
+                "carrier": bool(chosen.get("carrier")),
+                "word_span_s": chosen.get("word_span_s"),
+                "params": {
+                    "exaggeration": preset.exaggeration,
+                    "cfg_weight": preset.cfg_weight,
+                    "temperature": preset.temperature,
+                    "repetition_penalty": REPETITION_PENALTY,
+                },
+            }
+            print(f"[keep] {rel} ({chosen['duration_s']:.2f}s, "
+                  f"take {chosen['take']})", flush=True)
+
+            if args.keep_rejects:
+                for cand in takes:
+                    if cand is chosen or cand["samples"] is None:
+                        continue
+                    rej = (out_root / lang / "rejects" /
+                           f"{word}_{preset.name}_t{cand['take']}.wav")
+                    write_wav(rej, cand["samples"], sr)
+        # After every root rather than once at the end, so a run that dies
+        # halfway still leaves a manifest describing every clip it kept.
+        save_manifest(manifest_path, merge_manifest(
+            base_manifest, done_keys,
+            [kept_by_job[i] for i in sorted(kept_by_job)]))
+
+    sr = engine.sr
     try:
-        for word in words:
-            band = duration_band(word)
-            for preset in presets:
-                carrier = preset.carrier_for(word, lang) if use_carriers else None
-                stem = f"{word}_{preset.name}"
-                target = roots_dir / f"{stem}.wav"
-
-                chosen = None
-                takes: list[dict] = []
-                # The carrier first, the word on its own only if every
-                # carrier take failed. A preset missing from the bank is
-                # worse than one whose expression came out weaker than the
-                # sentence asked for.
-                for spoken in ([carrier, None] if carrier else [None]):
-                    text = spoken or preset.text_for(word)
-                    print(f"[render] {word} / {preset.name} ({text!r})",
-                          flush=True)
-                    cutter = None
-                    if spoken:
-                        cutter = make_cutter(whisper, word, lang,
-                                             out_root / lang / "carriers", stem)
-                    round_takes = render_takes(
-                        engine, ref_wav, word, preset, lang, args.takes, band,
-                        verbose=True, carrier=spoken, cutter=cutter)
-                    takes.extend(round_takes)
-                    chosen = choose_take(round_takes, target, word, lang,
-                                         engine.sr, whisper)
-                    if chosen is not None:
-                        break
-                    if spoken:
-                        print(f"[retry] {word}/{preset.name}: no take survived "
-                              f"the carrier, rendering the word alone",
-                              flush=True)
-
-                if chosen is None:
-                    if target.exists():
-                        target.unlink()
-                    errors = sum(1 for t in takes if t.get("error"))
-                    reason = (f"{lang}/{word}/{preset.name}: no take passed "
-                              f"({len(takes)} rolled"
-                              + (f", {errors} engine error(s)" if errors else "")
-                              + ")")
-                    failures.append(reason)
-                    print(f"[fail] {reason}", flush=True)
-                    continue
-
-                rel = f"{lang}/roots/{word}_{preset.name}.wav"
-                kept.append({
-                    "file": rel,
-                    "language": lang,
-                    "word": word,
-                    "expression": preset.name,
-                    "text": chosen["text"],
-                    "take": chosen["take"],
-                    "takes_rolled": len(takes),
-                    "duration_s": chosen["duration_s"],
-                    "peak_dbfs": chosen["peak_dbfs"],
-                    "lufs": chosen["lufs"],
-                    "transcript": chosen.get("transcript"),
-                    "verified": chosen.get("verified", False),
-                    # Whether this clip was cut out of a sentence or spoken on
-                    # its own. Two clips in the same bank can differ this way,
-                    # because a carrier that keeps failing falls back.
-                    "carrier": bool(chosen.get("carrier")),
-                    "word_span_s": chosen.get("word_span_s"),
-                    "params": {
-                        "exaggeration": preset.exaggeration,
-                        "cfg_weight": preset.cfg_weight,
-                        "temperature": preset.temperature,
-                        "repetition_penalty": REPETITION_PENALTY,
-                    },
-                })
-                print(f"[keep] {rel} ({chosen['duration_s']:.2f}s, "
-                      f"take {chosen['take']})", flush=True)
-
-                if args.keep_rejects:
-                    for cand in takes:
-                        if cand is chosen or cand["samples"] is None:
-                            continue
-                        rej = (out_root / lang / "rejects" /
-                               f"{word}_{preset.name}_t{cand['take']}.wav")
-                        write_wav(rej, cand["samples"], engine.sr)
+        run_jobs(jobs, engine, ref_wav, lang, args.takes, whisper,
+                 out_root / lang / "carriers", on_done,
+                 pipelined=not args.serial)
     finally:
         del engine
         gc.collect()
         if device == "cuda":
             torch.cuda.empty_cache()
 
-    manifest_path = out_root / MANIFEST_NAME
-    manifest = load_manifest(manifest_path)
+    kept = [kept_by_job[i] for i in sorted(kept_by_job)]
+    failures = [failed_by_job[i] for i in sorted(failed_by_job)]
     regenerated = {(lang, w, p.name) for w in words for p in presets}
-    manifest["roots"] = [
-        r for r in manifest.get("roots", [])
-        if (r.get("language"), r.get("word"), r.get("expression"))
-        not in regenerated
-    ]
-    manifest["roots"].extend(kept)
-    manifest["roots"].sort(key=lambda r: (r["language"], r["word"],
-                                          r["expression"]))
-    manifest["sample_rate"] = 24000
-    manifest["presets"] = [asdict(p) for p in PRESETS]
-    save_manifest(manifest_path, manifest)
+    save_manifest(manifest_path, merge_manifest(base_manifest, regenerated, kept))
 
     if not args.no_contact_sheet:
         for word in words:

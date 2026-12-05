@@ -286,6 +286,29 @@ adapter when it has one, the same way the audiobook runner does. Give each
 voice its own `--out` directory, because `roots.json` has no field for which
 voice a take came from.
 
+A take has two halves: the engine renders it on the graphics card, then
+faster-whisper finds the word, cuts it out and checks it on the processor. Run
+in turn, the card sat idle for most of a run: one Finnish bank of 20 roots
+spent about 110 of 460 seconds rendering. So the halves run on two threads,
+and the card renders the next take while the last one is being cut. The
+cutting and choosing is the same code on the same audio in the same thread as
+before, so it keeps exactly the takes a serial run would, cut at exactly the
+same samples. That was checked by replaying one finished run's saved carrier
+sentences through both modes. Two things change: a word that needs its bare
+fallback round gets it at the end of the queue instead of straight away, and
+the log lines of the two halves interleave. `--serial` brings back the old
+order. The card renders about three times faster than the recogniser checks,
+so it is held at most two rounds ahead; otherwise a large bank's raw audio
+would pile up in memory waiting to be cut.
+
+`roots.json` is rewritten after every root, so a run that dies halfway leaves a
+manifest describing what it kept, and an existing manifest in a foreign format
+is refused before anything is rendered rather than after.
+
+Only one heavy GPU process runs per machine. The script takes the same lock as
+voice-pack analyze and train, and a second run is refused at once, before it
+loads a model. Two word-bank runs once shared the card for minutes unnoticed.
+
 Output lands under `.local/word_bank/`, with a `contact_<word>.mp3` per word
 holding every expression in order. Curation does not wait for anyone to listen
 to those, but listening is the only way to find out whether a preset is worth
