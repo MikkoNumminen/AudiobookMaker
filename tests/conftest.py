@@ -210,6 +210,30 @@ def _block_network(request):
         urllib.request.urlopen = real_urlopen  # type: ignore[assignment]
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_ml_subprocess_lock():
+    """Give the one-heavy-ML-process lock a test-only default name.
+
+    CLI tests reach ``single_ml_subprocess_lock()`` with its default name,
+    which is the real machine-wide lock. A training or synthesis run on the
+    same machine then made those tests exit 1 and broke the pre-commit hook
+    (docs/FINDINGS.md F-003). Swapping the function's default argument
+    covers every module that imported it, while tests that pass an explicit
+    name (tests/test_process_lock.py) keep exercising the real mechanism.
+    """
+    import os
+
+    from src import process_lock
+
+    fn = process_lock.single_ml_subprocess_lock
+    original = fn.__defaults__
+    fn.__defaults__ = (f"audiobookmaker-ml-subprocess-test-{os.getpid()}",)
+    try:
+        yield
+    finally:
+        fn.__defaults__ = original
+
+
 @pytest.fixture(autouse=True)
 def _reset_piper_import_cache():
     """Reset the process-wide piper-import verdict (src.tts_piper) before each
