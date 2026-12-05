@@ -37,8 +37,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-004 | fixed | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
 | F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
 | F-006 | fixed | voice-pack export | Training data is dominated by 2-second ASR fragments |
-| F-007 | fixed | synthesis | LoRA packs break down at the end of long chunks |
-| F-008 | fixed | synthesis | Single takes with a LoRA pack sometimes drop words |
+| F-007 | open | synthesis | LoRA packs break down at the end of long chunks |
+| F-008 | open | synthesis | Single takes with a LoRA pack sometimes drop words |
 | F-009 | open | verification | Whisper writes dialect in standard Finnish |
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
 | F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
@@ -126,7 +126,8 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-007: LoRA packs break down at the end of long chunks
 
-- **Status:** fixed for dev use by `scripts/voice_pack_say.py`, which renders
+- **Status:** open in the audiobook runner. Worked around for dev use by
+  `scripts/voice_pack_say.py`, which renders
   one line per generation and refuses lines over `--max-chars` (120). The
   audiobook runner still chunks by `--chunk-chars`; the pack-declared
   limit below is still open as an idea.
@@ -138,7 +139,8 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-008: Single takes with a LoRA pack sometimes drop words
 
-- **Status:** fixed for dev use by `scripts/voice_pack_say.py`: N takes per
+- **Status:** open in the audiobook runner. Worked around for dev use by
+  `scripts/voice_pack_say.py`: N takes per
   line, each transcribed, the best match kept, with a report of every take.
   The audiobook runner has no best-of mode; it stays out of the runner so
   the runner does not need a recogniser.

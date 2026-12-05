@@ -267,7 +267,9 @@ garbled sound), makes several takes of each, transcribes them, and keeps
 the take whose words match best.
 
 ```bash
-.venv-chatterbox/Scripts/python.exe scripts/voice_pack_say.py   --text-file lines.txt --voice-pack .local/voice_packs/<pack>   --out .local/voice_runs/say_test --takes 3
+.venv-chatterbox/Scripts/python.exe scripts/voice_pack_say.py \
+  --text-file lines.txt --voice-pack .local/voice_packs/<pack> \
+  --out .local/voice_runs/say_test --takes 3
 ```
 
 For dialect text, add `--gloss-file` with a standard-language version of
