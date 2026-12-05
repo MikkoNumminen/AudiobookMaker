@@ -78,6 +78,50 @@ def _iter_transcripts(path: Path) -> list[VoiceChunk]:
     return chunks
 
 
+_SENTENCE_END = (".", "?", "!", "…")
+
+
+def join_fragments(
+    chunks: list[VoiceChunk],
+    *,
+    max_gap_s: float = 0.35,
+    max_clip_s: float = 12.0,
+    min_clip_s: float = 1.5,
+) -> list[VoiceChunk]:
+    """Join back-to-back ASR fragments into sentence-length clips.
+
+    Some sources come out of analyze as long runs of fixed 2-second
+    segments cut mid-sentence, and a dataset made of them trains an
+    adapter that stops sentences early (docs/FINDINGS.md F-006). A chunk
+    is appended to the one before it when the gap between them is under
+    ``max_gap_s``, the earlier text does not end a sentence, the two
+    share a character label, and the joined clip stays within
+    ``max_clip_s``. Joined clips keep the lower ASR confidence. Clips
+    still shorter than ``min_clip_s`` afterwards are dropped.
+    """
+    from dataclasses import replace
+
+    joined: list[VoiceChunk] = []
+    for chunk in sorted(chunks, key=lambda c: c.start):
+        prev = joined[-1] if joined else None
+        if (
+            prev is not None
+            and chunk.start - prev.end < max_gap_s
+            and chunk.end - prev.start <= max_clip_s
+            and chunk.character == prev.character
+            and not prev.text.rstrip().endswith(_SENTENCE_END)
+        ):
+            joined[-1] = replace(
+                prev,
+                end=chunk.end,
+                text=f"{prev.text.rstrip()} {chunk.text.strip()}",
+                confidence=min(prev.confidence, chunk.confidence),
+            )
+        else:
+            joined.append(chunk)
+    return [c for c in joined if c.end - c.start >= min_clip_s]
+
+
 def export_for_speaker(
     *,
     transcripts_path: Path,
@@ -88,6 +132,7 @@ def export_for_speaker(
     sample_rate_hz: int = 24000,
     rebalance_by_emotion: bool = False,
     character: str | None = None,
+    join_short_fragments: bool = False,
 ) -> DatasetManifest:
     """Run the whole bridge end-to-end and return the manifest.
 
@@ -138,6 +183,14 @@ def export_for_speaker(
                 f"{seen or '[none]'}"
             )
         speaker_chunks = filtered
+
+    if join_short_fragments:
+        speaker_chunks = join_fragments(speaker_chunks)
+        if not speaker_chunks:
+            raise ValueError(
+                f"joining fragments left no clips of at least 1.5 s for "
+                f"speaker {speaker!r}"
+            )
 
     tagged = [
         TaggedChunk.from_chunk(
@@ -229,6 +282,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "with --speaker to produce a per-character dataset."
         ),
     )
+    parser.add_argument(
+        "--join-fragments",
+        action="store_true",
+        help=(
+            "Join back-to-back fragments (gap under 0.35 s, earlier text "
+            "not ending a sentence) into clips of up to 12 s, and drop "
+            "clips under 1.5 s. Use when analyze produced runs of fixed "
+            "2-second segments; training on those makes the voice stop "
+            "sentences early."
+        ),
+    )
     return parser
 
 
@@ -246,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
             sample_rate_hz=args.sample_rate_hz,
             rebalance_by_emotion=args.rebalance_by_emotion,
             character=args.character,
+            join_short_fragments=args.join_fragments,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

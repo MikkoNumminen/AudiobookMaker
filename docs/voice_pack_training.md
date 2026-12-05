@@ -1,8 +1,15 @@
 # Voice pack training — end-to-end runbook
 
-How to fine-tune a LoRA adapter on top of the multilingual Chatterbox
-model from a source audio file. Tuned for the current English-audiobook
-use case on a 12 GB RTX 3080 Ti.
+How to fine-tune a LoRA adapter on top of Chatterbox from a source audio
+file. Tuned for a 12 GB RTX 3080 Ti.
+
+Which model the adapter is trained on depends on `--language`. English
+adapters train on the multilingual Chatterbox model. Finnish adapters
+train on the Finnish T3 finetune, because that is the model synthesis
+loads for Finnish before it applies the adapter. An adapter trained on
+one and applied to the other drops words, so the two must always match.
+Finnish adapters trained before this rule (before PR #212) were trained
+on the wrong model and should be retrained.
 
 ## What you need
 
@@ -44,6 +51,23 @@ clone for each character instead of a single averaged blend.
 All stages are one-shot CLIs.
 
 ## Step-by-step — 1 hour sample
+
+### 0. (Optional) Fetch the source from a web page
+
+If the source is a video page instead of a file on disk, let the fetch
+script grab the audio. It saves the best audio stream into
+`.local/sources/` and writes the page address into
+`.local/sources/SOURCES.md`, a private index that never leaves your
+machine. Install `yt-dlp` in the venv once first.
+
+```bash
+.venv-chatterbox/Scripts/python.exe -m pip install yt-dlp
+.venv-chatterbox/Scripts/python.exe scripts/voice_pack_fetch.py \
+  "https://example.com/watch?v=abc123" --name speaker_source
+```
+
+Fetching the same address again does nothing, and the script refuses to
+reuse a name that already belongs to a different address.
 
 ### 1. Extract 1 hour of mono 16 kHz audio
 

@@ -53,6 +53,55 @@ from src.voice_pack.types import (  # noqa: E402
     classify_quality_tier,
 )
 
+# The Finnish T3 finetune that generate_chatterbox_audiobook.py loads for
+# --language fi. A Finnish adapter must be trained on top of these same
+# weights: synthesis applies the adapter after swapping them in, so an
+# adapter trained against the plain multilingual T3 lands on weights it
+# never saw and drops words. Kept in sync with the runner by a test
+# (the runner is a separately bundled file, so it is not imported here).
+FINNISH_REPO = "Finnish-NLP/Chatterbox-Finnish"
+FINNISH_T3_FILE = "models/best_finnish_multilingual_cp986.safetensors"
+FINNISH_REVISION = "d15775e1788055e67f49dfc6da402021e51bd0f0"
+
+
+def base_weights_for(language: str) -> str:
+    """Name the T3 weights an adapter for ``language`` is trained on.
+
+    ``fi`` trains on the Finnish finetune (see :func:`load_finnish_t3`);
+    every other language trains on the multilingual base.
+    """
+    if language == "fi":
+        return f"{FINNISH_REPO}/{FINNISH_T3_FILE}@{FINNISH_REVISION}"
+    return "multilingual"
+
+
+def load_finnish_t3(engine: Any, *, download=None, load_file=None) -> tuple[int, int]:
+    """Swap the Finnish T3 finetune into ``engine.t3`` in place.
+
+    Mirrors the runner's loading exactly (same file, same pinned revision,
+    same ``t3.`` prefix strip, ``strict=False``). Returns the
+    ``(missing, unexpected)`` key counts. ``download`` and ``load_file`` are
+    injectable for tests.
+    """
+    if download is None:
+        from huggingface_hub import hf_hub_download as download
+    if load_file is None:
+        from safetensors.torch import load_file
+    path = download(FINNISH_REPO, FINNISH_T3_FILE, revision=FINNISH_REVISION)
+    sd = load_file(path)
+    sd = {k[3:] if k.startswith("t3.") else k: v for k, v in sd.items()}
+    missing, unexpected = engine.t3.load_state_dict(sd, strict=False)
+    if len(unexpected) >= len(sd):
+        # strict=False hides a key-layout change: every key would land in
+        # ``unexpected`` and training would silently run on the multilingual
+        # weights, which is the mismatch this loader exists to prevent.
+        raise RuntimeError(
+            f"Finnish T3 checkpoint {FINNISH_T3_FILE}@{FINNISH_REVISION} "
+            f"loaded no weights ({len(unexpected)} unexpected keys); its key "
+            f"layout no longer matches engine.t3"
+        )
+    return len(missing), len(unexpected)
+
 
 @dataclass
 class TrainConfig:
@@ -85,10 +134,16 @@ class TrainConfig:
     reduced_mode: bool = False  # True for 10-30 min tier
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serialisable dict (paths are stringified)."""
+        """Return a JSON-serialisable dict (paths are stringified).
+
+        ``base_weights`` is derived, not a field: it records which T3
+        weights the adapter was actually trained on, so adapters from
+        before and after the Finnish-base fix can be told apart.
+        """
         data = asdict(self)
         data["manifest_path"] = str(self.manifest_path)
         data["out_dir"] = str(self.out_dir)
+        data["base_weights"] = base_weights_for(self.language)
         return data
 
 
@@ -230,6 +285,8 @@ def _reconstruct_run_command(config: TrainConfig) -> str:
         str(config.manifest_path),
         "--out",
         str(config.out_dir),
+        "--language",
+        config.language,
         "--base-model",
         config.base_model,
         "--lora-rank",
@@ -443,6 +500,13 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
 
     # --- Load base model ------------------------------------------------
     engine = ChatterboxMultilingualTTS.from_pretrained(device=device)
+    if config.language == "fi":
+        n_missing, n_unexpected = load_finnish_t3(engine)
+        print(
+            f"[voice_pack_train] Finnish T3 finetune loaded as the base "
+            f"(missing={n_missing}, unexpected={n_unexpected})",
+            flush=True,
+        )
 
     # Freeze everything; LoRA wrapper re-enables its own params below.
     for p in engine.t3.parameters():
@@ -652,6 +716,7 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
             f"# speaker={manifest.speaker} "
             f"clips={len(manifest.clips)} "
             f"total_seconds={manifest.total_seconds:.1f}\n"
+            f"# base_weights={base_weights_for(config.language)}\n"
             f"# lora_rank={config.lora_rank} lora_alpha={config.lora_alpha} "
             f"lora_dropout={config.lora_dropout}\n"
             f"# total_steps={total_steps} warmup_steps={warmup_steps} "
@@ -803,10 +868,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["fi", "en"],
         default="fi",
         help=(
-            "Language for text tokenisation. Passed as language_id to "
-            "engine.tokenizer.text_to_tokens. Use 'fi' for Finnish voice "
-            "packs (default) and 'en' for English. Unknown values are "
-            "rejected by argparse."
+            "Language for text tokenisation and base weights. Passed as "
+            "language_id to engine.tokenizer.text_to_tokens. 'fi' (default) "
+            "also trains on top of the Finnish T3 finetune that synthesis "
+            "uses for Finnish; 'en' trains on the multilingual base. Unknown "
+            "values are rejected by argparse."
         ),
     )
     parser.add_argument(

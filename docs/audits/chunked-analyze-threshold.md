@@ -1,5 +1,14 @@
 # Voice-pack analyze: long-source crash and chunked workaround
 
+> **Superseded.** The orchestrator this record describes
+> (`src/voice_pack_chunked_subproc.py` and the `--chunked`,
+> `--chunk-seconds`, `--workers` flags) was removed along with the GUI
+> clone flow. Only the pure planning modules (`chunked.py`,
+> `ffmpeg_slice.py`, `reconcile.py`) remain. The current way to analyze a
+> long source is manual slicing, described in the `voice-pack-finnish`
+> skill, Step 2. See docs/FINDINGS.md F-004. The crash analysis below is
+> still accurate.
+
 > File paths and constants below were last verified against master at
 > commit `bc3bc23` on 2026-05-11 (after PR #8
 > `feat(voice-pack): chunked analyze for long sources + hardening`

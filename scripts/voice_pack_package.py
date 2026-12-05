@@ -22,6 +22,7 @@ format stays in lockstep with what the app can actually read back.
 from __future__ import annotations
 
 import argparse
+import json
 import datetime as _dt
 import shutil
 import sys
@@ -333,8 +334,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-model",
-        default="chatterbox-multilingual",
-        help="base TTS model identifier",
+        default=None,
+        help="base TTS model identifier (default: read from the training "
+             "run's config.json next to --adapter, else "
+             "chatterbox-multilingual)",
     )
     parser.add_argument("--notes", default="", help="free-form notes")
     parser.add_argument(
@@ -348,6 +351,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="replace an existing destination folder",
     )
     return parser
+
+
+def base_model_from_training_run(adapter_path: str | Path | None) -> str | None:
+    """Read which weights the adapter was trained on from its run's config.
+
+    ``voice_pack_train.py`` writes ``config.json`` with a ``base_weights``
+    entry into the run directory, and the adapter sits in (or one level
+    below) that directory. Returns ``None`` when no such config is found,
+    e.g. for adapters trained before the entry existed.
+    """
+    if adapter_path is None:
+        return None
+    raw = Path(adapter_path)
+    for directory in (raw, raw.parent, raw.parent.parent):
+        cfg = directory / "config.json"
+        if not cfg.is_file():
+            continue
+        try:
+            weights = json.loads(cfg.read_text(encoding="utf-8")).get("base_weights")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not weights:
+            continue
+        if weights == "multilingual":
+            return "chatterbox-multilingual"
+        return f"chatterbox-multilingual + {weights}"
+    return None
 
 
 def main(argv: Sequence[str] | list[str] | None = None) -> int:
@@ -369,7 +399,11 @@ def main(argv: Sequence[str] | list[str] | None = None) -> int:
             adapter_path=args.adapter,
             reference_path=args.reference,
             emotion_coverage=emotion_coverage,
-            base_model=args.base_model,
+            base_model=(
+                args.base_model
+                or base_model_from_training_run(args.adapter)
+                or "chatterbox-multilingual"
+            ),
             notes=args.notes,
             slug=args.slug,
             overwrite=args.overwrite,

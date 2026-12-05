@@ -1,6 +1,6 @@
 ---
 name: voice-pack-finnish
-description: Build a Finnish voice pack from a source audio file end-to-end — chunked analyze with ECAPA diarization, transcript validation per speaker, branching to LoRA training (long sources) or few-shot ref-clip packaging (short sources), and ear-check by synth. Use whenever the user says "copy the voices", "extract voices from this clip", "make a voice pack from this audio", "I have a short Finnish clip", or hands you a Finnish podcast / interview / audiobook to mimic. Encodes the empirically-validated Finnish pipeline. CRITICAL — Finnish source only (ASR + finetune model are Finnish-specific); for English / other languages this skill does not apply. Never assume single-speaker, never trust pyannote labels without validation, never install copyright-derived packs to ~/.audiobookmaker.
+description: Build a Finnish voice pack from a source audio file end-to-end — sliced analyze with ECAPA diarization, transcript validation per speaker, branching to LoRA training (long sources) or few-shot ref-clip packaging (short sources), and ear-check by synth. Use whenever the user says "copy the voices", "extract voices from this clip", "make a voice pack from this audio", "I have a short Finnish clip", or hands you a Finnish podcast / interview / audiobook to mimic. Encodes the empirically-validated Finnish pipeline. CRITICAL — Finnish source only (ASR + finetune model are Finnish-specific); for English / other languages this skill does not apply. Never assume single-speaker, never trust pyannote labels without validation, never install copyright-derived packs to ~/.audiobookmaker.
 ---
 
 # voice-pack-finnish
@@ -55,10 +55,10 @@ path keeps tripping over:
 3. **Long-source native crash.** `voice_pack_analyze` crashes at
    C-level (`STATUS_STACK_BUFFER_OVERRUN`, exit `0xC0000409` / `127`)
    on inputs longer than ~5-10 minutes. The crash is in faster-whisper
-   ASR, not the diarizer. The fix is to always go through the chunked
-   orchestrator (`run_chunked_analyze`) — it slices the source,
-   analyses each chunk as a child subprocess, and falls back to CPU
-   on the rare per-chunk crash.
+   ASR, not the diarizer. The chunked orchestrator that used to handle
+   this was removed, so slice the source into 8-minute pieces and
+   analyze each piece in turn, retrying a crashed piece on CPU (Step 2,
+   docs/FINDINGS.md F-004).
 4. **Wrong tier on short clips.** Sessions reach for the heavy LoRA
    pipeline on 90-second clips and either crash at the dataset export
    step (too few utterances) or produce a low-quality adapter that
@@ -69,7 +69,7 @@ This skill encodes the workaround for all four.
 
 ## Hard rules — read before every step
 
-- **Finnish source only.** The chunked analyzer's ASR and the ear-check
+- **Finnish source only.** The analyzer's ASR and the ear-check
   synth model both assume Finnish. Running this skill on English or
   other-language audio produces garbage transcripts and a useless pack.
   If the user hands you non-Finnish audio, stop and surface that — there
@@ -93,9 +93,12 @@ This skill encodes the workaround for all four.
   discipline"). Two concurrent whisper-large-v3 + pyannote stacks on
   a 12 GB GPU swap-thrash into system RAM and freeze the OS.
   Bisection / training / synth runs are strictly serial.
-- **Never download from URLs.** If the source is on YouTube / Spotify /
-  a podcast feed, ask the user to download it themselves and hand you a
-  local path.
+- **URLs go through `scripts/voice_pack_fetch.py` only.** When the user
+  hands you a page address (YouTube and anything else yt-dlp reads), fetch
+  it with that script, which saves the audio under `.local/sources/` and
+  records the address in the local `.local/sources/SOURCES.md`. Pass
+  `--name` with a generic stem. Never hand-roll a download, and never
+  write the address into a tracked file.
 
 ## Preconditions
 
@@ -115,7 +118,9 @@ This skill encodes the workaround for all four.
   call (per `docs/process_kill_policy.md`).
 - `.local/` directory exists at the repo root (gitignored). Create
   `.local/voice_runs/` explicitly when Step 1 tells you to.
-- The user has handed you a local audio file path. Never fetch from URLs.
+- A local audio file path, or a URL fetched first with
+  `.venv-chatterbox/Scripts/python.exe scripts/voice_pack_fetch.py <url> --name <stem>`
+  (needs `pip install yt-dlp` in that venv once).
 
 ## Step 0 — ask the operator before any analyze run
 
@@ -125,7 +130,7 @@ merged into one when pyannote / ECAPA has to guess; passing the true
 cast size avoids both failure modes. **Always ask before Step 1**:
 
 1. **"How many distinct voices do you hear in this clip?"** Their answer
-   becomes the `num_speakers=N` argument to `run_chunked_analyze` in
+   becomes the `--num-speakers N` argument to every analyze run in
    Step 2. Common answers:
    - 1 → solo audiobook narrator, monologue, voicemail.
    - 2 → interview, two-host podcast, audiobook with M+F readers.
@@ -158,7 +163,7 @@ ffprobe -v error -show_entries stream=codec_name,channels,sample_rate \
 ```
 
 - If duration < 300 s, you're on the **short branch** (always `few_shot`).
-  Set `chunk_seconds` to the full duration in Step 2 (one chunk).
+  Analyze the whole file in one run in Step 2.
 - If duration ≥ 300 s, you're on the **long branch**. Per-speaker totals
   from `speakers.yaml` will pick the tier after Step 2.
 
@@ -181,11 +186,12 @@ The MP3 → WAV conversion eliminates a class of pydub-decode failures
 inside the analyzer. It also bypasses path-encoding pitfalls of
 non-ASCII filenames in shell argv.
 
-## Step 2 — chunked analyze with ECAPA
+## Step 2 — analyze with ECAPA
 
-Use the chunked orchestrator with `diarizer="ecapa"`. Default to
-`num_speakers=2` for podcasts / interviews. Override only with operator
-input. **ECAPA is the first choice on short clips, not a fallback** —
+Use `diarizer="ecapa"` and **always pass a speaker count**. Without one,
+ECAPA's threshold clustering can give every chunk its own speaker on
+noisy input (docs/FINDINGS.md F-005). Default to `num_speakers=2` for
+podcasts / interviews. Override only with operator input. **ECAPA is the first choice on short clips, not a fallback** —
 pyannote has fewer segments to work with on short clips and conflates
 more aggressively.
 
@@ -212,15 +218,20 @@ Equivalent CLI: `python scripts/voice_pack_analyze.py <wav> --out
 .local/voice_runs/run_ecapa --diarizer ecapa --num-speakers 2`. Run ONE
 analyze at a time (CLAUDE.md resource discipline — one CUDA process).
 
-Wall time on RTX 3080 Ti: ~10 min for a 1 h source with 11 chunks. Each
-chunk's whisper ASR is ~40 s; one chunk in ten typically hits the native
-crash and the orchestrator falls back to CPU automatically (~5 min CPU
-per chunk).
+**Sources over ~5 minutes: slice first.** The chunked orchestrator
+(`run_chunked_analyze`) no longer exists. Slice the 16 kHz WAV into
+8-minute pieces with ffmpeg (`-ss <start> -t 480`), run the analyze CLI
+on each piece one at a time with the same flags, and retry a piece with
+`--asr-device cpu` if it exits with the native crash. Then merge the
+pieces' `transcripts.jsonl`, adding each piece's start offset to
+`start`/`end`. Speaker labels are per piece, so map them to global
+speakers by reading transcripts (or with `src/voice_pack/reconcile.py`
+on voice embeddings) before Step 3. About 1 min of GPU time per piece.
 
-Outputs in `.local/voice_runs/run_ecapa/`:
+Outputs in `.local/voice_runs/run_ecapa/` (or per piece):
 
-- `transcripts.jsonl` — one VoiceChunk per line, with `speaker` IDs
-  reconciled across chunks via voice embedding.
+- `transcripts.jsonl` — one VoiceChunk per line. Sliced runs need
+  their `speaker` IDs mapped across pieces (see above).
 - `speakers.yaml` — totals + tier per global speaker (the tier-branch
   table at the top of this file uses these numbers).
 - `report.md` — human-readable summary.
@@ -539,7 +550,7 @@ limitation clearly when reporting to the user.
   message, PR body, or doc file.
 - **Do not run synth concurrently** with the analyze step. Serial only
   (CLAUDE.md resource discipline — one heavy ML subprocess at a time).
-- **Do not download from URLs.** Hand local paths only.
+- **Do not download from URLs by hand.** Use `scripts/voice_pack_fetch.py`.
 - **Do not run this skill on non-Finnish audio.** No English / Swedish /
   other-language equivalent exists yet — the ASR step and ear-check
   model are both Finnish-specific.
@@ -551,9 +562,9 @@ limitation clearly when reporting to the user.
   `lora_*.stdout.log` for early-stopping or OOM.
 - **Two refs sound the same:** diarization conflation. Re-run with the
   other diarizer (ECAPA ↔ pyannote), re-validate, re-pick.
-- **`exit=127` from analyze CLI:** the long-source native crash. Use
-  the chunked orchestrator (`run_chunked_analyze`), not the single-shot
-  CLI directly.
+- **`exit=127` from analyze CLI:** the long-source native crash. Slice
+  the source into 8-minute pieces (Step 2) instead of analyzing it in
+  one run.
 - **`exit=-1073740791` (`0xC0000409`):** same crash, surfaced under
   PowerShell instead of bash. Same fix.
 - **OS freeze during work:** you ran two ML subprocesses concurrently.
