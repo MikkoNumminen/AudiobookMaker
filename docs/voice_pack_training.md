@@ -272,11 +272,25 @@ the take whose words match best.
   --out .local/voice_runs/say_test --takes 3
 ```
 
-For dialect text, add `--gloss-file` with a standard-language version of
-each line: the recogniser writes dialect as standard Finnish, so takes
-are scored against the gloss. The dialect itself still has to be judged
-by ear. Output: every take, `best.mp3`, and `report.json` with what was
-heard in each take.
+Takes are scored letter by letter rather than word by word, because the
+recogniser writes dialect as standard Finnish: a dialect word heard in its
+standard form then costs only the letters that differ, while a dropped
+word costs all of its letters. For dialect text you can also add
+`--gloss-file` with a standard-language version of each line, and each
+take keeps the better of the two scores. The dialect itself still has to
+be judged by ear. Output: every take, `best.mp3`, and `report.json` with
+what was heard in each take.
+
+For longer text, the audiobook runner has the same idea built in:
+`--takes 3` renders every chunk three times and keeps the take whose
+transcript matches best. It needs `faster-whisper` in the venv (the
+chatterbox dev venv has it, the shipped engine does not) and turns off the
+duration-based retries and Pass R for that run, because the transcript
+has already chosen.
+
+```bash
+.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py   --text-file story.txt --out .local/audiobooks/story   --voice-pack .local/voice_packs/<pack> --takes 3
+```
 
 ## What still needs a human
 

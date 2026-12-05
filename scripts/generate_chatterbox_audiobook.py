@@ -490,7 +490,26 @@ def parse_args() -> argparse.Namespace:
              "if present. Few-shot packs (reference clip only, no adapter) "
              "are supported — the adapter step is skipped.",
     )
-    return p.parse_args()
+    p.add_argument(
+        "--takes",
+        type=int,
+        default=1,
+        help="Render each chunk this many times and keep the take whose "
+             "transcript matches the text best. Needs faster-whisper in the "
+             "engine environment; without it, one take is made as usual. "
+             "Replaces the duration-based retries and Pass R for the run. "
+             "A dev option for voice packs, whose single takes sometimes "
+             "drop words.",
+    )
+    p.add_argument(
+        "--takes-whisper-model",
+        default="large-v3",
+        help="faster-whisper model used to judge takes when --takes > 1.",
+    )
+    args = p.parse_args()
+    if args.takes < 1:
+        p.error("--takes must be at least 1")
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -1366,6 +1385,67 @@ def _generate_chunk(engine, text: str, language: str, ref_wav_path):
     )
     dt = time.time() - t0
     return wav, wav.shape[-1] / engine.sr, dt
+
+
+# A kept take whose transcript matches its text less than this gets a warning:
+# every take of the chunk was missing something.
+TAKES_LOW_MATCH = 0.8
+
+
+def _make_take_judge(model_name: str, device: str, language: str):
+    """Return ``judge(wav, sample_rate) -> transcript``, or ``None``.
+
+    ``None`` when faster-whisper is not installed: the shipped engine
+    environment does not carry it, and ``--takes`` is a dev option, so the
+    run goes on with one take per chunk instead of failing.
+    """
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        return None
+
+    compute = "float16" if device == "cuda" else "int8"
+    model = WhisperModel(model_name, device=device, compute_type=compute)
+
+    def judge(wav, sample_rate: int) -> str:
+        import torchaudio
+
+        x = wav.detach().float().cpu()
+        if x.dim() > 1:
+            x = x.mean(dim=0)
+        if sample_rate != 16000:
+            x = torchaudio.functional.resample(x, sample_rate, 16000)
+        segments, _ = model.transcribe(x.numpy(), language=language)
+        return " ".join(seg.text.strip() for seg in segments)
+
+    return judge
+
+
+def _best_of_takes(engine, text: str, language: str, ref_wav_path,
+                   takes: int, judge, *, generate=None):
+    """Render ``text`` ``takes`` times; keep the best transcript match.
+
+    Ties on the match go to the take nearer the healthy duration band, then
+    to the earlier take, so a rerun picks the same way.
+
+    Returns:
+        ``(wav, audio_seconds, wall_seconds_all_takes, wall_seconds_kept,
+        scores, kept_index)``.
+    """
+    from src.take_scoring import similarity
+
+    generate = generate or _generate_chunk
+    rendered = []
+    total_dt = 0.0
+    for i in range(takes):
+        wav, audio_s, dt = generate(engine, text, language, ref_wav_path)
+        total_dt += dt
+        score = similarity(text, judge(wav, engine.sr))
+        rendered.append((score, -_ratio_badness(audio_s, len(text)), -i,
+                         wav, audio_s, dt))
+    best = max(rendered, key=lambda r: r[:3])
+    scores = [r[0] for r in rendered]
+    return best[3], best[4], total_dt, best[5], scores, -best[2]
 
 
 def _median_sweep_candidates(
@@ -2689,6 +2769,17 @@ def _run() -> int:
                   f"decoder", flush=True)
         else:
             install_fast_decode(engine, log=lambda line: print(line, flush=True))
+    takes, judge = 1, None
+    if args.takes > 1:
+        judge = _make_take_judge(args.takes_whisper_model, device, args.language)
+        if judge is None:
+            print(f"[warn] --takes {args.takes} needs faster-whisper, which is "
+                  f"not installed here; making one take per chunk", flush=True)
+        else:
+            takes = args.takes
+            print(f"[setup] {takes} takes per chunk, judged by transcript "
+                  f"({args.takes_whisper_model}); duration retries and Pass R "
+                  f"are off for this run", flush=True)
     vad_model, get_speech_timestamps = _make_vad()
 
     wall_start = time.time()
@@ -2754,9 +2845,35 @@ def _run() -> int:
                 ):
                     continue
 
-                wav, audio_s, dt = _generate_chunk(
-                    engine, chunk_text, args.language, ref_wav_path
-                )
+                take_scores: list[float] = []
+                if takes > 1:
+                    (wav, audio_s, dt, kept_dt, take_scores,
+                     kept) = _best_of_takes(
+                        engine, chunk_text, args.language, ref_wav_path,
+                        takes, judge,
+                    )
+                    print(
+                        f"[takes] ch{pos:02d} chunk{chi:04d}: kept take "
+                        f"{kept + 1}/{takes} (match "
+                        + ", ".join(f"{s:.2f}" for s in take_scores) + ")",
+                        flush=True,
+                    )
+                    if take_scores[kept] < TAKES_LOW_MATCH:
+                        print(
+                            f"[warn] ch{pos:02d} chunk{chi:04d}: best take "
+                            f"matches its text only {take_scores[kept]:.2f}"
+                            f"; text: {chunk_text[:60]!r}",
+                            flush=True,
+                        )
+                    # The transcript already chose; a duration re-roll could
+                    # only swap in a take nobody has listened to.
+                    retry_budget = 0
+                else:
+                    wav, audio_s, dt = _generate_chunk(
+                        engine, chunk_text, args.language, ref_wav_path
+                    )
+                    kept_dt = dt
+                    retry_budget = MIN_AUDIO_MAX_RETRIES
 
                 # Band guard: T3's alignment analyzer + EOS sampler can
                 # truncate synthesis (audio far too short — dropped speech) OR
@@ -2771,8 +2888,8 @@ def _run() -> int:
                 # sub-floor chunk it only fires on the rambling edge — so a tiny
                 # fragment that rambles is still re-rolled, while a genuinely
                 # brief short sentence is left alone.
-                best_wav, best_audio_s, best_dt = wav, audio_s, dt
-                for attempt in range(1, MIN_AUDIO_MAX_RETRIES + 1):
+                best_wav, best_audio_s, best_dt = wav, audio_s, kept_dt
+                for attempt in range(1, retry_budget + 1):
                     if _ratio_badness(best_audio_s, chunk_chars) == 0.0:
                         break
                     ratio = best_audio_s / chunk_chars
@@ -2796,7 +2913,7 @@ def _run() -> int:
                     ):
                         best_wav, best_audio_s, best_dt = wav_r, audio_s_r, dt_r
                 wav, audio_s = best_wav, best_audio_s
-                if _ratio_badness(best_audio_s, chunk_chars) > 0.0:
+                if retry_budget and _ratio_badness(best_audio_s, chunk_chars) > 0.0:
                     ratio = best_audio_s / chunk_chars
                     kind = ("truncated" if ratio < MIN_AUDIO_S_PER_CHAR
                             else "rambling")
@@ -2843,6 +2960,8 @@ def _run() -> int:
                     "wall_rtf": round(dt / audio_s, 3) if audio_s > 0 else None,
                     "s_per_char": round(audio_s / max(1, len(chunk_text)), 4),
                     "retries_used": retries_used,
+                    **({"take_scores": [round(x, 3) for x in take_scores]}
+                       if take_scores else {}),
                     "hook_count": _chatterbox_hook_count(engine),
                     **_gpu_mem_stats_mb(),
                 })
@@ -2882,17 +3001,20 @@ def _run() -> int:
             # that has to stay safe for every text we might ever narrate.
             if stop_flag["stop"]:
                 raise _StopRequested()
-            _run_median_sweep(
-                engine,
-                chunks_dir,
-                pos,
-                chunks,
-                keys,
-                args.language,
-                ref_wav_path,
-                stats_path=chunk_stats_path,
-                should_stop=lambda: stop_flag["stop"],
-            )
+            # With --takes the transcript picked every chunk; the sweep judges
+            # by duration alone and could replace a verified take.
+            if takes == 1:
+                _run_median_sweep(
+                    engine,
+                    chunks_dir,
+                    pos,
+                    chunks,
+                    keys,
+                    args.language,
+                    ref_wav_path,
+                    stats_path=chunk_stats_path,
+                    should_stop=lambda: stop_flag["stop"],
+                )
 
             # Concat + trim + postprocess this chapter.
             if stop_flag["stop"]:

@@ -38,8 +38,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
 | F-006 | fixed | voice-pack export | Training data is dominated by 2-second ASR fragments |
 | F-007 | open | synthesis | LoRA packs break down at the end of long chunks |
-| F-008 | open | synthesis | Single takes with a LoRA pack sometimes drop words |
-| F-009 | open | verification | Whisper writes dialect in standard Finnish |
+| F-008 | fixed | synthesis | Single takes with a LoRA pack sometimes drop words |
+| F-009 | fixed | verification | Whisper writes dialect in standard Finnish |
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
 | F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
 | F-012 | open | runner logging | The adapter load line reports base weights as missing |
@@ -139,11 +139,11 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-008: Single takes with a LoRA pack sometimes drop words
 
-- **Status:** open in the audiobook runner. Worked around for dev use by
-  `scripts/voice_pack_say.py`: N takes per
-  line, each transcribed, the best match kept, with a report of every take.
-  The audiobook runner has no best-of mode; it stays out of the runner so
-  the runner does not need a recogniser.
+- **Status:** fixed on branch `feat/runner-best-of-takes`. The runner
+  has `--takes N`: every chunk is rendered N times, transcribed with
+  faster-whisper, and the best match kept. Without faster-whisper (the
+  shipped engine does not carry it) the run falls back to one take, so
+  the GUI is unaffected. `scripts/voice_pack_say.py` does the same per line.
 - **What:** single-sentence takes with a LoRA pack still lose the end
   of the sentence some of the time. Picking the best of 3 takes per
   sentence by transcript similarity gave complete results.
@@ -152,7 +152,12 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-009: Whisper writes dialect in standard Finnish
 
-- **Status:** open. Affects verification, not synthesis.
+- **Status:** fixed on branch `feat/runner-best-of-takes`, as far as
+  scoring goes. `src/take_scoring.py` compares letters instead of whole
+  words, so a dialect word heard in standard form costs only the letters
+  that differ, and `voice_pack_say.py` keeps the better of the line and its
+  gloss. The recogniser itself still writes standard Finnish, so dialect is
+  still judged by ear.
 - **What:** faster-whisper large-v3 often rewrites dialect spellings as
   standard Finnish, so comparing a dialect synthesis against its dialect
   input text under-scores good takes. Long-context transcription keeps
