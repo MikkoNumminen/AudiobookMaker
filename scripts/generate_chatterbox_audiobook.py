@@ -2389,7 +2389,75 @@ def _ensure_flow_token_clamp() -> None:
         print(f"[warn] could not apply flow token clamp: {exc}", flush=True)
 
 
+def _wait_for_gpu_turn(poll_s: float = 5.0, notice_every_s: float = 30.0,
+                      sleep=None, clock=None):
+    """Take the one-heavy-ML-process lock, waiting while another job holds it.
+
+    Two Chatterbox processes on one 12 GB card swap-thrash and can freeze the
+    machine, and nothing stopped a second runner (another GUI window, a CLI
+    run, a word-bank build) from starting next to the first
+    (docs/FINDINGS.md F-011). A conversion waits its turn instead of failing,
+    printing a line every ``notice_every_s`` so the GUI never looks hung.
+
+    Fails open: if the lock module is missing (an older install) or the lock
+    file cannot be opened at all, the run continues without the lock rather
+    than blocking a user's conversion. Returns the held lock (keep a
+    reference; the kernel releases it when the process exits) or ``None``.
+    """
+    import time as _time
+
+    sleep = sleep or _time.sleep
+    clock = clock or _time.monotonic
+    try:
+        from src.process_lock import LockHeld, single_ml_subprocess_lock
+    except ImportError:
+        return None
+
+    started = clock()
+    last_notice = None
+    while True:
+        try:
+            return single_ml_subprocess_lock().acquire()
+        except LockHeld as exc:
+            if exc.owner_pid is None or exc.owner_pid <= 0:
+                print("[setup] could not check for other GPU jobs; "
+                      "continuing without waiting", flush=True)
+                return None
+            now = clock()
+            if last_notice is None or now - last_notice >= notice_every_s:
+                waited = int(now - started)
+                print(f"[setup] waiting for another GPU job (PID "
+                      f"{exc.owner_pid}) to finish before loading the engine"
+                      f" ({waited} s so far)...", flush=True)
+                last_notice = now
+            sleep(poll_s)
+
+
+_GPU_TURN = None
+
+
+def _release_gpu_turn() -> None:
+    """Release the lock taken by :func:`_wait_for_gpu_turn`, if any."""
+    global _GPU_TURN
+    lock, _GPU_TURN = _GPU_TURN, None
+    if lock is not None:
+        lock.release()
+
+
 def main() -> int:
+    """Run the conversion, then hand the GPU lock back.
+
+    The kernel would release the lock when the process exits anyway, but
+    ``main`` is also called in-process (tests, other scripts), and there the
+    lock must not outlive the run.
+    """
+    try:
+        return _run()
+    finally:
+        _release_gpu_turn()
+
+
+def _run() -> int:
     args = parse_args()
 
     # Always identify which copy of this script is executing — a frozen
@@ -2579,6 +2647,11 @@ def main() -> int:
 
     device = _resolve_device(args.device)
     print(f"[setup] device={device}", flush=True)
+
+    # One heavy ML process per machine. Taken before the Ctrl-C handler is
+    # installed so a Ctrl-C while waiting simply ends the run.
+    global _GPU_TURN
+    _GPU_TURN = _wait_for_gpu_turn()
 
     # Ctrl-C handling: finish the current chunk, then exit cleanly.
     stop_flag = {"stop": False}
