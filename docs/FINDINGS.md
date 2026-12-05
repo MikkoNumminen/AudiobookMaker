@@ -37,7 +37,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-004 | fixed | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
 | F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
 | F-006 | fixed | voice-pack export | Training data is dominated by 2-second ASR fragments |
-| F-007 | open | synthesis | LoRA packs break down at the end of long chunks |
+| F-007 | fixed | synthesis | LoRA packs break down at the end of long chunks |
 | F-008 | open | synthesis | Single takes with a LoRA pack sometimes drop words |
 | F-009 | open | verification | Whisper writes dialect in standard Finnish |
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
@@ -126,11 +126,11 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-007: LoRA packs break down at the end of long chunks
 
-- **Status:** open in the audiobook runner. Worked around for dev use by
-  `scripts/voice_pack_say.py`, which renders
-  one line per generation and refuses lines over `--max-chars` (120). The
-  audiobook runner still chunks by `--chunk-chars`; the pack-declared
-  limit below is still open as an idea.
+- **Status:** fixed on branch `feat/pack-max-chunk-chars`. Packs record
+  `max_chunk_chars` in `meta.yaml` (120 by default for LoRA tiers, none
+  for few-shot) and the runner lowers `--chunk-chars` to it. Packs made
+  before the fix have no limit; repackage them or pass `--chunk-chars 120`.
+  `scripts/voice_pack_say.py` still renders one line per generation.
 - **What:** with a LoRA pack, a two-sentence chunk can end in garbled
   sound before the last word. The same text at `--chunk-chars 120` (one
   sentence per chunk) ended cleanly.

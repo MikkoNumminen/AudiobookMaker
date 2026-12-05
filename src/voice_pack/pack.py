@@ -58,6 +58,10 @@ class VoicePackMeta:
     format_version: int = VOICE_PACK_FORMAT_VERSION
     created_at: str = ""
     notes: str = ""
+    # Longest text chunk the pack can say in one generation; 0 means no
+    # limit. LoRA packs can end long chunks in garbled sound
+    # (docs/FINDINGS.md F-007), so the runner keeps chunks at or below it.
+    max_chunk_chars: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain ``dict`` suitable for YAML serialisation."""
@@ -86,6 +90,7 @@ class VoicePackMeta:
             format_version=int(data.get("format_version", VOICE_PACK_FORMAT_VERSION)),
             created_at=str(data.get("created_at", "")),
             notes=str(data.get("notes", "")),
+            max_chunk_chars=int(data.get("max_chunk_chars") or 0),
         )
 
 

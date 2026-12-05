@@ -233,6 +233,12 @@ Expected: ~30–60 min wall time for 1 h of source audio on a 3080 Ti.
   --out voice_packs/my_narrator/
 ```
 
+LoRA packs record `max_chunk_chars: 120` in `meta.yaml`. A LoRA pack can
+end a long chunk in garbled sound, so the audiobook runner splits text
+into chunks of at most that many characters when the pack is used, even
+if `--chunk-chars` asks for more. Pass `--max-chunk-chars N` to record a
+different limit, or `--max-chunk-chars 0` for none.
+
 ### 5b. Packaging — few-shot tier (short sources, no LoRA)
 
 If you have less than five minutes of source audio, skip Steps 3 and 4

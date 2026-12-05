@@ -1074,6 +1074,40 @@ def _voice_pack_reference(voice_pack_dir: Path) -> str | None:
     return None
 
 
+def _voice_pack_max_chunk_chars(voice_pack_dir: Path) -> int:
+    """Return the pack's ``max_chunk_chars`` from ``meta.yaml``; 0 if none.
+
+    LoRA packs can end a long chunk in garbled sound (docs/FINDINGS.md
+    F-007), so a pack may declare the longest chunk it says cleanly. Read
+    with a line match instead of a YAML parser: the runner must not grow a
+    dependency for one integer, and the packager writes it as a plain
+    ``max_chunk_chars: N`` line. A missing file, key, or a bad value means
+    no limit.
+    """
+    import re
+
+    try:
+        text = (voice_pack_dir / "meta.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    m = re.search(r"^max_chunk_chars:\s*(\d+)\s*$", text, re.MULTILINE)
+    return int(m.group(1)) if m else 0
+
+
+def _apply_pack_chunk_limit(args) -> None:
+    """Lower ``args.chunk_chars`` to the voice pack's declared limit."""
+    if not getattr(args, "voice_pack", None):
+        return
+    limit = _voice_pack_max_chunk_chars(Path(args.voice_pack))
+    if limit and args.chunk_chars > limit:
+        print(
+            f"[voice-pack] pack says at most {limit} characters per chunk; "
+            f"using --chunk-chars {limit} instead of {args.chunk_chars}",
+            flush=True,
+        )
+        args.chunk_chars = limit
+
+
 def _voice_pack_has_adapter(voice_pack_dir: Path) -> bool:
     """True when the pack carries a LoRA adapter :func:`_apply_lora_adapter` can load.
 
@@ -2468,6 +2502,8 @@ def _run() -> int:
 
     if args.selftest:
         return _selftest()
+
+    _apply_pack_chunk_limit(args)
 
     # --dry-run path must not import torch/chatterbox.
     if args.dry_run:

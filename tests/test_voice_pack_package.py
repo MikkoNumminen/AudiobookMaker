@@ -354,3 +354,47 @@ def test_base_model_falls_back_when_the_run_has_no_record(tmp_path):
     (run / "config.json").write_text('{"language": "fi"}', encoding="utf-8")
     assert voice_pack_package.base_model_from_training_run(run / "adapter") is None
     assert voice_pack_package.base_model_from_training_run(None) is None
+
+
+# --- max_chunk_chars (docs/FINDINGS.md F-007) --------------------------------
+def _packed_meta(result: Path) -> dict:
+    return yaml.safe_load((result / "meta.yaml").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("tier", ["full_lora", "reduced_lora"])
+def test_lora_packs_get_the_default_chunk_limit(tmp_path: Path, tier: str) -> None:
+    result = voice_pack_package.package(
+        **_common_kwargs(tmp_path, tier=tier, with_adapter=True))
+    assert _packed_meta(result)["max_chunk_chars"] == (
+        voice_pack_package.DEFAULT_LORA_MAX_CHUNK_CHARS)
+    assert load_pack(result).meta.max_chunk_chars == 120
+
+
+def test_few_shot_packs_have_no_chunk_limit(tmp_path: Path) -> None:
+    result = voice_pack_package.package(
+        **_common_kwargs(tmp_path, tier="few_shot", with_reference=True))
+    assert _packed_meta(result)["max_chunk_chars"] == 0
+
+
+def test_explicit_chunk_limit_wins_and_zero_disables(tmp_path: Path) -> None:
+    for limit in (200, 0):
+        result = voice_pack_package.package(
+            **_common_kwargs(tmp_path, tier="full_lora", with_adapter=True),
+            max_chunk_chars=limit, overwrite=True)
+        assert _packed_meta(result)["max_chunk_chars"] == limit
+
+
+def test_negative_chunk_limit_is_refused_before_anything_is_written(
+    tmp_path: Path,
+) -> None:
+    kwargs = _common_kwargs(tmp_path, tier="full_lora", with_adapter=True)
+    with pytest.raises(ValueError, match="max_chunk_chars"):
+        voice_pack_package.package(**kwargs, max_chunk_chars=-1)
+    assert not (tmp_path / "out").exists()
+
+
+def test_main_passes_max_chunk_chars(tmp_path: Path) -> None:
+    argv = _main_args(tmp_path, tier="full_lora", include_adapter=True)
+    assert voice_pack_package.main(argv + ["--max-chunk-chars", "90"]) == 0
+    (pack,) = [p for p in (tmp_path / "out").iterdir() if p.is_dir()]
+    assert _packed_meta(pack)["max_chunk_chars"] == 90
