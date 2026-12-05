@@ -414,3 +414,45 @@ def test_main_missing_transcripts_returns_one(
     assert rc == 1
     captured = capfd.readouterr()
     assert "transcripts" in captured.err.lower()
+
+
+# ---------------------------------------------------------------------------
+# join_fragments (docs/FINDINGS.md F-006)
+# ---------------------------------------------------------------------------
+
+
+def _vc(start, end, text, conf=0.9, character=None):
+    return VoiceChunk(start=start, end=end, text=text, speaker="SPEAKER_00",
+                      confidence=conf, character=character)
+
+
+def test_join_fragments_merges_a_sentence_split_into_fixed_segments():
+    out = voice_pack_export.join_fragments([
+        _vc(0.0, 2.0, "ja sitten me", conf=0.9),
+        _vc(2.0, 4.0, "mentiin kotiin", conf=0.7),
+        _vc(4.1, 6.0, "ja nukuttiin."),
+    ])
+    assert len(out) == 1
+    assert out[0].start == 0.0 and out[0].end == 6.0
+    assert out[0].text == "ja sitten me mentiin kotiin ja nukuttiin."
+    assert out[0].confidence == 0.7
+
+
+def test_join_fragments_stops_at_sentence_end_gap_and_length():
+    out = voice_pack_export.join_fragments([
+        _vc(0.0, 2.0, "Valmis."),          # ends a sentence
+        _vc(2.0, 4.0, "uusi alkaa"),
+        _vc(5.0, 7.0, "tauon jälkeen"),     # 1 s gap
+        _vc(7.0, 17.5, "pitkä pätkä"),      # 5.0..17.5 would be 12.5 s
+        _vc(17.5, 18.5, "lyhyt"),           # joins: 7.0..18.5 is 11.5 s
+    ])
+    assert [(c.start, c.end) for c in out] == [
+        (0.0, 2.0), (2.0, 4.0), (5.0, 7.0), (7.0, 18.5)]
+
+
+def test_join_fragments_keeps_characters_apart_and_drops_tiny_clips():
+    out = voice_pack_export.join_fragments([
+        _vc(0.0, 1.0, "hei", character="CHAR_A"),
+        _vc(1.0, 3.0, "moi", character="CHAR_B"),
+    ])
+    assert [(c.text, c.character) for c in out] == [("moi", "CHAR_B")]
