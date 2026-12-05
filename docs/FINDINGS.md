@@ -33,14 +33,15 @@ Status values: `open`, `fixed`, `dropped`.
 |---|---|---|---|
 | F-001 | fixed | voice-pack train | Finnish adapters were trained on the wrong base model |
 | F-002 | open | voice-pack train | Adapter metadata does not record which base it was trained on |
-| F-003 | open | tests | Analyze CLI test uses the real machine-wide ML lock |
-| F-004 | open | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
+| F-003 | fixed | tests | Analyze CLI test uses the real machine-wide ML lock |
+| F-004 | fixed | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
 | F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
 | F-006 | open | voice-pack export | Training data is dominated by 2-second ASR fragments |
 | F-007 | open | synthesis | LoRA packs break down at the end of long chunks |
 | F-008 | open | synthesis | Single takes with a LoRA pack sometimes drop words |
 | F-009 | open | verification | Whisper writes dialect in standard Finnish |
-| F-010 | open | runner logging | Runner INFO lines, including "adapter applied", are never shown |
+| F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
+| F-011 | open | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
 
 ## Entries
 
@@ -69,7 +70,8 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-003: Analyze CLI test uses the real machine-wide ML lock
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/findings-quick-wins`. A session-scoped
+  fixture in `tests/conftest.py` gives the lock a test-only default name.
 - **What:** `tests/test_voice_pack_analyze.py::test_main_returns_zero_on_success`
   goes through `single_ml_subprocess_lock` for real. While any voice-pack
   train or synth runs on the same machine, the test exits 1 and the
@@ -79,7 +81,8 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-004: Chunked analyze orchestrator is gone but docs and skill still use it
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/findings-quick-wins`. The skill now
+  describes manual slicing, and the audit record is marked superseded.
 - **What:** `.claude/skills/voice-pack-finnish/SKILL.md` tells sessions
   to use `run_chunked_analyze` for long sources, and
   `docs/audits/chunked-analyze-threshold.md` describes
@@ -147,10 +150,25 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-010: Runner INFO lines are never shown
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/findings-quick-wins`. The adapter lines
+  are printed, and a test checks they reach stdout.
 - **What:** `scripts/generate_chatterbox_audiobook.py` logs
   "applying packaged LoRA adapter" and "adapter merged" at INFO, but no
   handler is configured, so they never reach the log. A run with an
   adapter cannot be told from one without it by reading the log.
 - **Fix idea:** print those two lines like the rest of the runner's
   `[tts]` output.
+
+### F-011: Synthesis scripts do not take the one-heavy-ML-process lock
+
+- **Status:** open.
+- **Found:** 2026-12-05.
+- **What:** `src/process_lock.single_ml_subprocess_lock` is taken by
+  `voice_pack_analyze.py` and `voice_pack_train.py` only. Neither
+  `generate_chatterbox_audiobook.py` nor `build_word_bank.py` takes it,
+  so two synthesis runs, or a synthesis run next to an analyze, can share
+  the GPU unnoticed. Two sessions on one machine did this, each unaware of
+  the other's run, and together they used about 10 GB of a 12 GB card.
+- **Fix idea:** take the lock in both scripts around engine loading and
+  synthesis. The runner is a separately bundled file, so the lock import
+  must tolerate an older install that lacks `src/process_lock.py`.
