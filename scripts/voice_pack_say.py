@@ -16,10 +16,12 @@ it is. It encodes two things learned the hard way with LoRA packs
   drop the end of a sentence now and then. Each line is rendered N times,
   every take is transcribed, and the take whose words match best is kept.
 
-Dialect input needs ``--gloss-file`` (F-009): the recogniser writes dialect
-as standard Finnish, so takes are scored against a standard-language
-version of each line, given line for line. The dialect itself still has to
-be judged by ear.
+Dialect input (F-009): the recogniser writes dialect as standard Finnish.
+Takes are scored by characters, not whole words (``src/take_scoring.py``),
+so a dialect word heard in its standard form costs only the letters that
+differ. ``--gloss-file`` adds a standard-language version of each line,
+given line for line, and each take keeps the better of the two scores. The
+dialect itself still has to be judged by ear.
 
 Only one model is on the GPU at a time. All takes are rendered first under
 the one-heavy-ML-process lock, the engine is released, and only then is
@@ -35,10 +37,8 @@ transcript and score.
 from __future__ import annotations
 
 import argparse
-import difflib
 import gc
 import json
-import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -49,6 +49,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from src.take_scoring import best_similarity, words  # noqa: E402
 
 DEFAULT_MAX_CHARS = 120
 DEFAULT_TAKES = 3
@@ -105,15 +107,6 @@ def read_lines(text_file: Path, gloss_file: Path | None, max_chars: int,
     return lines, gloss
 
 
-def words(text: str) -> list[str]:
-    return re.sub(r"[^\w\s]", " ", text.lower()).split()
-
-
-def score(expected: str, heard: str) -> float:
-    """Word-sequence similarity in [0, 1]; dropped words lower it most."""
-    return difflib.SequenceMatcher(None, words(expected), words(heard)).ratio()
-
-
 def choose_best(takes: list[Take]) -> Take:
     """Highest score; ties go to the earlier take so reruns are stable."""
     return max(takes, key=lambda t: (t.score, -t.take))
@@ -158,9 +151,14 @@ def render_takes(lines: list[str], out_dir: Path, *, takes: int, language: str,
     return rendered, sample_rate
 
 
-def transcribe_takes(rendered: list[Take], scoring_lines: list[str], *,
-                     language: str, whisper_model: str, device: str) -> None:
-    """Fill in each take's transcript and score. Loads Whisper."""
+def transcribe_takes(rendered: list[Take], lines: list[str],
+                     scoring_lines: list[str], *, language: str,
+                     whisper_model: str, device: str) -> None:
+    """Fill in each take's transcript and score. Loads Whisper.
+
+    The score is the better match against the line as written and against
+    its gloss (the same text when there is no gloss).
+    """
     from faster_whisper import WhisperModel
 
     compute = "float16" if device == "cuda" else "int8"
@@ -168,7 +166,8 @@ def transcribe_takes(rendered: list[Take], scoring_lines: list[str], *,
     for t in rendered:
         segments, _ = model.transcribe(t.path, language=language)
         t.transcript = " ".join(s.text.strip() for s in segments)
-        t.score = score(scoring_lines[t.line], t.transcript)
+        t.score = best_similarity(t.transcript, lines[t.line],
+                                  scoring_lines[t.line])
 
 
 def concat_list(best: list[Take], gap_wav: Path) -> str:
@@ -225,7 +224,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--out", required=True, type=Path, help="output directory")
     p.add_argument("--gloss-file", type=Path, default=None,
                    help="standard-language version of each line, used only for "
-                        "scoring (needed for dialect text)")
+                        "scoring; each take keeps its better match (helps with "
+                        "dialect text)")
     p.add_argument("--takes", type=int, default=DEFAULT_TAKES,
                    help=f"takes per line (default {DEFAULT_TAKES})")
     p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
@@ -268,7 +268,7 @@ def main(argv=None) -> int:
                 lines, args.out, takes=args.takes, language=args.language,
                 voice_pack=args.voice_pack, ref_audio=args.ref_audio,
                 device=device)
-            transcribe_takes(rendered, scoring, language=args.language,
+            transcribe_takes(rendered, lines, scoring, language=args.language,
                              whisper_model=args.whisper_model, device=device)
     except LockHeld as exc:
         print(f"voice_pack_say: {exc}", file=sys.stderr)

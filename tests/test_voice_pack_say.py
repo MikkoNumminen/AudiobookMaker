@@ -60,17 +60,27 @@ def test_read_lines_refuses_empty_input(tmp_path):
         say.read_lines(_write(tmp_path / "t.txt", "\n \n"), None, 120)
 
 
-def test_score_ignores_case_and_punctuation():
-    assert say.score("Kävin pihalla, ja se näytti hyvältä.",
-                     "kävin pihalla ja se näytti hyvältä") == 1.0
+def test_transcribe_takes_keeps_the_better_of_line_and_gloss(monkeypatch):
+    import sys
+    import types
 
+    class FakeModel:
+        def __init__(self, *a, **k):
+            pass
 
-def test_score_drops_when_the_end_of_the_line_is_missing():
-    full = say.score("kävin pihalla ja se näytti hyvältä",
-                     "kävin pihalla ja se näytti hyvältä")
-    cut = say.score("kävin pihalla ja se näytti hyvältä", "kävin pihalla")
-    assert cut < full
-    assert say.score("kaksi sanaa", "") == 0.0
+        def transcribe(self, path, language):
+            return [types.SimpleNamespace(text=" minä menen kotiin ")], None
+
+    monkeypatch.setitem(sys.modules, "faster_whisper",
+                        types.SimpleNamespace(WhisperModel=FakeModel))
+    takes = [say.Take(0, 0, "a.wav")]
+    say.transcribe_takes(takes, ["mää meen kotiin"], ["minä menen kotiin"],
+                         language="fi", whisper_model="x", device="cpu")
+    assert takes[0].transcript == "minä menen kotiin"
+    assert takes[0].score == 1.0
+    say.transcribe_takes(takes, ["mää meen kotiin"], ["mää meen kotiin"],
+                         language="fi", whisper_model="x", device="cpu")
+    assert 0.6 < takes[0].score < 1.0
 
 
 def test_choose_best_takes_the_highest_score_and_breaks_ties_early():
@@ -122,10 +132,11 @@ def test_main_keeps_the_best_take_per_line(tmp_path, monkeypatch):
         return [say.Take(line=i, take=k, path=f"l{i}t{k}.wav")
                 for i in range(len(lines)) for k in range(takes)], 24000
 
-    def fake_transcribe(rendered, scoring, **kw):
+    def fake_transcribe(rendered, lines, scoring, **kw):
         for t in rendered:
             t.transcript = heard[(t.line, t.take)]
-            t.score = say.score(scoring[t.line], t.transcript)
+            t.score = say.best_similarity(t.transcript, lines[t.line],
+                                          scoring[t.line])
 
     joined = []
     monkeypatch.setattr(say, "resolve_device", lambda d: "cpu")
@@ -182,7 +193,7 @@ def test_report_survives_a_failing_join(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(say, "render_takes", lambda lines, out, *, takes, **kw: (
         [say.Take(0, k, f"t{k}.wav") for k in range(takes)], 24000))
 
-    def fake_transcribe(rendered, scoring, **kw):
+    def fake_transcribe(rendered, lines, scoring, **kw):
         for t in rendered:
             t.transcript, t.score = "yksi kaksi", 1.0
 
