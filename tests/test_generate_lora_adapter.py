@@ -201,3 +201,81 @@ def test_apply_lora_adapter_missing_adapter_errors(tmp_path: Path) -> None:
     msg = str(excinfo.value)
     assert "adapter_config.json" in msg
     assert "adapter.pt" in msg
+
+
+# --- pack-declared chunk limit (docs/FINDINGS.md F-007) ----------------------
+from types import SimpleNamespace as _NS  # noqa: E402
+
+
+def _pack_with_meta(tmp_path, text):
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    if text is not None:
+        (pack / "meta.yaml").write_text(text, encoding="utf-8")
+    return pack
+
+
+def test_pack_chunk_limit_is_read_from_meta(tmp_path):
+    pack = _pack_with_meta(tmp_path, "name: x\nmax_chunk_chars: 120\r\ntier: full_lora\n")
+    assert gca._voice_pack_max_chunk_chars(pack) == 120
+
+
+@pytest.mark.parametrize("text", [None, "name: x\n", "max_chunk_chars: lots\n",
+                                  "notes: 'max_chunk_chars: 5'\n"])
+def test_missing_or_bad_pack_chunk_limit_means_no_limit(tmp_path, text):
+    assert gca._voice_pack_max_chunk_chars(_pack_with_meta(tmp_path, text)) == 0
+
+
+def test_pack_limit_lowers_chunk_chars(tmp_path, capsys):
+    pack = _pack_with_meta(tmp_path, "max_chunk_chars: 120\n")
+    args = _NS(voice_pack=str(pack), chunk_chars=300)
+    gca._apply_pack_chunk_limit(args)
+    assert args.chunk_chars == 120
+    assert "at most 120 characters" in capsys.readouterr().out
+
+
+def test_pack_limit_never_raises_chunk_chars(tmp_path):
+    pack = _pack_with_meta(tmp_path, "max_chunk_chars: 120\n")
+    args = _NS(voice_pack=str(pack), chunk_chars=80)
+    gca._apply_pack_chunk_limit(args)
+    assert args.chunk_chars == 80
+
+
+def test_no_pack_and_unlimited_pack_leave_chunk_chars_alone(tmp_path):
+    args = _NS(voice_pack=None, chunk_chars=300)
+    gca._apply_pack_chunk_limit(args)
+    assert args.chunk_chars == 300
+    args = _NS(voice_pack=str(_pack_with_meta(tmp_path, "max_chunk_chars: 0\n")),
+               chunk_chars=300)
+    gca._apply_pack_chunk_limit(args)
+    assert args.chunk_chars == 300
+
+
+def test_pack_limit_is_recorded_as_a_hard_ceiling(tmp_path):
+    pack = _pack_with_meta(tmp_path, "max_chunk_chars: 120\n")
+    args = _NS(voice_pack=str(pack), chunk_chars=80)
+    gca._apply_pack_chunk_limit(args)
+    assert args.pack_chunk_limit == 120
+    args = _NS(voice_pack=None, chunk_chars=80)
+    gca._apply_pack_chunk_limit(args)
+    assert args.pack_chunk_limit == 0
+
+
+def test_pack_limit_holds_after_short_sentences_are_folded():
+    """Short leftover sentences are folded into a neighbour; with a pack
+    limit that fold must not push a chunk past it (F-007)."""
+    from src.tts_chunking import split_text_into_chunks
+
+    text = " ".join([
+        "Aamulla satoi vettä koko ajan ja tie oli liukas kävellä.",
+        "Se oli hyvä.",
+        "Iltapäivällä aurinko tuli esiin pilvien takaa ja lämmitti pihaa.",
+        "Kaikki lähtivät ulos.",
+        "Illalla istuttiin pitkään kuistilla ja juteltiin päivän tapahtumista.",
+        "Hyvää yötä.",
+    ] * 3)
+    loose = split_text_into_chunks(text, 120, 60)
+    assert max(len(c) for c in loose) > 120  # the fold overflows by design
+    capped = split_text_into_chunks(text, 120, 60, hard_max=120)
+    assert max(len(c) for c in capped) <= 120
+    assert " ".join(capped).split() == text.split()

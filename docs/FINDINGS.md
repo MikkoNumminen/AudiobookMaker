@@ -35,14 +35,14 @@ Status values: `open`, `fixed`, `dropped`.
 | F-002 | fixed | voice-pack train | Adapter metadata does not record which base it was trained on |
 | F-003 | fixed | tests | Analyze CLI test uses the real machine-wide ML lock |
 | F-004 | fixed | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
-| F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
+| F-005 | fixed | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
 | F-006 | fixed | voice-pack export | Training data is dominated by 2-second ASR fragments |
-| F-007 | open | synthesis | LoRA packs break down at the end of long chunks |
+| F-007 | fixed | synthesis | LoRA packs break down at the end of long chunks |
 | F-008 | fixed | synthesis | Single takes with a LoRA pack sometimes drop words |
 | F-009 | fixed | verification | Whisper writes dialect in standard Finnish |
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
 | F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
-| F-012 | open | runner logging | The adapter load line reports base weights as missing |
+| F-012 | fixed | runner logging | The adapter load line reports base weights as missing |
 
 ## Entries
 
@@ -103,7 +103,10 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-005: ECAPA without a speaker count can give every chunk its own speaker
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/findings-ecapa-adapter-count`.
+  `voice_pack_analyze.py` warns on stderr and in `report.md` when ecapa
+  runs without `--num-speakers`, and when there are fewer than two chunks
+  per speaker on average.
 - **What:** `--diarizer ecapa` with no `--num-speakers` uses distance
   threshold clustering, which can give every chunk its own speaker on
   noisy input. Passing a speaker count avoids it. A small extra label
@@ -126,11 +129,11 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-007: LoRA packs break down at the end of long chunks
 
-- **Status:** open in the audiobook runner. Worked around for dev use by
-  `scripts/voice_pack_say.py`, which renders
-  one line per generation and refuses lines over `--max-chars` (120). The
-  audiobook runner still chunks by `--chunk-chars`; the pack-declared
-  limit below is still open as an idea.
+- **Status:** fixed on branch `feat/pack-max-chunk-chars`. Packs record
+  `max_chunk_chars` in `meta.yaml` (120 by default for LoRA tiers, none
+  for few-shot) and the runner lowers `--chunk-chars` to it. Packs made
+  before the fix have no limit; repackage them or pass `--chunk-chars 120`.
+  `scripts/voice_pack_say.py` still renders one line per generation.
 - **What:** with a LoRA pack, a two-sentence chunk can end in garbled
   sound before the last word. The same text at `--chunk-chars 120` (one
   sentence per chunk) ended cleanly.
@@ -195,7 +198,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-012: The adapter load line reports base weights as missing
 
-- **Status:** open. Cosmetic; the adapter loads correctly.
+- **Status:** fixed on branch `fix/findings-ecapa-adapter-count`. The
+  line now reads `missing LoRA weights=N, unexpected=M` and counts only
+  keys containing `lora_`.
 - **Found:** 2026-12-05.
 - **What:** `_apply_lora_adapter` prints `loaded adapter state
   (missing=272, unexpected=0)` for a complete adapter. The count comes from

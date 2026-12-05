@@ -576,7 +576,7 @@ def _select_chapters(book, only: set[int] | None):
 
 
 def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
-                            language: str = "fi"):
+                            language: str = "fi", hard_max: int = 0):
     """Normalize + chunk a chapter's content.
 
     Returns ``(chunks, heading_indices)`` — NOT a bare list. Callers that
@@ -628,6 +628,7 @@ def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
         list(zip(norm_blocks, flags)),
         max_chars=chunk_chars,
         min_chars=CHUNK_MIN_CHARS,
+        hard_max=hard_max,
     )
     if chunks_cap and chunks_cap > 0:
         chunks = chunks[:chunks_cap]
@@ -690,7 +691,9 @@ def _dry_run(args) -> int:
     for pos, ch in selected:
         chunks, _ = _prepare_chapter_chunks(ch, args.chunk_chars,
                                             args.chunks_per_chapter,
-                                            language=args.language)
+                                            language=args.language,
+                                            hard_max=getattr(
+                                                args, "pack_chunk_limit", 0))
         total_chars += len(ch.content)
         total_chunks += len(chunks)
         title_preview = ch.title[:60] if ch.title else f"chapter {ch.index}"
@@ -950,6 +953,21 @@ def _bundled_grandmom_ref() -> str | None:
     return None
 
 
+def _adapter_load_summary(missing_keys, unexpected_keys) -> str:
+    """Describe an adapter load by its LoRA weights only.
+
+    ``set_peft_model_state_dict`` reports every weight of the wrapped model
+    that the adapter file does not contain, which includes all the base
+    model's own weights. Those are not supposed to be in an adapter, so
+    counting them made a complete load read like a partial one
+    (docs/FINDINGS.md F-012). Only missing ``lora_`` weights mean the
+    adapter is incomplete.
+    """
+    missing_lora = sum(1 for k in missing_keys if "lora_" in k)
+    return (f"missing LoRA weights={missing_lora}, "
+            f"unexpected={len(unexpected_keys)}")
+
+
 def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
     """Apply a trained LoRA adapter to ``engine.t3.tfmr`` in place.
 
@@ -1055,12 +1073,12 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
         # it), so the plain ``load_state_dict`` fallback won't silently
         # leave the LoRA deltas at their zero initialization.
         incompat = set_peft_model_state_dict(engine.t3.tfmr, state)
-        missing = getattr(incompat, "missing_keys", []) or []
-        unexpected = getattr(incompat, "unexpected_keys", []) or []
         _say(
-            "[voice-pack] loaded adapter state (missing=%d, unexpected=%d)",
-            len(missing),
-            len(unexpected),
+            "[voice-pack] loaded adapter state (%s)",
+            _adapter_load_summary(
+                getattr(incompat, "missing_keys", []) or [],
+                getattr(incompat, "unexpected_keys", []) or [],
+            ),
         )
         engine.t3.tfmr = engine.t3.tfmr.merge_and_unload()
         _say("[voice-pack] adapter merged and unloaded")
@@ -1091,6 +1109,48 @@ def _voice_pack_reference(voice_pack_dir: Path) -> str | None:
     if sample.is_file():
         return str(sample)
     return None
+
+
+def _voice_pack_max_chunk_chars(voice_pack_dir: Path) -> int:
+    """Return the pack's ``max_chunk_chars`` from ``meta.yaml``; 0 if none.
+
+    LoRA packs can end a long chunk in garbled sound (docs/FINDINGS.md
+    F-007), so a pack may declare the longest chunk it says cleanly. Read
+    with a line match instead of a YAML parser: the runner must not grow a
+    dependency for one integer, and the packager writes it as a plain
+    ``max_chunk_chars: N`` line. A missing file, key, or a bad value means
+    no limit.
+    """
+    import re
+
+    try:
+        text = (voice_pack_dir / "meta.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    m = re.search(r"^max_chunk_chars:\s*(\d+)\s*$", text, re.MULTILINE)
+    return int(m.group(1)) if m else 0
+
+
+def _apply_pack_chunk_limit(args) -> None:
+    """Apply the voice pack's declared chunk limit to ``args``.
+
+    Sets ``args.pack_chunk_limit`` (0 = none), which chunking uses as a hard
+    ceiling, and lowers ``args.chunk_chars`` to it. The ceiling matters on
+    its own: short leftover sentences are normally folded into a neighbour
+    even past ``--chunk-chars``.
+    """
+    args.pack_chunk_limit = 0
+    if not getattr(args, "voice_pack", None):
+        return
+    limit = _voice_pack_max_chunk_chars(Path(args.voice_pack))
+    args.pack_chunk_limit = limit
+    if limit and args.chunk_chars > limit:
+        print(
+            f"[voice-pack] pack says at most {limit} characters per chunk; "
+            f"using --chunk-chars {limit} instead of {args.chunk_chars}",
+            flush=True,
+        )
+        args.chunk_chars = limit
 
 
 def _voice_pack_has_adapter(voice_pack_dir: Path) -> bool:
@@ -2567,6 +2627,8 @@ def _run() -> int:
     if args.selftest:
         return _selftest()
 
+    _apply_pack_chunk_limit(args)
+
     # --dry-run path must not import torch/chatterbox.
     if args.dry_run:
         return _dry_run(args)
@@ -2719,6 +2781,7 @@ def _run() -> int:
         chunks, heading_indices = _prepare_chapter_chunks(
             ch, args.chunk_chars, args.chunks_per_chapter,
             language=args.language,
+            hard_max=getattr(args, "pack_chunk_limit", 0),
         )
         if not chunks:
             continue

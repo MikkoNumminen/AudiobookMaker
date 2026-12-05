@@ -521,3 +521,31 @@ def test_extract_pack_archive_ambiguous_multiple_packs_raises(tmp_path: Path) ->
 
     with pytest.raises(VoicePackError, match="multiple packs"):
         _extract_pack_archive(multi, tmp_path / "dest")
+
+
+# ---------------------------------------------------------------------------
+# max_chunk_chars (docs/FINDINGS.md F-007)
+# ---------------------------------------------------------------------------
+
+
+def _meta_data(**extra) -> dict:
+    return {"name": "X", "language": "fi", "tier": "full_lora",
+            "tier_reason": "why", "total_source_minutes": 30.0, **extra}
+
+
+def test_meta_max_chunk_chars_defaults_to_no_limit() -> None:
+    assert VoicePackMeta.from_dict(_meta_data()).max_chunk_chars == 0
+    assert VoicePackMeta.from_dict(
+        _meta_data(max_chunk_chars=None)).max_chunk_chars == 0
+
+
+def test_meta_max_chunk_chars_roundtrips() -> None:
+    meta = VoicePackMeta.from_dict(_meta_data(max_chunk_chars=120))
+    assert meta.max_chunk_chars == 120
+    assert VoicePackMeta.from_dict(meta.to_dict()) == meta
+
+
+def test_meta_unreadable_max_chunk_chars_means_no_limit() -> None:
+    for bad in ("lots", "-5", [1]):
+        assert VoicePackMeta.from_dict(
+            _meta_data(max_chunk_chars=bad)).max_chunk_chars == 0

@@ -386,3 +386,70 @@ def test_analyze_rejects_unknown_diarizer(
             diarize_fn=diarize,
             diarizer="bogus",
         )
+
+
+# ---------------------------------------------------------------------------
+# Diarization sanity warnings (docs/FINDINGS.md F-005)
+# ---------------------------------------------------------------------------
+
+
+def test_ecapa_without_a_count_warns() -> None:
+    warnings = voice_pack_analyze.diarization_warnings(
+        diarizer="ecapa", num_speakers=None, chunk_count=40, speaker_count=2)
+    assert warnings == [voice_pack_analyze.ECAPA_NO_COUNT_WARNING]
+
+
+def test_ecapa_with_a_count_and_pyannote_do_not_warn() -> None:
+    for diarizer, num in (("ecapa", 2), ("pyannote", None)):
+        assert voice_pack_analyze.diarization_warnings(
+            diarizer=diarizer, num_speakers=num, chunk_count=40,
+            speaker_count=2) == []
+
+
+def test_nearly_one_speaker_per_chunk_warns() -> None:
+    warnings = voice_pack_analyze.diarization_warnings(
+        diarizer="pyannote", num_speakers=None, chunk_count=10, speaker_count=9)
+    assert len(warnings) == 1
+    assert "9 speakers for 10 chunks" in warnings[0]
+
+
+def test_two_chunks_per_speaker_is_not_degenerate() -> None:
+    assert voice_pack_analyze.diarization_warnings(
+        diarizer="pyannote", num_speakers=None, chunk_count=10,
+        speaker_count=5) == []
+
+
+def test_tiny_inputs_and_single_speaker_do_not_warn() -> None:
+    for chunks, speakers in ((3, 3), (1, 1), (10, 1)):
+        assert voice_pack_analyze.diarization_warnings(
+            diarizer="pyannote", num_speakers=None, chunk_count=chunks,
+            speaker_count=speakers) == []
+
+
+def test_analyze_writes_warnings_into_report_and_stderr(
+    fake_audio: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "out"
+    transcribe, diarize = _make_fakes()
+    result = voice_pack_analyze.analyze(
+        fake_audio, out, transcribe_fn=transcribe, diarize_fn=diarize,
+        diarizer="ecapa",
+    )
+    assert result.warnings == [voice_pack_analyze.ECAPA_NO_COUNT_WARNING]
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "## Warnings" in report
+    assert "--num-speakers" in report
+    assert "warning:" in capsys.readouterr().err
+
+
+def test_analyze_report_has_no_warnings_section_when_clean(
+    fake_audio: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "out"
+    transcribe, diarize = _make_fakes()
+    result = voice_pack_analyze.analyze(
+        fake_audio, out, transcribe_fn=transcribe, diarize_fn=diarize,
+        diarizer="ecapa", num_speakers=2,
+    )
+    assert result.warnings == []
+    assert "## Warnings" not in (out / "report.md").read_text(encoding="utf-8")
