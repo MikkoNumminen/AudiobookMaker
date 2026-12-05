@@ -764,3 +764,240 @@ def test_output_defaults_under_local():
     """CLAUDE.md: .local/ is the single dev-machine I/O root."""
     args = bwb.parse_args(["--language", "fi", "--words", "yksi"])
     assert str(args.out).startswith(".local")
+
+
+def test_parse_args_pipelines_by_default():
+    args = bwb.parse_args(["--language", "fi", "--words", "yksi"])
+    assert args.serial is False
+    args = bwb.parse_args(["--language", "fi", "--words", "yksi", "--serial"])
+    assert args.serial is True
+
+
+def test_a_run_is_refused_while_another_holds_the_gpu(capsys, monkeypatch,
+                                                      tmp_path):
+    """Two runs once shared the GPU for minutes unnoticed. The second one is
+    refused before it loads anything."""
+    import src.process_lock as process_lock
+
+    # A lock file of the test's own: holding the machine-wide one, even for a
+    # moment, would refuse a real GPU run that happened to start meanwhile.
+    monkeypatch.setattr(process_lock, "_lock_path",
+                        lambda name: tmp_path / f"{name}.lock")
+    with process_lock.single_ml_subprocess_lock():
+        rc = bwb.main(["--language", "fi", "--words", "yksi"])
+    assert rc == 1
+    assert "already running" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Scheduling: serial and pipelined runs keep the same takes
+# ---------------------------------------------------------------------------
+
+
+class _ReplayEngine:
+    """Renders the same audio for the n-th request of the same text,
+    whichever order the requests arrive in, so two schedules can be compared.
+    """
+
+    sr = 24000
+
+    def __init__(self, crash_on=()):
+        import threading
+
+        self.seen: dict[str, int] = {}
+        self.crash_on = set(crash_on)
+        self.lock = threading.Lock()
+
+    def generate(self, text, **kwargs):
+        with self.lock:
+            n = self.seen.get(text, 0)
+            self.seen[text] = n + 1
+        if (text, n) in self.crash_on:
+            raise IndexError("Expected reduction dim 1 to have non-zero size")
+        import zlib
+
+        rng = np.random.default_rng(zlib.crc32(f"{text}|{n}".encode()))
+        # Lengths straddle the duration band so some takes are rejected.
+        seconds = 0.15 + 1.2 * float(rng.random())
+        quiet = np.zeros(int(self.sr * 0.1), dtype="float32")
+        body = _tone(self.sr, seconds, amp=0.2 + 0.6 * float(rng.random()))
+        return np.concatenate([quiet, body, quiet])
+
+
+class _ScriptedWhisper:
+    """Places the word in every carrier except the ones listed as lost, and
+    rejects a finished clip shorter than half a second. Records the thread of
+    every call: the recogniser must only ever run on the caller's thread."""
+
+    def __init__(self, word_of, lost=()):
+        self.word_of = word_of
+        self.lost = set(lost)
+        self.threads: set[str] = set()
+
+    def transcribe(self, path, **kwargs):
+        import threading
+
+        import soundfile as sf
+
+        self.threads.add(threading.current_thread().name)
+        p = Path(path)
+        stem = p.stem.rsplit("_t", 1)[0] if p.parent.name == "carriers" else p.stem
+        word = self.word_of[stem]
+        audio, sr = sf.read(str(p), dtype="float32")
+        seconds = audio.size / sr
+
+        class _Word:
+            def __init__(self, w, s, e):
+                self.word, self.start, self.end = w, s, e
+
+        class _Seg:
+            def __init__(self, words, text):
+                self.words, self.text = words, text
+
+        if p.parent.name == "carriers":
+            if stem in self.lost:
+                return [_Seg([_Word("Juokse", 0.0, seconds)], "Juokse")], None
+            words = [_Word("Kuule,", 0.0, 0.05),
+                     _Word(word, 0.1, max(0.12, seconds - 0.1))]
+            return [_Seg(words, " ".join(w.word for w in words))], None
+        heard = word if seconds >= 0.5 else "kaksi"
+        return [_Seg([], heard + ".")], None
+
+
+def _jobs(roots_dir: Path, words, presets):
+    jobs = []
+    for word in words:
+        for preset in presets:
+            stem = f"{word}_{preset.name}"
+            jobs.append(bwb.Job(
+                index=len(jobs), word=word, preset=preset,
+                carrier=preset.carrier_for(word, "fi"),
+                band=bwb.duration_band(word),
+                target=roots_dir / f"{stem}.wav", stem=stem))
+    return jobs
+
+
+def _run(tmp_path: Path, *, pipelined: bool):
+    words = ["yksi", "kaksi"]
+    presets = [p for p in bwb.PRESETS if p.name in ("scream", "narrate")]
+    out = tmp_path / ("pipelined" if pipelined else "serial")
+    jobs = _jobs(out / "roots", words, presets)
+    word_of = {j.stem: j.word for j in jobs}
+    # One carrier always loses its word, so that job falls back to the bare
+    # word; one take crashes the engine.
+    whisper = _ScriptedWhisper(word_of, lost={"kaksi_scream"})
+    engine = _ReplayEngine(crash_on={(jobs[1].carrier, 0)})
+    done = []
+    bwb.run_jobs(jobs, engine, None, "fi", 3, whisper, out / "carriers",
+                 done.append, pipelined=pipelined)
+    return out, jobs, done, whisper
+
+
+def _summary(job):
+    chosen = job.chosen
+    return (job.stem, None if chosen is None else (
+        chosen["take"], chosen["carrier"], chosen["word_span_s"],
+        chosen["duration_s"], chosen["transcript"]), len(job.takes),
+        sum(1 for t in job.takes if t.get("error")))
+
+
+def test_pipelined_run_keeps_exactly_what_a_serial_run_keeps(tmp_path):
+    """The cut points and the chosen takes are the whole value of this
+    script, so overlapping the GPU and the recogniser must not move one
+    sample of either."""
+    pytest.importorskip("soundfile")
+    s_out, s_jobs, _, _ = _run(tmp_path, pipelined=False)
+    p_out, p_jobs, _, _ = _run(tmp_path, pipelined=True)
+
+    assert [_summary(j) for j in s_jobs] == [_summary(j) for j in p_jobs]
+    s_files = sorted(f.relative_to(s_out) for f in s_out.rglob("*.wav"))
+    p_files = sorted(f.relative_to(p_out) for f in p_out.rglob("*.wav"))
+    assert s_files == p_files and s_files
+    import soundfile as sf
+
+    # Samples, not file bytes: libsndfile stamps the write time into a float
+    # WAV's PEAK chunk, so even two serial runs never match byte for byte.
+    for rel in s_files:
+        s_audio, s_sr = sf.read(str(s_out / rel), dtype="float32")
+        p_audio, p_sr = sf.read(str(p_out / rel), dtype="float32")
+        assert s_sr == p_sr
+        assert np.array_equal(s_audio, p_audio), rel
+
+
+def test_the_scenario_covers_a_fallback_and_a_crash(tmp_path):
+    """Guards the test above: identical output proves little if nothing
+    interesting happened."""
+    pytest.importorskip("soundfile")
+    _, jobs, _, _ = _run(tmp_path, pipelined=True)
+    by_stem = {j.stem: j for j in jobs}
+    assert by_stem["kaksi_scream"].chosen is None or \
+        by_stem["kaksi_scream"].chosen["carrier"] is False
+    assert len(by_stem["kaksi_scream"].takes) == 6, "carrier round + bare round"
+    assert any(t.get("error", "").startswith("IndexError")
+               for t in jobs[1].takes)
+    assert any(j.chosen is not None for j in jobs)
+
+
+def test_every_job_is_reported_once(tmp_path):
+    pytest.importorskip("soundfile")
+    for pipelined in (False, True):
+        _, jobs, done, _ = _run(tmp_path / str(pipelined), pipelined=pipelined)
+        assert sorted(j.index for j in done) == [j.index for j in jobs]
+
+
+def test_the_recogniser_only_runs_on_the_calling_thread(tmp_path):
+    pytest.importorskip("soundfile")
+    import threading
+
+    _, _, _, whisper = _run(tmp_path, pipelined=True)
+    assert whisper.threads == {threading.current_thread().name}
+
+
+def test_a_dead_render_thread_stops_the_run_instead_of_hanging(tmp_path):
+    class _Dies:
+        sr = 24000
+
+        def generate(self, text, **kwargs):
+            raise KeyboardInterrupt  # not an Exception: escapes the take
+
+    preset = next(p for p in bwb.PRESETS if p.name == "basic")
+    jobs = [bwb.Job(index=0, word="yksi", preset=preset, carrier=None,
+                    band=bwb.duration_band("yksi"),
+                    target=tmp_path / "yksi_basic.wav", stem="yksi_basic")]
+    with pytest.raises(RuntimeError, match="render thread died"):
+        bwb.run_jobs(jobs, _Dies(), None, "fi", 2, None, tmp_path,
+                     lambda job: None, pipelined=True)
+
+
+# ---------------------------------------------------------------------------
+# Manifest merging
+# ---------------------------------------------------------------------------
+
+
+def _root(word, expression, lang="fi"):
+    return {"file": f"{lang}/roots/{word}_{expression}.wav", "language": lang,
+            "word": word, "expression": expression}
+
+
+def test_merge_replaces_only_the_keys_it_was_given():
+    base = {"format": bwb.MANIFEST_FORMAT, "roots": [
+        _root("yksi", "scream"), _root("kaksi", "scream"),
+        _root("one", "scream", "en")]}
+    fresh = dict(_root("yksi", "scream"), take=3)
+    merged = bwb.merge_manifest(base, {("fi", "yksi", "scream")}, [fresh])
+    assert [r["word"] for r in merged["roots"]] == ["one", "kaksi", "yksi"]
+    assert next(r for r in merged["roots"] if r["word"] == "yksi")["take"] == 3
+    assert base["roots"][0] == _root("yksi", "scream"), "base left untouched"
+
+
+def test_merge_drops_a_replaced_root_that_failed():
+    base = {"format": bwb.MANIFEST_FORMAT, "roots": [_root("yksi", "scream")]}
+    merged = bwb.merge_manifest(base, {("fi", "yksi", "scream")}, [])
+    assert merged["roots"] == []
+
+
+def test_merge_keeps_the_files_key_order():
+    base = {"format": bwb.MANIFEST_FORMAT, "roots": [], "sample_rate": 24000,
+            "presets": []}
+    merged = bwb.merge_manifest(base, set(), [])
+    assert list(merged) == ["format", "roots", "sample_rate", "presets"]
