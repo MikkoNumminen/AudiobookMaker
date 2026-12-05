@@ -914,6 +914,10 @@ def parse_args(argv=None):
                         "GPU buys nothing and risks an allocator stall")
     p.add_argument("--ref-audio", default=None,
                    help="override the voice reference WAV")
+    p.add_argument("--voice-pack", default=None, type=Path,
+                   help="voice-pack directory: clones from the pack's own clip "
+                        "and applies its LoRA adapter when it has one. "
+                        "--ref-audio still overrides the clip")
     p.add_argument("--no-verify", action="store_true",
                    help="skip the transcript check. The bank is then "
                         "unverified; say so wherever you report the result.")
@@ -988,7 +992,8 @@ def main(argv=None) -> int:
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    engine, ref_wav = _load_engine(device, args.ref_audio, language=lang)
+    engine, ref_wav = _load_engine(device, args.ref_audio, language=lang,
+                                   voice_pack_dir=args.voice_pack)
 
     whisper = None
     if not args.no_verify:

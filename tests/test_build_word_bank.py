@@ -731,6 +731,13 @@ def test_parse_args_defaults():
     assert args.device == "auto"
     assert args.no_verify is False
     assert Path(args.out) == Path(".local/word_bank")
+    assert args.voice_pack is None
+
+
+def test_parse_args_voice_pack_is_a_path():
+    args = bwb.parse_args(["--language", "fi", "--words", "yksi",
+                           "--voice-pack", "packs/some_pack"])
+    assert args.voice_pack == Path("packs/some_pack")
 
 
 def test_parse_args_requires_a_known_language():

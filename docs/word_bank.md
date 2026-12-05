@@ -280,6 +280,12 @@ them.
 English gets more takes because short English words hit the engine crash more
 often than Finnish ones do.
 
+`--voice-pack <dir>` renders the bank in a trained voice instead of the
+default one. It clones from the pack's own clip and applies the pack's LoRA
+adapter when it has one, the same way the audiobook runner does. Give each
+voice its own `--out` directory, because `roots.json` has no field for which
+voice a take came from.
+
 Output lands under `.local/word_bank/`, with a `contact_<word>.mp3` per word
 holding every expression in order. Curation does not wait for anyone to listen
 to those, but listening is the only way to find out whether a preset is worth
