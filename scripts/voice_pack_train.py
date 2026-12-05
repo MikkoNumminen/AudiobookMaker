@@ -64,6 +64,17 @@ FINNISH_T3_FILE = "models/best_finnish_multilingual_cp986.safetensors"
 FINNISH_REVISION = "d15775e1788055e67f49dfc6da402021e51bd0f0"
 
 
+def base_weights_for(language: str) -> str:
+    """Name the T3 weights an adapter for ``language`` is trained on.
+
+    ``fi`` trains on the Finnish finetune (see :func:`load_finnish_t3`);
+    every other language trains on the multilingual base.
+    """
+    if language == "fi":
+        return f"{FINNISH_REPO}/{FINNISH_T3_FILE}@{FINNISH_REVISION}"
+    return "multilingual"
+
+
 def load_finnish_t3(engine: Any, *, download=None, load_file=None) -> tuple[int, int]:
     """Swap the Finnish T3 finetune into ``engine.t3`` in place.
 
@@ -123,10 +134,16 @@ class TrainConfig:
     reduced_mode: bool = False  # True for 10-30 min tier
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serialisable dict (paths are stringified)."""
+        """Return a JSON-serialisable dict (paths are stringified).
+
+        ``base_weights`` is derived, not a field: it records which T3
+        weights the adapter was actually trained on, so adapters from
+        before and after the Finnish-base fix can be told apart.
+        """
         data = asdict(self)
         data["manifest_path"] = str(self.manifest_path)
         data["out_dir"] = str(self.out_dir)
+        data["base_weights"] = base_weights_for(self.language)
         return data
 
 
@@ -699,6 +716,7 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
             f"# speaker={manifest.speaker} "
             f"clips={len(manifest.clips)} "
             f"total_seconds={manifest.total_seconds:.1f}\n"
+            f"# base_weights={base_weights_for(config.language)}\n"
             f"# lora_rank={config.lora_rank} lora_alpha={config.lora_alpha} "
             f"lora_dropout={config.lora_dropout}\n"
             f"# total_steps={total_steps} warmup_steps={warmup_steps} "

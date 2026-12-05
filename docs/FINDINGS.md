@@ -32,7 +32,7 @@ Status values: `open`, `fixed`, `dropped`.
 | # | Status | Area | Summary |
 |---|---|---|---|
 | F-001 | fixed | voice-pack train | Finnish adapters were trained on the wrong base model |
-| F-002 | open | voice-pack train | Adapter metadata does not record which base it was trained on |
+| F-002 | fixed | voice-pack train | Adapter metadata does not record which base it was trained on |
 | F-003 | open | tests | Analyze CLI test uses the real machine-wide ML lock |
 | F-004 | open | voice-pack analyze | Chunked analyze orchestrator is gone but docs and skill still use it |
 | F-005 | open | voice-pack analyze | ECAPA without a speaker count can give every chunk its own speaker |
@@ -60,7 +60,11 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-002: Adapter metadata does not record which base it was trained on
 
-- **Status:** open. Deferred from the PR #212 review.
+- **Status:** fixed on branch `fix/voice-pack-train-base-metadata`. The run's
+  `config.json` and `training.log` record `base_weights`, and
+  `voice_pack_package.py` copies it into the pack's `base_model` unless
+  `--base-model` is given. Packs from before the fix have no record.
+- **Originally:** deferred from the PR #212 review.
 - **What:** `TrainConfig.base_model` stays `chatterbox-multilingual` and
   no revision is recorded, so Finnish adapters from before and after
   F-001 look identical in `config.json` and pack `meta.yaml`.

@@ -499,3 +499,19 @@ def test_load_finnish_t3_raises_when_no_key_matches():
             download=lambda *a, **k: "x",
             load_file=lambda p: {"renamed.w": 1, "renamed.b": 2},
         )
+
+
+def test_config_records_the_base_weights(tmp_path):
+    """Adapters from before and after the Finnish-base fix must be
+    distinguishable from their run config alone (FINDINGS F-002)."""
+    fi = voice_pack_train.TrainConfig(
+        manifest_path=tmp_path / "m.json", out_dir=tmp_path / "o", language="fi"
+    ).to_dict()
+    en = voice_pack_train.TrainConfig(
+        manifest_path=tmp_path / "m.json", out_dir=tmp_path / "o", language="en"
+    ).to_dict()
+    assert fi["base_weights"] == (
+        f"{voice_pack_train.FINNISH_REPO}/{voice_pack_train.FINNISH_T3_FILE}"
+        f"@{voice_pack_train.FINNISH_REVISION}"
+    )
+    assert en["base_weights"] == "multilingual"
