@@ -80,6 +80,15 @@ def load_finnish_t3(engine: Any, *, download=None, load_file=None) -> tuple[int,
     sd = load_file(path)
     sd = {k[3:] if k.startswith("t3.") else k: v for k, v in sd.items()}
     missing, unexpected = engine.t3.load_state_dict(sd, strict=False)
+    if len(unexpected) >= len(sd):
+        # strict=False hides a key-layout change: every key would land in
+        # ``unexpected`` and training would silently run on the multilingual
+        # weights, which is the mismatch this loader exists to prevent.
+        raise RuntimeError(
+            f"Finnish T3 checkpoint {FINNISH_T3_FILE}@{FINNISH_REVISION} "
+            f"loaded no weights ({len(unexpected)} unexpected keys); its key "
+            f"layout no longer matches engine.t3"
+        )
     return len(missing), len(unexpected)
 
 
@@ -259,6 +268,8 @@ def _reconstruct_run_command(config: TrainConfig) -> str:
         str(config.manifest_path),
         "--out",
         str(config.out_dir),
+        "--language",
+        config.language,
         "--base-model",
         config.base_model,
         "--lora-rank",
@@ -839,10 +850,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["fi", "en"],
         default="fi",
         help=(
-            "Language for text tokenisation. Passed as language_id to "
-            "engine.tokenizer.text_to_tokens. Use 'fi' for Finnish voice "
-            "packs (default) and 'en' for English. Unknown values are "
-            "rejected by argparse."
+            "Language for text tokenisation and base weights. Passed as "
+            "language_id to engine.tokenizer.text_to_tokens. 'fi' (default) "
+            "also trains on top of the Finnish T3 finetune that synthesis "
+            "uses for Finnish; 'en' trains on the multilingual base. Unknown "
+            "values are rejected by argparse."
         ),
     )
     parser.add_argument(

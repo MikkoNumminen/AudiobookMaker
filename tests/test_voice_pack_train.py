@@ -449,7 +449,7 @@ def test_load_finnish_t3_strips_prefix_and_loads_non_strict():
         def load_state_dict(self, sd, strict):
             calls["sd"] = sd
             calls["strict"] = strict
-            return ["a"], ["b", "c"]
+            return ["a"], ["b"]
 
     class _Engine:
         t3 = _T3()
@@ -466,7 +466,7 @@ def test_load_finnish_t3_strips_prefix_and_loads_non_strict():
         _Engine(), download=_download, load_file=_load_file
     )
 
-    assert counts == (1, 2)
+    assert counts == (1, 1)
     assert calls["strict"] is False
     assert calls["sd"] == {"tfmr.w": 1, "speech_head.w": 2}
     assert calls["download"] == (
@@ -474,3 +474,28 @@ def test_load_finnish_t3_strips_prefix_and_loads_non_strict():
         voice_pack_train.FINNISH_T3_FILE,
         voice_pack_train.FINNISH_REVISION,
     )
+
+
+def test_reconstructed_command_keeps_language(tmp_path):
+    """--language now picks the base weights, so a rerun must not lose it."""
+    config = voice_pack_train.TrainConfig(
+        manifest_path=tmp_path / "m.json", out_dir=tmp_path / "out", language="en"
+    )
+    cmd = voice_pack_train._reconstruct_run_command(config)
+    assert "--language en" in cmd
+
+
+def test_load_finnish_t3_raises_when_no_key_matches():
+    class _T3:
+        def load_state_dict(self, sd, strict):
+            return [], list(sd)
+
+    class _Engine:
+        t3 = _T3()
+
+    with pytest.raises(RuntimeError, match="loaded no weights"):
+        voice_pack_train.load_finnish_t3(
+            _Engine(),
+            download=lambda *a, **k: "x",
+            load_file=lambda p: {"renamed.w": 1, "renamed.b": 2},
+        )

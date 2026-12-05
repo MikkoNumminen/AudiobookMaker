@@ -1,8 +1,15 @@
 # Voice pack training — end-to-end runbook
 
-How to fine-tune a LoRA adapter on top of the multilingual Chatterbox
-model from a source audio file. Tuned for the current English-audiobook
-use case on a 12 GB RTX 3080 Ti.
+How to fine-tune a LoRA adapter on top of Chatterbox from a source audio
+file. Tuned for a 12 GB RTX 3080 Ti.
+
+Which model the adapter is trained on depends on `--language`. English
+adapters train on the multilingual Chatterbox model. Finnish adapters
+train on the Finnish T3 finetune, because that is the model synthesis
+loads for Finnish before it applies the adapter. An adapter trained on
+one and applied to the other drops words, so the two must always match.
+Finnish adapters trained before this rule (before PR #212) were trained
+on the wrong model and should be retrained.
 
 ## What you need
 
