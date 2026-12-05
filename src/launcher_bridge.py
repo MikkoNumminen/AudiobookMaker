@@ -11,13 +11,21 @@ Edge-TTS and Piper engines don't need this bridge — they run in-process via
 ``src.tts_engine.text_to_speech`` on a background thread.
 
 Why a parser instead of a ``--json-progress`` flag: the runner already uses
-``print(..., flush=True)`` for every meaningful event, stdout is line-
-buffered, and there is no ``tqdm`` bleeding ``\\r`` carriage returns into the
-stream. Regex parsing is cheap and avoids churn on the runner script.
+``print(..., flush=True)`` for every meaningful event, so regex parsing is
+cheap and avoids churn on the runner script.
+
+The pipe is opened BINARY and UNBUFFERED, and lines are split here (see
+``iter_lines``) rather than by text-mode ``readline``. Anything the child
+emits, including a dependency's ``\\r``-updated progress bar, counts as the
+child being alive before it counts as anything else. That is what the idle
+watchdog needs, and what a line-oriented reader could not promise: liveness
+would have depended on the newline handling, which is not a property anyone
+would think to preserve while changing an encoding or a buffer size.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import re
@@ -30,7 +38,94 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import IO, Callable, Iterator, Optional
+
+logger = logging.getLogger(__name__)
+
+# One read syscall's worth. Large enough that a chatty runner is not read a
+# byte at a time, small enough that it is never a meaningful buffer.
+_READ_CHUNK_BYTES = 65536
+
+# Both line terminators, found in one pass.
+_LINE_TERMINATOR_RE = re.compile(rb"[\r\n]")
+
+
+# A "line" longer than this is flushed as one anyway. Without a cap, output
+# that never contains a terminator (a stray binary write into the merged
+# stderr, a giant single-line traceback repr) grows the buffer to the full
+# payload with nothing reaching the event queue, so the GUI shows a frozen run
+# and the memory is only released when the child exits.
+_MAX_LINE_BYTES = 1 << 20
+
+
+def iter_lines(
+    stream: "IO[bytes]",
+    on_bytes: Optional[Callable[[], None]] = None,
+) -> "Iterator[str]":
+    """Yield decoded lines from a BLOCKING BINARY stream, one at a time.
+
+    ``on_bytes`` is called for every chunk of bytes read, before any of it is
+    interpreted. That callback is the whole point of this function existing.
+
+    The reader used to be ``iter(stream.readline, "")`` on a text-mode pipe,
+    and liveness was stamped per LINE. That made "is the child alive" depend
+    on a property of the line parser: it worked only because ``text=True``
+    turns a lone carriage return into a line terminator, so a progress bar
+    that emits ``
+`` and never ``
+`` still produced lines. True at the time,
+    verified, and silently broken by any future change to encoding, buffering
+    or newline handling - at which point a working runner looks wedged and the
+    idle watchdog terminates it.
+
+    Reading bytes and splitting lines here separates the two questions. A byte
+    arriving means the child is alive, whatever the bytes turn out to mean.
+    Both terminators are handled explicitly, so nothing depends on the
+    platform's universal-newline behaviour any more.
+
+    BLOCKING is a precondition. A raw non-blocking stream returns ``None``
+    when no data is ready, which is not EOF; treating it as EOF would close
+    the pipe and report a clean drain while the child was still producing
+    output. ``None`` is skipped rather than trusted.
+
+    A ``
+
+`` pair yields an empty line between the two terminators; callers
+    already skip empty lines. Decoding is per line with ``errors="replace"``,
+    so a chunk boundary landing mid-character cannot mangle it - the bytes
+    stay in the buffer until the line is complete.
+    """
+    buf = bytearray()
+    while True:
+        chunk = stream.read(_READ_CHUNK_BYTES)
+        if chunk is None:
+            # Non-blocking stream with nothing ready. Not EOF.
+            continue
+        if not chunk:
+            break
+        if on_bytes is not None:
+            on_bytes()
+        buf.extend(chunk)
+        # One scan per line from a moving offset, rather than two full-buffer
+        # `find` probes and a memmove per line. On a newline-only stream the
+        # carriage-return probe used to rescan the whole buffer to find
+        # nothing, once per line: measured at 128 MB of scanning for 61 KB of
+        # input, on the GUI's reader thread.
+        pos = 0
+        while True:
+            match = _LINE_TERMINATOR_RE.search(buf, pos)
+            if match is None:
+                break
+            yield buf[pos:match.start()].decode("utf-8", "replace")
+            pos = match.end()
+        if pos:
+            del buf[:pos]
+        if len(buf) >= _MAX_LINE_BYTES:
+            yield buf.decode("utf-8", "replace")
+            buf.clear()
+    if buf:
+        yield buf.decode("utf-8", "replace")
+
 
 # ---------------------------------------------------------------------------
 # Event types
@@ -42,8 +137,9 @@ class ProgressEvent:
     """One progress event parsed from the runner's stdout."""
 
     kind: str
-    """One of: setup_total, setup_cached, chapter_start, chunk, chapter_done,
-    full_done, done, error, signal, log, exit."""
+    """One of: setup_total, setup_cached, setup_loading, gpu_fallback,
+    chapter_start, chunk, chapter_done, full_done, done, error, signal, log,
+    exit."""
 
     chapter_idx: int = 0  # 1-based
     chapter_total: int = 0
@@ -57,6 +153,11 @@ class ProgressEvent:
     output_path: str = ""
     returncode: int = 0
     raw_line: str = ""
+    # kind="gpu_fallback": the GPU has no kernels in the installed torch build,
+    # so the runner carries on on the CPU.
+    gpu_name: str = ""
+    gpu_capability: str = ""
+    torch_build: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +198,9 @@ class ChatterboxLineParser:
     # the GUI can show "Loading engine…" with an animated bar instead of a
     # frozen-looking 0%.
     _SETUP_LOADING_RE = re.compile(r"^\[setup\] (?:starting engine|loading TTS engine)")
+    _GPU_FALLBACK_RE = re.compile(
+        r"^\[setup\] gpu fallback: gpu=(.+?); capability=(\S+); torch=(\S+)$"
+    )
     _CHAPTER_START_RE = re.compile(
         r"^\[chapter (\d+)/(\d+)\] idx=(\d+) title=(.+?) chunks=(\d+)"
     )
@@ -249,6 +353,16 @@ class ChatterboxLineParser:
         if self._SETUP_LOADING_RE.match(line):
             return ProgressEvent(kind="setup_loading", raw_line=line)
 
+        m = self._GPU_FALLBACK_RE.match(line)
+        if m:
+            return ProgressEvent(
+                kind="gpu_fallback",
+                gpu_name=m.group(1),
+                gpu_capability=m.group(2),
+                torch_build=m.group(3),
+                raw_line=line,
+            )
+
         m = self._CHAPTER_START_RE.match(line)
         if m:
             return ProgressEvent(
@@ -324,6 +438,13 @@ class _RunnerState:
     # _SHUTDOWN_WAIT_S — the cause of the "crashes every few chunks" and the
     # assembly-phase failures on long books.
     cancel_requested: threading.Event = field(default_factory=threading.Event)
+    # Monotonic timestamp of the last stdout line the reader saw. The waiter
+    # uses it to tell "still working, just slow" from "wedged", which a
+    # total-runtime ceiling cannot do. Written by the reader thread and read by
+    # the waiter thread; a float assignment is atomic under the GIL and a
+    # slightly stale read only delays the idle check by one poll slice, so no
+    # lock is needed.
+    last_output_at: float = field(default_factory=time.monotonic)
 
 
 class ChatterboxRunner:
@@ -407,7 +528,6 @@ class ChatterboxRunner:
 
         env = isolated_python_env()
         env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
         # Silence tqdm progress bars from HuggingFace downloads — their
         # carriage returns would pollute the line-based parser.
         env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
@@ -429,10 +549,11 @@ class ChatterboxRunner:
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+            # BINARY and unbuffered. `iter_lines` reads bytes, stamps
+            # liveness on each chunk, then splits and decodes. Text mode
+            # would put the newline handling back between the child and
+            # the watchdog, which is the coupling this removes.
+            bufsize=0,
             env=env,
             creationflags=creationflags,
         )
@@ -523,12 +644,21 @@ class ChatterboxRunner:
     # Internal threads
     # ------------------------------------------------------------------
 
+    def _mark_alive(self) -> None:
+        """Record that the child produced output just now.
+
+        Called per chunk of BYTES, before anything interprets them, so a
+        burst of output the parser later discards still counts as the
+        child being alive. The waiter compares this against the idle
+        budget; getting it wrong terminates a working runner.
+        """
+        self._state.last_output_at = time.monotonic()
+
     def _reader_loop(self, parser: ChatterboxLineParser) -> None:
         proc = self._state.proc
         assert proc is not None and proc.stdout is not None
         try:
-            for raw in iter(proc.stdout.readline, ""):
-                line = raw.rstrip("\r\n")
+            for line in iter_lines(proc.stdout, self._mark_alive):
                 if not line:
                     continue
                 # Reframe known-benign upstream chatterbox noise (the
@@ -536,6 +666,9 @@ class ChatterboxRunner:
                 # s3gen flow out-of-range "ERROR" + follow-up pair) into a
                 # single neutral info line — or drop the follow-up — before the
                 # line enters the tail buffer or the severity-routing pipeline.
+                #
+                # Liveness is NOT stamped here: `iter_lines` already did it,
+                # per chunk of bytes, before any of this ran. See _mark_alive.
                 rewritten = parser.rewrite_upstream_noise(line)
                 if rewritten is None:
                     continue
@@ -583,11 +716,23 @@ class ChatterboxRunner:
     # mid-flight, and the assembly phase failing on 200-chunk books).
     _SHUTDOWN_WAIT_S: float = 60.0
     _TERMINATE_GRACE_S: float = 5.0
-    # Absolute ceiling for an un-cancelled run — a backstop against a runner
-    # that wedges on a stuck cleanup (rare on Windows, but seen during torch
-    # teardown) and never exits. Set generously so it can never clip a real
-    # synthesis; even a very long book finishes well inside this.
-    _MAX_RUN_S: float = 12 * 3600.0
+    # Backstop against a runner that wedges on a stuck cleanup (rare on
+    # Windows, but seen during torch teardown) and never exits.
+    #
+    # This used to be a 12-hour ceiling on TOTAL runtime, with a comment
+    # asserting that "even a very long book finishes well inside this". That
+    # was wrong. A book-length conversion on a mid-range GPU is a 14-hour job,
+    # and the ceiling terminated one at the 12-hour mark — silently, because
+    # terminate() produces no traceback, and invisibly, because the GUI had no
+    # exit branch at the time.
+    #
+    # Total runtime cannot distinguish "slow" from "stuck". Silence can: the
+    # runner prints a line per chunk, so 45 minutes with nothing on stdout
+    # means it is not working. The absolute ceiling is kept purely as a
+    # last-resort guard against a runner that somehow keeps chattering
+    # forever, and is set far beyond any real book.
+    _MAX_IDLE_S: float = 45 * 60.0
+    _MAX_RUN_S: float = 72 * 3600.0
     # Poll slice while waiting for natural completion — small enough that a
     # cancel request is honoured promptly, large enough to be free.
     _POLL_INTERVAL_S: float = 1.0
@@ -632,10 +777,16 @@ class ChatterboxRunner:
         Normal completion is effectively unbounded: a long synthesis plus the
         final MP3 assembly can run for many minutes with no output, so we poll
         ``proc.wait`` in short slices rather than imposing a single timeout.
-        Two conditions switch us to the bounded terminate/kill escalation:
+        Three conditions switch us to the bounded terminate/kill escalation:
 
-        * a ``cancel()`` request (clean, user-initiated stop), or
-        * the absolute ``_MAX_RUN_S`` ceiling (a genuinely wedged runner).
+        * a ``cancel()`` request (clean, user-initiated stop),
+        * ``_MAX_IDLE_S`` with nothing on stdout (a genuinely wedged runner), or
+        * the absolute ``_MAX_RUN_S`` backstop.
+
+        The idle check is the one that matters. A long book is legitimately a
+        many-hour job, so elapsed time says nothing about health, but the
+        runner prints a line per chunk: prolonged silence is the actual signal
+        that it has stopped working.
         """
         start = time.monotonic()
         while True:
@@ -645,7 +796,18 @@ class ChatterboxRunner:
                 pass
             if self._state.cancel_requested.is_set():
                 return self._escalate_shutdown(proc)
-            if time.monotonic() - start > self._MAX_RUN_S:
+            now = time.monotonic()
+            if now - self._state.last_output_at > self._MAX_IDLE_S:
+                logger.warning(
+                    "runner produced no output for %.0f s; treating as wedged",
+                    now - self._state.last_output_at,
+                )
+                return self._escalate_shutdown(proc)
+            if now - start > self._MAX_RUN_S:
+                logger.warning(
+                    "runner exceeded the %.0f h absolute ceiling",
+                    self._MAX_RUN_S / 3600.0,
+                )
                 return self._escalate_shutdown(proc)
 
     def _escalate_shutdown(self, proc: subprocess.Popen) -> int:
@@ -692,6 +854,14 @@ def isolated_python_env() -> dict:
     for leak in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
         env.pop(leak, None)
     env["PYTHONNOUSERSITE"] = "1"
+    # A piped stdout on Windows defaults to the ANSI codepage (cp1252), and
+    # the runner prints its own path first thing. An install folder whose
+    # name cp1252 cannot encode killed the smoke test with
+    # UnicodeEncodeError before it checked anything, so Repair could never
+    # pass on that machine while Convert (which already set this) worked.
+    # ":replace" so a lone surrogate (possible in a Windows file name) prints
+    # as "?" instead of raising, the same as the runner's own reconfigure.
+    env["PYTHONIOENCODING"] = "utf-8:replace"
     return env
 
 

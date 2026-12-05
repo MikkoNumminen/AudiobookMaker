@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-APP_VERSION = "3.22.0"
+APP_VERSION = "3.24.3"
 GITHUB_REPO = "MikkoNumminen/AudiobookMaker"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_DIR = Path(tempfile.gettempdir()) / "audiobookmaker-update"
@@ -254,31 +254,96 @@ def _extract_sha256(release_notes: str) -> str | None:
     return None
 
 
+# The pipeline closes the news with this sentinel, so the boundary between
+# what the user reads and the machine tail is stated rather than guessed.
+# build-release.yml emits it; keep the two in step.
+WHATS_NEW_END_MARKER = "<!-- /whats-new -->"
+_WHATS_NEW_END_RE = re.compile(r"^<!--\s*/whats-new\s*-->$")
+
+# The pipeline's own tail headings. These end the news whatever else the body
+# contains, so a sentinel that was moved or lost cannot turn install steps and
+# hashes into banner text.
+#
+# Matched EXACTLY, not by prefix. An earlier `(?:installation|cli)\b` form also
+# matched news headings: "### CLI gets a resume flag" is a plausible section
+# for a project that ships a CLI, and it silently truncated the banner there,
+# dropping every section after it. The exact form leaves such titles alone.
+#
+# Safe for bodies published before the sentinel existed, which are fixed
+# content and were checked: v3.17.2 through v3.23.0 all use these two headings
+# verbatim, with a `---` rule before the hash block.
+_TAIL_HEADING_RE = re.compile(
+    r"(?i)^(?:"
+    r"#{1,6}\s*installation\s*$"
+    r"|#{1,6}\s*cli\s*\(command-line interface\)\s*$"
+    r")"
+)
+
+# Weaker markers, trusted only for bodies with no sentinel. A `---` rule and a
+# line opening with a hash are both legitimate inside release notes, so they
+# may only end the news when nothing better says where it stops.
+_LEGACY_STOP_RE = re.compile(r"(?i)^(?:(?:cli:\s*)?sha-?256:|-{3,}\s*$)")
+_WHATS_NEW_HEADING_RE = re.compile(r"(?i)^#{1,6}\s*what['’]?s new\s*:?\s*$")
+_RELEASE_TITLE_RE = re.compile(r"(?i)^##\s+audiobookmaker\b")
+
+
 def extract_whats_new(release_notes: str) -> str:
     """Pull the human-readable "What's new" section out of a release body.
 
     The release pipeline writes a structured body (see build-release.yml): a
-    ``## AudiobookMaker <ver>`` title, a ``### What's new`` section, then
-    ``### Installation``, ``### CLI``, and machine-only ``SHA-256:`` lines. The
-    update banner only wants the "What's new" prose, so return that section's
-    text with the trailing technical sections stripped. Returns "" when the
-    body has no such section (older or hand-written releases) so the caller can
-    simply hide the expander rather than show a wall of markdown.
+    ``## AudiobookMaker <ver>`` title, the news prose, then ``### Installation``,
+    ``### CLI``, and machine-only ``SHA-256:`` lines. The update banner wants
+    only the news, so return everything between the title and that tail.
+
+    Capture must NOT stop at the first heading it meets. The news prose carries
+    its own ``###`` sub-headings, so stopping at any heading truncated the
+    banner to nothing the moment the notes grew sections.
+
+    Where the news ends is taken from the ``<!-- /whats-new -->`` sentinel the
+    pipeline emits rather than inferred from wording, together with the
+    pipeline's exact tail headings, which end the news in every body so a
+    misplaced sentinel cannot spill the tail into the banner. The weaker
+    markers, a ``---`` rule and a line opening with a hash, are ordinary
+    content inside release notes and are honoured only when no sentinel is
+    present.
+
+    Older bodies put the news under a literal ``### What's new`` heading. That
+    still works and takes precedence over the title as the starting point.
+    Returns "" when neither marker is present (hand-written releases) so the
+    caller can hide the expander rather than show a wall of markdown.
     """
     if not isinstance(release_notes, str) or not release_notes.strip():
         return ""
+    lines = release_notes.splitlines()
+
+    # Prefer an explicit "What's new" heading; fall back to the release title.
+    start: int | None = None
+    for i, line in enumerate(lines):
+        if _WHATS_NEW_HEADING_RE.match(line.strip()):
+            start = i + 1
+            break
+    if start is None:
+        for i, line in enumerate(lines):
+            if _RELEASE_TITLE_RE.match(line.strip()):
+                start = i + 1
+                break
+    if start is None:
+        return ""
+
+    region = lines[start:]
+    # A body that says where its news ends does not need the weak markers, and
+    # running them anyway cut the banner short: `---` is ordinary markdown, so
+    # a rule between sections or a setext underline ended capture mid-way.
+    # Presence is tested inside the captured region, so a stray sentinel above
+    # the start marker cannot disable the fallback for a body that needs it.
+    has_sentinel = any(_WHATS_NEW_END_RE.match(ln.strip()) for ln in region)
+
     out: list[str] = []
-    capturing = False
-    for line in release_notes.splitlines():
+    for line in region:
         stripped = line.strip()
-        if not capturing:
-            # Begin at the "What's new" heading — tolerant of ## / ###, the
-            # straight or curly apostrophe, and an optional trailing colon.
-            if re.match(r"#{1,6}\s*what['’]?s new\s*:?\s*$", stripped, re.IGNORECASE):
-                capturing = True
-            continue
-        # Stop at the next markdown heading or the SHA-256 / CLI-SHA block.
-        if stripped.startswith("#") or re.match(r"(?i)^(cli:\s*)?sha-?256:", stripped):
+        if _WHATS_NEW_END_RE.match(stripped) or _TAIL_HEADING_RE.match(stripped):
+            break
+        if not has_sentinel and _LEGACY_STOP_RE.match(stripped):
             break
         out.append(line)
     # Drop leading/trailing blank lines so the banner text is tight.
@@ -875,7 +940,9 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '$timer.Add_Tick({ $form.Close() })\n'
         '$timer.Start()\n'
         '$form.ShowDialog() | Out-Null\n',
-        encoding="utf-8",
+        # With a BOM: Windows PowerShell 5.1 reads a BOM-less script in the
+        # ANSI codepage and would garble a non-ASCII icon path.
+        encoding="utf-8-sig",
     )
 
     # Guard the f-string substitutions below — any batch metacharacter in
@@ -895,14 +962,33 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     except OSError as exc:
         logger.debug("Could not create update-result dir: %s", exc)
 
+    # The paths reach the script through its environment, never through the
+    # file. cmd.exe decodes a .bat in the OEM codepage (cp850 on Finnish
+    # Windows), so a UTF-8 "Äänikirjat" baked into the file arrived as
+    # "├ä├ñnikirjat": the silent install went to that new folder and the app
+    # relaunched from it, one more layer of garbling on every update.
+    # Environment variables are UTF-16, so they reach the installer intact
+    # whatever the codepage. The same holds for a non-ASCII user name in
+    # %TEMP% and in UPDATE_RESULT.
+    script_env = {
+        **os.environ,
+        "ABM_INSTALLER": str(installer_path),
+        "ABM_APPEXE": app_exe,
+        "ABM_APPDIR": current_install_dir,
+        "ABM_LOG": str(log_file),
+        "ABM_SPLASH": str(splash_ps1),
+        "ABM_RESULT": str(UPDATE_RESULT),
+        "ABM_APPEXE_NAME": app_exe_name,
+    }
+
     lines = [
         "@echo off",
-        f'set "INSTALLER={installer_path}"',
-        f'set "APPEXE={app_exe}"',
-        f'set "APPDIR={current_install_dir}"',
-        f'set "LOG={log_file}"',
-        f'set "SPLASH={splash_ps1}"',
-        f'set "RESULT={UPDATE_RESULT}"',
+        'set "INSTALLER=%ABM_INSTALLER%"',
+        'set "APPEXE=%ABM_APPEXE%"',
+        'set "APPDIR=%ABM_APPDIR%"',
+        'set "LOG=%ABM_LOG%"',
+        'set "SPLASH=%ABM_SPLASH%"',
+        'set "RESULT=%ABM_RESULT%"',
         "",
         'echo [%date% %time%] Update script started >> "%LOG%"',
         # Bring up the splash immediately (fire-and-forget — has its own
@@ -917,7 +1003,7 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         # multi-instance jam (observed in the field). Killing our own image by
         # name is safe here: the only thing that starts the app again is the
         # relaunch below, which runs after the install completes.
-        f'taskkill /F /IM "{app_exe_name}" >NUL 2>&1',
+        'taskkill /F /IM "%ABM_APPEXE_NAME%" >NUL 2>&1',
         "waitfor /t 2 AudiobookMakerSettle 2>NUL",
         'echo [%date% %time%] Running installer... >> "%LOG%"',
         '"%INSTALLER%" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES /DIR="%APPDIR%"',
@@ -935,7 +1021,8 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         'echo [%date% %time%] Done. >> "%LOG%"',
         'del "%~f0"',
     ]
-    relaunch_bat.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+    # ASCII on purpose: anything else would be decoded in the OEM codepage.
+    relaunch_bat.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
 
     # If Popen raises (e.g. cmd.exe missing, OSError, permission denied),
     # the splash .ps1 and relaunch .bat we just wrote would leak into
@@ -946,6 +1033,7 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         subprocess.Popen(
             ["cmd.exe", "/c", str(relaunch_bat)],
             creationflags=subprocess.CREATE_NO_WINDOW,
+            env=script_env,
         )
     except BaseException:
         splash_ps1.unlink(missing_ok=True)

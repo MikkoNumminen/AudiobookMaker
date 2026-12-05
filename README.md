@@ -34,12 +34,14 @@ https://github.com/MikkoNumminen/AudiobookMaker/raw/master/assets/demos/english_
 
 ## What's new
 
-**v3.22.0 — Convert is more reliable, and the app shows what it's doing:**
+**v3.23.0: pick up where a conversion stopped, and hear where chapters begin:**
 
-- **No more stuck "Converting…"** — if the synthesis engine crashes mid-run, the app now notices, shows the error, and returns to a ready state instead of leaving the progress bar spinning forever with every button greyed out.
-- **"Loading engine…" while the model loads** — picking the Chatterbox engine loads several gigabytes of model into memory before the first audio appears. The app now animates the bar and says "Loading engine…" during that wait, so a slow first run no longer looks frozen.
-- **Messy documents read cleanly** — real PDFs, EPUBs, and Word files are full of invisible formatting characters (non-breaking spaces, zero-width joiners, odd Unicode spaces). The text cleaner now folds or strips them before synthesis, so the voice reads the actual words instead of choking on hidden markup.
-- **Fewer leaks and crashes under the hood** — temporary build files are cleaned up after every Chatterbox run, an over-long unbroken word can no longer jam the chunker, a malformed progress line can't silently kill a run, and a stalled engine subprocess is cleaned up instead of left orphaned.
+- **Continue an interrupted conversion.** If a conversion stops before it finishes, a **Continue** button picks it up where it left off and reuses the parts already made. You do not have to add the file again, and it tells you how much is already done. If it stops while you are away, the app tries once more on its own and says so afterwards.
+- **Long books are no longer cut short.** A conversion that ran past 12 hours used to be stopped by the app itself. That limit is gone. A book-length conversion on a mid-range graphics card can take 14 hours or more, and that is now a normal job rather than one that gets killed near the end.
+- **You can hear where a new chapter starts.** Headings get a clear pause on both sides instead of running straight into the text. Works in Finnish and English, and for PDF, EPUB, Word and plain text.
+- **Long chapters are saved in parts.** A very long chapter is written as several numbered files, so you get audio you can listen to sooner and keep what was finished if something goes wrong late in a run.
+- **Finnish legal texts read correctly.** Section signs, chapter and section references, court decisions and law abbreviations are read as words instead of being skipped or read as something else.
+- **Fixes.** Silence trimming at the edges of each part now actually runs (it never did before), clock times are read as times rather than ratios, a failed conversion shows an error instead of looking busy forever, and the time estimate no longer drifts upward on long runs.
 
 Older releases are listed in [docs/RELEASES.md](docs/RELEASES.md).
 
@@ -78,7 +80,7 @@ Local neural TTS that runs entirely on CPU. After the first voice download (~60 
 
 The interesting one. Chatterbox is an open-source neural TTS from Resemble AI; `Finnish-NLP/Chatterbox-Finnish` is a Finnish fine-tune by the Finnish-NLP organization. Together they produce the best Finnish voice quality in this app — close to commercial audiobook quality on prepared text — and the engine supports **reference-clip voice imitation** at synthesis time (no training step).
 
-**How end users get Chatterbox.** The model weights (~15 GB) aren't bundled into the installer — they would balloon it past usability. Instead, open the app, click **Install engines…** in the Settings panel, and the GUI downloads the Chatterbox venv and the Finnish-NLP model on demand. After that initial setup, Chatterbox works fully offline. The default voice is **Grandmom** (Isoäiti in the app), a warm elderly speaker — nobody recorded her; she's the natural default of the upstream Finnish-NLP finetune. How Grandmom is produced in each language is documented in two companion docs: [docs/finnish_grandmom.md](docs/finnish_grandmom.md) (Isoäiti — Finnish T3 finetune default voice + 19-pass Finnish normalizer) and [docs/english_grandmom.md](docs/english_grandmom.md) (Route B v2 — multilingual base + Grandmom reference WAV, plus known prosody quirks).
+**How end users get Chatterbox.** The model weights (~15 GB) aren't bundled into the installer — they would balloon it past usability. Instead, open the app, click **Install engines…** in the Settings panel, and the GUI downloads the Chatterbox venv and the Finnish-NLP model on demand. After that initial setup, Chatterbox works fully offline. The default voice is **Grandmom** (Isoäiti in the app), a warm elderly speaker — nobody recorded her; she's the natural default of the upstream Finnish-NLP finetune. How Grandmom is produced in each language is documented in two companion docs: [docs/finnish_grandmom.md](docs/finnish_grandmom.md) (Isoäiti — Finnish T3 finetune default voice + 24-pass Finnish normalizer) and [docs/english_grandmom.md](docs/english_grandmom.md) (Route B v2 — multilingual base + Grandmom reference WAV, plus known prosody quirks).
 
 **How developers get voice cloning.** The voice-cloning pipeline that produces a custom voice pack from a sample of your own voice (analyze → export → train → package) lives in `scripts/voice_pack_*.py` and is **dev-only** — it needs a `HF_TOKEN` and a Python environment with CUDA. See [docs/DEVELOPER_SETUP.md](docs/DEVELOPER_SETUP.md). The GUI consumes the resulting voice packs via its **Import voice pack…** button; it does not produce them.
 
@@ -115,13 +117,16 @@ Requires Python ≥ 3.10, PyTorch ≥ 2.5 with CUDA ≥ 12.0, NVIDIA GPU with ~8
 - **OCR fallback for scanned PDFs** via ocrmypdf + Tesseract. If PyMuPDF can't extract selectable text (because the PDF is image-based), the app falls back to OCR. The Windows installer bundles Tesseract + Finnish and English language packs; developers install Tesseract separately. Details: [docs/OCR_FALLBACK.md](docs/OCR_FALLBACK.md).
 - **Automatic chapter detection.**
 - **Context-aware sentence splitter** handling Finnish and English abbreviations, initials, decimals, and domain names.
-- **Finnish text normalizer** with 22 normalization passes covering `-ismi` / `-tio` stems, abbreviations, ordinals, Latin phrases, Roman numerals, compound-word seam splitting, colon-suffixed numerals (`20:een`), colon ratios (`1:5` → "yksi viiteen"), case clitics on acronyms (`README:en`), space-separated thousands (`3 755 242`), version numbers (`3.20.0`), maths symbols, and acronym handling. 330+ unit tests for this module alone. The reason this is here at all is that Finnish TTS pronunciation gets weird in predictable ways, and the normalizer is what makes the difference between "robotic" and "audiobook-grade".
+- **Finnish text normalizer** with 24 normalization passes covering `-ismi` / `-tio` stems, abbreviations, ordinals, Latin phrases, Roman numerals, compound-word seam splitting, colon-suffixed numerals (`20:een`), colon ratios (`1:5` → "yksi viiteen"), case clitics on acronyms (`README:en`), space-separated thousands (`3 755 242`), version numbers (`3.20.0`), maths symbols, and acronym handling. 480+ unit tests for this module alone. The reason this is here at all is that Finnish TTS pronunciation gets weird in predictable ways, and the normalizer is what makes the difference between "robotic" and "audiobook-grade".
 - **Preview button** — auditions an engine + voice on short text before committing to a full conversion. Use it. A 6-hour conversion in the wrong voice is no fun.
 - **Make sample** — synthesizes only the first ~30 seconds and saves it next to where the full run would land, so you can A/B engines or voices in under a minute.
 - **Import voice pack** — point the GUI at a voice pack folder produced by the dev-only voice-cloning pipeline and the cloned voice appears in the Voice dropdown.
 - **Voice design text field** for natural-language voice direction (VoxCPM2 only).
 - **Session memory** — remembers last-used engine, voice, language, speed, reference audio, and voice description between runs (`~/.audiobookmaker/config.json`).
 - **Silence trimming between chunks** for seamless playback.
+- **Audible heading pauses** — a chapter or section title gets a clear pause on both sides instead of running straight into the first sentence. Works in Finnish and English across PDF, EPUB, DOCX and plain text.
+- **Resume an interrupted conversion** — if a run stops before it finishes, a **Continue** button picks it up from the parts already made, so you don't re-add the file or wait through the book again. The app retries once on its own first and tells you whether that happened.
+- **Long chapters written in parts** — a very long chapter becomes several numbered files, so you can start listening sooner and a failure late in a run doesn't cost you the parts that finished.
 - **Single combined MP3 or one file per chapter** (one-per-chapter currently Edge-TTS only).
 - **CustomTkinter GUI** (modern Tk theme).
 - **Built-in CLI** for batch conversion, scripting, and headless use. Full reference: [docs/CLI.md](docs/CLI.md).
@@ -177,7 +182,7 @@ If you don't trust an unsigned installer (a reasonable default), build it yourse
 - **"One MP3 per chapter" works only with Edge-TTS currently.** Piper, Chatterbox, and VoxCPM2 produce a single combined MP3.
 - **GPU engines need an NVIDIA card with ~8 GB VRAM and CUDA 12+.** No CPU fallback exists. On unsupported machines, these engines show as unavailable in the dropdown and the rest of the app keeps working normally.
 - **Reference-clip quality matters.** A noisy reference produces a noisy result — true for both the dev-only voice-cloning pipeline (which trains a voice pack from a recording) and the GUI's reference-clip voice imitation (Chatterbox / VoxCPM2, which uses the clip at synthesis time). The audio preflight check exists for a reason; don't bypass it.
-- **English Grandmom can mishandle certain prosodic transitions.** The reference clip for the English path is Finnish, so some Finnish rhythm leaks into the English output — periods don't always produce English-style pauses, and sentence-final words like `"up."` can trigger slurred transitions or hallucinated filler tokens. Workarounds: raise `--chunk-chars` to force single-chunk synthesis, or reword to avoid the trigger words. Full details: [docs/english_grandmom.md](docs/english_grandmom.md).
+- **English Grandmom can mishandle certain prosodic transitions.** The reference clip for the English path is Finnish, so some Finnish rhythm leaks into the English output, and periods don't always produce English-style pauses. Raising `--chunk-chars` to force single-chunk synthesis usually helps. Full details: [docs/english_grandmom.md](docs/english_grandmom.md).
 
 ## Command-line use
 
@@ -281,7 +286,7 @@ Run tests:
 pytest tests/
 ```
 
-The suite is 3000+ tests in flat `tests/test_*.py` files that mirror the `src/` module names — to test one module, run its file (`pytest tests/test_tts_audio.py`). Three things worth knowing before you dig in:
+The suite is 3,900+ tests in flat `tests/test_*.py` files that mirror the `src/` module names — to test one module, run its file (`pytest tests/test_tts_audio.py`). Three things worth knowing before you dig in:
 
 - Tests marked `slow` run a real TTS engine end-to-end. The pre-commit hook skips them (`-m "not slow"`); a plain `pytest tests/` runs everything.
 - `tests/conftest.py` blocks outbound network connections, so a test that needs an external service must mock it explicitly — a hung "downloading model" test means a missing mock, not a slow network.
@@ -297,29 +302,12 @@ See [BUILDING.md](BUILDING.md) for full Windows installer build instructions.
 
 This project is set up for AI-assisted development: rules in [CLAUDE.md](CLAUDE.md), runbooks in [`.claude/skills/`](.claude/skills/), auto-generated CLI reference, contract tests that catch drift. Starting a session? [docs/AGENT_QUICKSTART.md](docs/AGENT_QUICKSTART.md) is the one-screen fast path. For the full picture (or to copy the pattern to your own project), read [docs/AI_FIRST_GUIDE.md](docs/AI_FIRST_GUIDE.md) — it explains how the four pillars (project rules, auto-memory, skills, tests) interlock.
 
-#### Skill catalog (audited 2026-05-19; 4 skills retired)
+#### Skill catalog
 
-13 in-repo skills under `.claude/skills/`. Per-session cost when not invoked: ~30 tokens each (catalog entry only). Per-invocation cost: the SKILL.md body loads. The 2026-05-19 audit retired four skills that either duplicated CLAUDE.md rules (which auto-load every session) or had zero recorded invocations and trivially-rederivable workflows: `audit-followup`, `commit-then-scan`, `pre-push-scan`, `scanned-pdf-to-audiobook`. Two skills (`engine-venv-triage`, `narrate-texts`) landed after the audit and have not yet been through an audit pass.
-
-**Body size** is the per-invocation load. **Saves/inv** is the rough order-of-magnitude tokens saved versus an agent re-deriving the workflow from first principles. **Usage** is rough 90-day evidence (artefacts on disk, commit log, tool runs).
-
-| Skill | Body | Saves/inv | 90-day usage | Verdict |
-|---|---|---|---|---|
-| [`ai-codegen-smell-audit`](.claude/skills/ai-codegen-smell-audit/SKILL.md) | ~7.3k | ~5–6k | 2 audits + heavy iteration | **KEEP** — load-bearing, non-derivable taxonomy |
-| [`audit`](.claude/skills/audit/SKILL.md) | ~4.8k | ~3–4k | 3 reports landed | **TRIMMED + CALIBRATED 2026-05-20** — Python-only Phase 1; added a Calibration section listing 8 recurring FP patterns (Tkinter single-threaded, `stderr=STDOUT`, CTkImage materialization, etc.) baked from the 2026-05-19 audit's 18 FPs; calibration directive embedded inside each of the 5 subagent template fences so subagents actually receive it |
-| [`ci-failure-triage`](.claude/skills/ci-failure-triage/SKILL.md) | ~1.9k | ~1k | 22 `fix(ci):` commits | **KEEP** — high recurrence; ordering is non-obvious |
-| [`copyright-scan`](.claude/skills/copyright-scan/SKILL.md) | ~3.1k | ~3k | 0 invocations | **TRIM** to ~600t — keep allow-list + decision tree, drop runbook |
-| [`engine-venv-triage`](.claude/skills/engine-venv-triage/SKILL.md) | ~1.4k | ~2–3k | born from the v3.16.0–v3.17.3 field saga (PRs #107–#113) | **KEEP (post-audit addition)** — provenance-first diagnosis ladder for end-user engine failures, built from a saga where every plausible first guess was wrong; not yet through an audit pass |
-| [`narrate-texts`](.claude/skills/narrate-texts/SKILL.md) | ~1.6k | ~8–10k | born from a 14-file blog batch that shipped three separate truncation bugs | **KEEP (post-audit addition)** — bundles the batch runner and the verifier as scripts so neither is rewritten inline, and encodes the verification discipline (transcript, not duration) that four normalizer bugs were only caught by; not yet through an audit pass |
-| [`pronunciation-corpus-add`](.claude/skills/pronunciation-corpus-add/SKILL.md) | ~1.8k | ~1.5k → 0 | corpus file empty today | **KEEP provisional** — re-audit after 10 entries land; corpus format then self-documents |
-| [`release-bundle-audit`](.claude/skills/release-bundle-audit/SKILL.md) | ~3.8k | ~3k | 1 use (its own birth) | **TRIMMED 2026-05-20** — cut verbose prose; kept exclude list verbatim, gotchas, and decision criteria |
-| [`release-cut`](.claude/skills/release-cut/SKILL.md) | ~1.7k | load-bearing | 20 releases in 90d | **KEEP** — auto-update is P0; ritual ordering not in CLAUDE.md |
-| [`voice-pack-finnish`](.claude/skills/voice-pack-finnish/SKILL.md) | ~6.2k | ~5–8k | 2 packs + ~60 probe runs | **KEEP** — encodes empirical scar tissue (pyannote/ECAPA fallback) not in any CLI `--help` |
-| [`word-bank`](.claude/skills/word-bank/SKILL.md) | ~1.9k | ~3–4k | born from the first cross-repo sample bank (48 roots, 1200 clips) | **KEEP (post-audit addition)** — encodes what a one-word render does that a sentence does not: no seed, no pitch control, an engine crash on very short text, and measured evidence that the expression presets do not produce the expressions they name; not yet through an audit pass |
-| [`work-session`](.claude/skills/work-session/SKILL.md) | ~1.7k | ~2k | TODO.md actively used | **KEEP** — coordinates the 4-session parallel-Claude protocol |
-| [`worktree-launch`](.claude/skills/worktree-launch/SKILL.md) | ~1.3k | ~0.8k | 63 active worktrees | **TRIMMED 2026-05-20** — deduped Why/incident-context vs CLAUDE.md; kept slot-picking, worktree creation, surgical-revert procedure (not in CLAUDE.md), cleanup |
-
-**Net after retirement + trims + calibration:** 6 KEEP, 3 TRIMMED 2026-05-20, 1 TRIM deferred (`copyright-scan` — trim not yet applied; the skill is tracked in-repo like the rest). Skill surface: ~45k tokens (14 skills) → ~34k (10 skills after PR #73 retirements) → ~32.9k (PR #79 trims) → **~33.6k tokens** (this PR added a ~0.6k Calibration section plus a ~0.1k per-template calibration directive to `audit/SKILL.md`; net savings vs origin/master-pre-PR-79 are still −0.4k across these three skills, just smaller than the headline trim because the calibration is load-bearing knowledge that needs to reach every subagent). The post-audit `engine-venv-triage` adds ~1.4k on top of those audited-ten figures. Acting on the deferred `copyright-scan` trim would shrink further to ~31k tokens. Audit verdicts are from a single pass on 2026-05-19; prior PR cycles in this repo have shown even adversarial sub-reviewers miss things on the first try, so verdicts on the surviving skills remain input, not final policy.
+The skills committed under [`.claude/skills/`](.claude/skills/) are
+catalogued in [docs/skill_catalog.md](docs/skill_catalog.md), with body
+sizes, usage evidence, and the keep/trim verdict from the last audit. A
+pre-commit check fails if that table drifts from the directory.
 
 The project mascot is a goat 🐐 — appears in the application icon.
 
@@ -344,7 +332,7 @@ AudiobookMaker/
 │   ├── tts_piper.py               # Piper offline TTS engine
 │   ├── tts_chatterbox_bridge.py   # Chatterbox + Finnish-NLP/Chatterbox-Finnish
 │   ├── tts_voxcpm.py              # VoxCPM2 GPU engine (dev only)
-│   ├── tts_normalizer_fi.py       # Finnish text normalizer (19-pass)
+│   ├── tts_normalizer_fi.py       # Finnish text normalizer (24-pass)
 │   ├── tts_normalizer_en.py       # English text normalizer
 │   ├── app_config.py              # Session preference persistence
 │   ├── gui_unified.py             # CustomTkinter UI (main entry)
@@ -352,7 +340,7 @@ AudiobookMaker/
 │   ├── ffmpeg_path.py             # Runtime ffmpeg path helper for bundled builds
 │   └── main.py                    # Application entry point
 ├── scripts/                       # CLI tools, voice sample recorder, voice-pack pipeline
-├── tests/                         # Unit tests (3000+)
+├── tests/                         # Unit tests (3,900+)
 ├── docs/                          # Architecture, CLI, OCR, conventions, audits
 ├── installer/                     # Inno Setup script
 ├── .github/workflows/             # CI: build Windows installer, publish releases, run lightweight codegen-smell checks (4 greppable: 2 gating, 2 warn-only)
@@ -375,7 +363,7 @@ AudiobookMaker/
 | Audio processing | pydub + ffmpeg |
 | In-process audio playback | pygame |
 | GUI | CustomTkinter |
-| Finnish text normalization | num2words + custom 19-pass normalizer |
+| Finnish text normalization | num2words + custom 24-pass normalizer |
 | Windows packaging | PyInstaller |
 | Installer | Inno Setup |
 
@@ -392,6 +380,11 @@ Cloning someone's voice without consent is harmful and illegal in many jurisdict
 The voice-cloning **pipeline** (analyze → train → package) is intentionally kept out of the end-user installer. This isn't a packaging accident — it's a choice. The people most likely to do real harm are those who download a one-click installer and click around; the people most likely to do useful work are those willing to set up Python, install CUDA, read a README, and record their own voice. The friction is on purpose. The GUI consumes the resulting voice packs but does not produce them.
 
 And the packs stay on your machine. There is no cloud upload and no sharing button — a voice pack is a local file you keep or import yourself, by design. If you do hand one to someone else, the consent and rights above travel with it: keeping a clone local is the default, and redistributing one is a decision you own.
+
+
+
+
+
 
 
 

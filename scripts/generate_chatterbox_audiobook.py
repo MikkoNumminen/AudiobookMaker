@@ -23,15 +23,18 @@ Hardware expectations:
 
 Resume semantics:
   * Per-chunk WAV cache at .local/audiobooks/{pdf_stem}/.chunks/
-    ch{ci:02d}_chunk{chi:04d}.wav. Re-running the script skips any
-    chunk whose WAV already exists. Ctrl-C is safe between chunks.
+    chunk_<hash>.wav, where the hash covers the chunk's TEXT, language
+    and voice. Re-running skips any chunk whose file already exists and
+    is healthy, so changing the text or the chunking rules only
+    re-synthesizes the chunks that actually changed, wherever they moved
+    to. Ctrl-C is safe between chunks.
   * .progress.json in the output dir tracks completed chapters, total
     chunks done, wall-clock elapsed, and estimated remaining time.
   * Pass --no-resume to wipe the cache dir and start from scratch.
 
 Output layout:
   .local/audiobooks/{pdf_stem}/
-    .chunks/ch{ci:02d}_chunk{chi:04d}.wav   (intermediate)
+    .chunks/chunk_<hash>.wav                (intermediate, content-keyed)
     .progress.json                          (resume state)
     {idx:02d}_{safe_title}.mp3              (one per chapter)
     00_full.mp3                             (concatenated book)
@@ -49,6 +52,7 @@ scripts/chatterbox_cloud_runbook.md.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -157,7 +161,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-06-10.1"
+RUNNER_BUILD = "2026-10-25.4"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -168,6 +172,28 @@ RUNNER_BUILD = "2026-06-10.1"
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.append(str(_REPO_ROOT))
+
+
+def _force_utf8_stdio() -> None:
+    """Make stdout/stderr UTF-8 before anything prints.
+
+    A piped stdout on Windows defaults to cp1252, and the runner prints its
+    own path (the build stamp, and the ffmpeg setup warning below). An install
+    folder name cp1252 cannot encode crashed the runner on that first print
+    whenever the launcher had not set PYTHONIOENCODING; the installer's smoke
+    test had not, so Repair always failed on such a machine.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+
+
+# Only as a script: tests import this module, and reconfiguring pytest's own
+# streams at import time would leak into every other test.
+if __name__ == "__main__":
+    _force_utf8_stdio()
 
 # Point pydub at our bundled ffmpeg/ffprobe. Without this the final MP3
 # assembly step fails with FileNotFoundError when the Chatterbox venv
@@ -223,6 +249,12 @@ MAX_AUDIO_S_PER_CHAR = 0.200
 # sentence can be brief), so skip the band guard. Tiny chunks are also merged
 # away upstream (CHUNK_MIN_CHARS) so they rarely reach the synth.
 MIN_AUDIO_RETRY_CHAR_FLOOR = 40
+# Fixed cost of speaking anything at all: the model's lead-in and tail.
+# Added to the rambling ceiling so a short utterance is not judged as if
+# it should have been spoken at the same seconds-per-character rate as a
+# 300-character paragraph. A title, or a one-line paragraph between two
+# headings, is legitimately short and legitimately slow.
+SYNTH_OVERHEAD_S = 1.0
 MIN_AUDIO_MAX_RETRIES = 5        # 1 initial + up to 5 re-rolls
 
 # --- Relative sweep (Pass R) -------------------------------------------
@@ -312,6 +344,15 @@ VAD_FALLBACK_TRAIL_KEEP_MS = 100
 # weird ~1.1s pause at a comma that happened to land on a chunk seam.
 CLAUSE_SEAM_GAP_MS = 150
 SENTENCE_SEAM_GAP_MS = 370
+# Around a heading. Applied on BOTH sides, so a section title is framed by
+# silence rather than butted against the prose either side of it.
+#
+# Audiobooks mark a section change with a pause and nothing else — no spoken
+# "new chapter" announcement — so this has to be clearly longer than the
+# 370 ms that follows an ordinary full stop, or a listener reads it as just
+# another sentence break. Reported from the field: the narrator ran the title
+# straight into the body and there was no way to hear where a chapter began.
+HEADING_SEAM_GAP_MS = 900
 
 # The Finnish model sometimes renders very long pauses (up to ~1.6s measured)
 # at a period or comma that lands in the MIDDLE of a chunk. VAD only trims the
@@ -517,24 +558,62 @@ def _select_chapters(book, only: set[int] | None):
 
 def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
                             language: str = "fi"):
-    """Normalize + chunk a chapter's content. Returns list[str].
+    """Normalize + chunk a chapter's content.
+
+    Returns ``(chunks, heading_indices)`` — NOT a bare list. Callers that
+    iterate the return value directly get the chunk list and an index set as
+    two "chunks".
 
     Routes through the language-aware dispatcher so English runs
     don't get Finnish-specific rewrites (Roman numerals expanded
     as Finnish ordinals, case-inflected numbers, etc.).
     """
-    from src.tts_engine import split_text_into_chunks
+    from src.tts_chunking import (
+        classify_heading_blocks,
+        split_blocks_into_chunks,
+        split_into_blocks,
+    )
     from src.tts_normalizer import normalize_text
-    content = _trim_to_sentence_start(chapter.content.strip())
-    content = normalize_text(content, language)
+    raw = _trim_to_sentence_start(chapter.content.strip())
+
+    # Headings are classified on the RAW text, then chunked on the normalized
+    # text. The classification cannot be done after normalization: its
+    # `terminate_paragraphs` pass appends a full stop to every unpunctuated
+    # paragraph-final line, which is exactly what tells a heading apart from a
+    # one-sentence paragraph. Do it late and every short paragraph in the book
+    # earns a section-break pause.
+    #
+    # Blank lines survive normalization, so block indices line up between the
+    # two. If they ever stop lining up, fall back to no headings rather than
+    # pausing in the wrong places.
+    raw_blocks = split_into_blocks(raw)
+    content = normalize_text(raw, language)
+    norm_blocks = split_into_blocks(content)
+    if len(norm_blocks) == len(raw_blocks):
+        flags = classify_heading_blocks(raw_blocks)
+    else:
+        # Not an error, but it means this chapter gets no heading pauses at
+        # all, and a user reporting "the pauses came back on chapter 7" needs
+        # something in the log to point at.
+        print(
+            f"[setup] chapter block structure changed during normalization "
+            f"({len(raw_blocks)} -> {len(norm_blocks)}); no heading pauses "
+            f"for this chapter",
+            flush=True,
+        )
+        flags = [False] * len(norm_blocks)
+
     # min_chars folds stray sub-60-char clauses into a neighbor: Chatterbox
     # rambles for 10+ seconds on a tiny fragment, so it must never see one.
-    chunks = split_text_into_chunks(
-        content, max_chars=chunk_chars, min_chars=CHUNK_MIN_CHARS
+    chunks, heading_indices = split_blocks_into_chunks(
+        list(zip(norm_blocks, flags)),
+        max_chars=chunk_chars,
+        min_chars=CHUNK_MIN_CHARS,
     )
     if chunks_cap and chunks_cap > 0:
         chunks = chunks[:chunks_cap]
-    return chunks
+        heading_indices = {i for i in heading_indices if i < chunks_cap}
+    return chunks, heading_indices
 
 
 def _format_hms(seconds: float) -> str:
@@ -590,9 +669,9 @@ def _dry_run(args) -> int:
     per_chunk_audio_s = 15.0  # rough: 300 chars -> ~15s Finnish audio
     print(f"[dry-run] {len(selected)} chapters pass filters", flush=True)
     for pos, ch in selected:
-        chunks = _prepare_chapter_chunks(ch, args.chunk_chars,
-                                         args.chunks_per_chapter,
-                                         language=args.language)
+        chunks, _ = _prepare_chapter_chunks(ch, args.chunk_chars,
+                                            args.chunks_per_chapter,
+                                            language=args.language)
         total_chars += len(ch.content)
         total_chunks += len(chunks)
         title_preview = ch.title[:60] if ch.title else f"chapter {ch.index}"
@@ -617,15 +696,102 @@ def _dry_run(args) -> int:
 # ---------------------------------------------------------------------------
 
 
+GPU_REINSTALL_HINT = (
+    "Fix: when this conversion has finished (or after you stop it), click the "
+    "Install engines button in the top-right of the main window and Repair "
+    "the Chatterbox engine. The installer then picks the torch build that "
+    "matches this GPU."
+)
+
+
+def _gpu_arch_mismatch(torch) -> list[str]:
+    """Explain why the CUDA device cannot run this torch build; [] if it can.
+
+    A torch build only carries kernels for the GPUs in get_arch_list(). On any
+    other GPU, CUDA still reports available and tensors still copy to the card,
+    but the first real computation dies with "no kernel image is available for
+    execution on the device" (seen when a new GPU went into a machine whose
+    engine was installed for the old one). Rule and build table:
+    src/torch_builds.py.
+    """
+    from src.torch_builds import arch_list_covers
+
+    index = torch.cuda.current_device()
+    capability = tuple(torch.cuda.get_device_capability(index))
+    arch_list = torch.cuda.get_arch_list()
+    if arch_list_covers(arch_list, capability):
+        return []
+    return [
+        f"GPU {torch.cuda.get_device_name(index)} (compute capability "
+        f"{capability[0]}.{capability[1]}) cannot run the installed torch "
+        f"{torch.__version__}, which only has GPU code for "
+        f"{' '.join(arch_list) or 'no GPU'}.",
+        GPU_REINSTALL_HINT,
+    ]
+
+
+def _select_gpu(torch):
+    """Make the GPU this run should use the current CUDA device.
+
+    Returns ``(gpus, chosen)``: every CUDA device found, and the chosen one
+    (None when the installed torch build runs on none of them). Selecting it
+    as the current device makes every later plain ``"cuda"`` (the engine
+    load, the selftest kernel) land on it. Rule: src/torch_builds.pick_gpu.
+    """
+    from src.torch_builds import GpuSpec, pick_gpu
+
+    gpus = []
+    for index in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(index)
+        gpus.append(GpuSpec(
+            index=index,
+            name=props.name,
+            capability=(props.major, props.minor),
+            sm_count=props.multi_processor_count,
+            memory_bytes=props.total_memory,
+        ))
+    chosen = pick_gpu(gpus, torch.cuda.get_arch_list())
+    if chosen is not None:
+        torch.cuda.set_device(chosen.index)
+    return gpus, chosen
+
+
 def _resolve_device(requested: str) -> str:
     import torch
-    if requested == "auto":
-        if torch.cuda.is_available():
+    if requested in ("auto", "cuda") and torch.cuda.is_available():
+        gpus, chosen = _select_gpu(torch)
+        if chosen is not None:
+            if len(gpus) > 1:
+                for gpu in gpus:
+                    print(f"[setup] found GPU {gpu.index}: {gpu.describe()}",
+                          flush=True)
+            print(f"[setup] GPU in use: {chosen.describe()}", flush=True)
             return "cuda"
+        mismatch = _gpu_arch_mismatch(torch)
+        if not mismatch:
+            return "cuda"
+        for line in mismatch:
+            print(f"[warn] {line}", flush=True)
+        # One structured line for the GUI, which shows it as a notice in the
+        # user's language (launcher_bridge.ChatterboxLineParser, "gpu_fallback").
+        index = torch.cuda.current_device()
+        major, minor = torch.cuda.get_device_capability(index)
+        print(f"[setup] gpu fallback: gpu={torch.cuda.get_device_name(index)}; "
+              f"capability={major}.{minor}; torch={torch.__version__}",
+              flush=True)
+        print("[warn] Using the CPU for this conversion instead: it works, but "
+              "much more slowly. Finished parts are kept and reused after the "
+              "fix.", flush=True)
+        return "cpu"
+    if requested == "auto":
         print("[warn] CUDA not available; falling back to cpu (slow).",
               flush=True)
+        if not torch.version.cuda:
+            print(f"[warn] The installed torch {torch.__version__} is a "
+                  "CPU-only build. If this machine has an NVIDIA GPU: "
+                  + GPU_REINSTALL_HINT, flush=True)
         return "cpu"
-    if requested == "cuda" and not torch.cuda.is_available():
+    if requested == "cuda":
         print("[warn] CUDA requested but not available; using cpu.",
               flush=True)
         return "cpu"
@@ -853,7 +1019,11 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
                 "falling back to torch.load",
                 exc,
             )
-            state = torch.load(str(pt_path), weights_only=False)
+            # map_location: a pack saved from a CUDA run would otherwise
+            # restore onto CUDA even when this run is on the CPU (no GPU, a
+            # CPU-only torch, or a GPU this torch build has no kernels for).
+            state = torch.load(str(pt_path), weights_only=False,
+                               map_location="cpu")
 
         # ``set_peft_model_state_dict`` handles the key-name normalization
         # between the safetensors dump (which omits the ``.default``
@@ -970,6 +1140,36 @@ def _voice_pack_clip_warning(
     )
 
 
+@contextlib.contextmanager
+def _checkpoints_onto_current_gpu(device: str):
+    """Make the library's ``torch.load(map_location=None)`` use the chosen GPU.
+
+    chatterbox's ``from_local`` loads ``ve.pt``, ``s3gen.pt`` and ``conds.pt``
+    with ``map_location=None`` on CUDA, and those files were saved from
+    ``cuda:0``, so torch restores them onto physical GPU 0 no matter which
+    device is current: ~1 GB plus a CUDA context on the old card when the run
+    was meant for another one (see _select_gpu). Only active when the chosen
+    GPU is not device 0, so single-GPU machines load exactly as before.
+    """
+    import torch
+    if device != "cuda" or torch.cuda.current_device() == 0:
+        yield
+        return
+    target = torch.device("cuda", torch.cuda.current_device())
+    original = torch.load
+
+    def load(*args, **kwargs):
+        if kwargs.get("map_location") is None and len(args) < 2:
+            kwargs["map_location"] = target
+        return original(*args, **kwargs)
+
+    torch.load = load
+    try:
+        yield
+    finally:
+        torch.load = original
+
+
 def _load_engine(device: str, ref_override: str | None, language: str = "fi",
                  voice_pack_dir: Path | None = None):
     """Load Chatterbox. Returns (engine, ref_wav_path).
@@ -989,7 +1189,8 @@ def _load_engine(device: str, ref_override: str | None, language: str = "fi",
 
     print(f"[tts] loading ChatterboxMultilingualTTS on {device}...", flush=True)
     t0 = time.time()
-    engine = ChatterboxMultilingualTTS.from_pretrained(device=device)
+    with _checkpoints_onto_current_gpu(device):
+        engine = ChatterboxMultilingualTTS.from_pretrained(device=device)
     print(f"[tts] base loaded in {time.time() - t0:.1f}s", flush=True)
 
     # A voice pack's own clip carries the target speaker's timbre, so use it
@@ -1111,9 +1312,29 @@ def _ratio_badness(audio_s: float, chunk_chars: int) -> float:
     """
     if chunk_chars <= 0:
         return 0.0
+
+    # The rambling ceiling carries a FIXED OVERHEAD as well as a per-character
+    # rate. Every utterance costs the model some lead-in and tail regardless of
+    # length, so a pure ratio is far too strict on anything short: "Alku."
+    # spoken normally takes ~1.5 s, which is 0.30 s/char and three times over
+    # the per-char ceiling. Without the overhead every heading, and every short
+    # paragraph stranded between two headings, failed the guard, burned all
+    # five re-rolls, and shipped with a "STILL rambling" warning.
+    #
+    # This is NOT the blanket sub-floor exemption that was the original bug.
+    # That let a tiny rambler through unchecked; this still catches one — a
+    # 7-char fragment rambling for 5 s is judged against a 2.4 s ceiling and
+    # fails, exactly as it did before.
+    #
+    # On a long chunk the overhead is noise (a 300-char chunk moves from a
+    # 60.0 s ceiling to 61.0 s), so the behaviour that matters is unchanged.
+    max_audio_s = SYNTH_OVERHEAD_S + chunk_chars * MAX_AUDIO_S_PER_CHAR
+    if audio_s > max_audio_s:
+        # Reported on the per-char scale so the number stays comparable with
+        # the truncation edge below and with the logged s_per_char.
+        return (audio_s - max_audio_s) / chunk_chars
+
     r = audio_s / chunk_chars
-    if r > MAX_AUDIO_S_PER_CHAR:
-        return r - MAX_AUDIO_S_PER_CHAR        # rambling / repetition (any size)
     if chunk_chars >= MIN_AUDIO_RETRY_CHAR_FLOOR and r < MIN_AUDIO_S_PER_CHAR:
         return MIN_AUDIO_S_PER_CHAR - r       # early-stop truncation
     return 0.0
@@ -1199,6 +1420,7 @@ def _run_median_sweep(
     chunks_dir,
     pos: int,
     chunk_texts: list[str],
+    keys: list[str],
     language: str,
     ref_wav_path,
     stats_path=None,
@@ -1223,7 +1445,7 @@ def _run_median_sweep(
     for chi, text in enumerate(chunk_texts):
         if len(text) < MIN_AUDIO_RETRY_CHAR_FLOOR:
             continue
-        secs = _cached_audio_seconds(chunks_dir / f"ch{pos:02d}_chunk{chi:04d}.wav")
+        secs = _cached_audio_seconds(_chunk_cache_path(chunks_dir, keys[chi]))
         if secs > 0:
             rates.append((chi, len(text), secs))
 
@@ -1238,10 +1460,22 @@ def _run_median_sweep(
     )
 
     replaced = 0
-    for chi, chars, secs in suspects:
+    for n_done, (chi, chars, secs) in enumerate(suspects, start=1):
         if should_stop is not None and should_stop():
             print("[sweep] stop requested; leaving the rest as-is", flush=True)
             break
+
+        # The sweep runs AFTER the chunk loop, so the progress bar has already
+        # reached its last chunk count and stops moving. On a long chapter this
+        # pass can re-generate hundreds of chunks (up to
+        # MEDIAN_SWEEP_MAX_RETRIES takes each), which is hours of a screen that
+        # looks frozen. One line per candidate is what makes it legible — and
+        # it doubles as the stdout activity the bridge's idle watchdog needs.
+        print(
+            f"[sweep] ch{pos:02d} {n_done}/{len(suspects)} "
+            f"checking chunk{chi:04d}",
+            flush=True,
+        )
 
         text = chunk_texts[chi]
         best_secs, best_wav = secs, None
@@ -1269,7 +1503,7 @@ def _run_median_sweep(
 
         import torchaudio as ta  # only needed once there is a take to keep
 
-        cache_path = chunks_dir / f"ch{pos:02d}_chunk{chi:04d}.wav"
+        cache_path = _chunk_cache_path(chunks_dir, keys[chi])
         ta.save(str(cache_path), best_wav, engine.sr)
         replaced += 1
         print(
@@ -1357,8 +1591,22 @@ def _seam_kind(chunk_text: str) -> str:
     return "mid"
 
 
-def _seam_gap_ms(chunk_text: str) -> int:
-    """Inter-chunk gap (ms) to add after ``chunk_text`` based on its seam kind."""
+def _seam_gap_ms(
+    chunk_text: str, *, is_heading: bool = False, next_is_heading: bool = False
+) -> int:
+    """Inter-chunk gap (ms) to add after ``chunk_text``.
+
+    Whether a chunk IS a heading is decided by the chunker, which saw the
+    blank lines, and passed in here. It cannot be recovered from the text:
+    once `terminate_paragraphs` has given every paragraph-final line a full
+    stop, a heading reads exactly like any other short capitalised sentence.
+
+    ``next_is_heading`` widens the seam BEFORE a title too. A pause only after
+    it would let the preceding paragraph run straight into the heading, so the
+    section break would still be inaudible on the way in.
+    """
+    if is_heading or next_is_heading:
+        return HEADING_SEAM_GAP_MS
     return {
         "sentence": SENTENCE_SEAM_GAP_MS,
         "clause": CLAUSE_SEAM_GAP_MS,
@@ -1434,8 +1682,17 @@ def _cap_leading_silence(seg, keep_ms, threshold_db=MID_JOIN_SILENCE_DB):
     return seg
 
 
-def _assemble_chunks(seg_iter, chunk_texts):
+def _assemble_chunks(seg_iter, chunk_texts, *, index_offset=0, total=None,
+                     headings=None):
     """Concatenate VAD-trimmed chunk segments with tiered inter-chunk pauses.
+
+    ``index_offset`` and ``total`` let a caller assemble a SLICE of a chapter
+    while still deciding seams by the chunk's position in the whole chapter.
+    That distinction is the whole point: chunk 0 keeps its full leading silence
+    because it opens the chapter, and the last chunk keeps its trailing silence
+    because it closes one. Judged per slice instead, every slice boundary would
+    gain an opening pause and lose a closing one. Defaults reproduce the
+    whole-chapter behaviour exactly.
 
     ``seg_iter`` yields each chunk's already-VAD-trimmed ``AudioSegment`` in
     order; ``chunk_texts`` is the parallel list of chunk strings used to size
@@ -1462,10 +1719,14 @@ def _assemble_chunks(seg_iter, chunk_texts):
     input.
     """
     from pydub import AudioSegment
-    n = len(chunk_texts)
+    n = len(chunk_texts) if total is None else total
+    # Hoisted: the per-chunk loop below runs thousands of times on a real
+    # book and nothing in it mutates this.
+    heads = headings or frozenset()
     data = bytearray()
     rate = width = channels = None
-    for chi, seg in enumerate(seg_iter):
+    for local_i, seg in enumerate(seg_iter):
+        chi = index_offset + local_i  # position in the CHAPTER, not the slice
         seg = _cap_internal_silences(seg, MAX_INTERNAL_SILENCE_MS)
         if chi > 0:  # not the chapter opening — tighten the seam lead-in
             seg = _cap_leading_silence(seg, MID_JOIN_HEAD_KEEP_MS)
@@ -1478,7 +1739,11 @@ def _assemble_chunks(seg_iter, chunk_texts):
         seg = seg.set_channels(channels).set_frame_rate(rate).set_sample_width(width)
         data += seg.raw_data
         if chi < n - 1:
-            gap_ms = _seam_gap_ms(chunk_texts[chi])
+            gap_ms = _seam_gap_ms(
+                chunk_texts[chi],
+                is_heading=chi in heads,
+                next_is_heading=(chi + 1) in heads,
+            )
             if gap_ms:
                 gap = (AudioSegment.silent(duration=gap_ms)
                        .set_channels(channels)
@@ -1492,19 +1757,40 @@ def _assemble_chunks(seg_iter, chunk_texts):
     )
 
 
-def _iter_trimmed_chunks(chunks_dir, pos, n, vad_model, get_speech_timestamps):
-    """Yield each cached chunk wav, VAD-trimmed, in order (one at a time)."""
+def _iter_trimmed_chunks(chunks_dir, keys, n, vad_model, get_speech_timestamps,
+                         start=0):
+    """Yield cached chunk wavs ``start``..``n``-1, VAD-trimmed, one at a time.
+
+    Chunks are written by ``ta.save`` of a float32 tensor, so on disk they are
+    32-bit float WAV (``audio_format=0x0003``, 96 000 B/s at 24 kHz) and pydub
+    decodes them at ``sample_width=4``. Narrowing to 16-bit here fixes two
+    separate things:
+
+    * ``_vad_trim`` scales samples by ``/ 32768.0``, which is only correct for
+      16-bit input. At width 4 the peak sample is 2 147 483 648, so Silero VAD
+      was being handed values up to 65 536 instead of 1.0 and the trim was a
+      silent no-op.
+    * Everything downstream — the assembly buffer, its ``bytes()`` copy, and
+      pydub's pure-Python low-pass filter — holds half as much.
+
+    Nothing is lost: the output is a 128 kbps MP3, far below what 16 bits at
+    24 kHz resolves. ``_assemble_chunks`` takes its canonical format from the
+    first chunk, so setting it here carries through every later chunk and gap.
+    """
     from pydub import AudioSegment
-    for chi in range(n):
-        cache_path = chunks_dir / f"ch{pos:02d}_chunk{chi:04d}.wav"
-        seg = AudioSegment.from_file(str(cache_path))
+    for chi in range(start, n):
+        cache_path = _chunk_cache_path(chunks_dir, keys[chi])
+        seg = AudioSegment.from_file(str(cache_path)).set_sample_width(2)
         yield _vad_trim(seg, vad_model, get_speech_timestamps)
 
 
 def _vad_trim(seg, vad_model, get_speech_timestamps):
-    """Silero-VAD loose-Finnish tail/head trim. seg: pydub AudioSegment."""
-    import torch
-    import torchaudio
+    """Silero-VAD loose-Finnish tail/head trim. seg: pydub AudioSegment.
+
+    The no-model fallback is pure pydub, so torch is imported only on the path
+    that actually needs it. That path exists for exactly the case where the VAD
+    model could not be loaded, which is a poor moment to require torch.
+    """
     from pydub.silence import detect_leading_silence
     if vad_model is None:
         lead = detect_leading_silence(
@@ -1516,6 +1802,9 @@ def _vad_trim(seg, vad_model, get_speech_timestamps):
         start = max(0, lead - VAD_FALLBACK_HEAD_KEEP_MS)
         end = len(seg) - max(0, trail - VAD_FALLBACK_TRAIL_KEEP_MS)
         return seg[start:end] if end > start else seg
+
+    import torch
+    import torchaudio
 
     samples = torch.tensor(seg.get_array_of_samples(),
                            dtype=torch.float32) / 32768.0
@@ -1539,6 +1828,181 @@ def _vad_trim(seg, vad_model, get_speech_timestamps):
     return seg[first_start_ms:last_end_ms]
 
 
+# Chunks per output MP3. A chapter longer than this is written as several
+# numbered parts.
+#
+# Assembly holds the part's whole PCM in a bytearray, copies it into an
+# AudioSegment, then runs pydub's pure-Python low-pass filter over it, which
+# itself holds several copies. At 16-bit 24 kHz mono that is ~48 KB per second
+# of audio per copy, so the peak is roughly six times the part's audio length
+# in bytes. A book that parses as ONE chapter (no detectable structure — the
+# common case for a plain PDF) made that the whole book: a tester's 2229-chunk
+# chapter is ~8 hours of audio, which is gigabytes of peak RAM at the very last
+# step, after 14 hours of synthesis had already succeeded.
+#
+# 400 chunks is ~1.4 h of audio, so a part peaks around 1 GB and fits anywhere.
+# Splitting also means a crash costs one part rather than the book, and the
+# user has playable audio long before the run ends.
+CHUNKS_PER_PART = 400
+
+
+def _chapter_part_ranges(n_chunks: int, per_part: int = CHUNKS_PER_PART):
+    """Split ``n_chunks`` into (start, end) halves-open ranges.
+
+    A chapter that fits in one part yields exactly one range, so the common
+    case is unchanged and keeps its original single filename.
+    """
+    if n_chunks <= 0:
+        return []
+    if n_chunks <= per_part:
+        return [(0, n_chunks)]
+    return [
+        (start, min(start + per_part, n_chunks))
+        for start in range(0, n_chunks, per_part)
+    ]
+
+
+def _part_path(chapter_mp3: Path, part_idx: int, n_parts: int) -> Path:
+    """Filename for one part. A single-part chapter keeps its original name."""
+    if n_parts <= 1:
+        return chapter_mp3
+    return chapter_mp3.with_name(
+        f"{chapter_mp3.stem}_part{part_idx + 1:02d}{chapter_mp3.suffix}"
+    )
+
+
+def _assemble_chapter_parts(
+    chunks_dir, keys, chunks, chapter_mp3,
+    vad_model, get_speech_timestamps, should_stop=None, headings=None,
+):
+    """Assemble a chapter into one or more MP3s.
+
+    Returns ``[(path, duration_ms), ...]``. The caller prints the canonical
+    ``[chapter n/m] wrote <file> (Xs)`` line for each, which is the shape the
+    GUI's line parser turns into a chapter-written event.
+
+    Each part is encoded and flushed to disk before the next is started, so
+    peak memory is set by the part size rather than the chapter, and a failure
+    partway through leaves every earlier part playable.
+
+    Seam decisions are made from each chunk's position in the CHAPTER, not in
+    its part, so the audio at a part boundary is the same as it would be in a
+    single-file assembly. What does differ is loudness normalization, which is
+    applied per part exactly as it is already applied per chapter in any
+    multi-chapter book.
+    """
+    ranges = _chapter_part_ranges(len(chunks))
+    written = []
+    for part_idx, (start, end) in enumerate(ranges):
+        if should_stop is not None and should_stop():
+            raise _StopRequested()
+        out_path = _part_path(chapter_mp3, part_idx, len(ranges))
+        if len(ranges) > 1:
+            print(
+                f"[assemble] part {part_idx + 1}/{len(ranges)} "
+                f"(chunks {start}-{end - 1})",
+                flush=True,
+            )
+        combined = _assemble_chunks(
+            _iter_trimmed_chunks(
+                chunks_dir, keys, end, vad_model, get_speech_timestamps,
+                start=start,
+            ),
+            chunks,
+            index_offset=start,
+            total=len(chunks),
+            headings=headings,
+        )
+        combined = _postprocess(combined)
+        combined.export(str(out_path), format="mp3", bitrate="128k")
+        written.append((out_path, len(combined)))
+        # Drop the reference before building the next part, so two parts'
+        # buffers never coexist.
+        del combined
+    return written
+
+
+def _concat_to_full(paths, out_path, gap_after_ms):
+    """Join finished MP3s into ``00_full.mp3`` without holding the book in RAM.
+
+    ``gap_after_ms[i]`` is the silence to insert after ``paths[i]`` — a real
+    chapter break gets ``INTER_CHAPTER_SILENCE_MS``, and a boundary between two
+    PARTS of the same chapter gets nothing, because that is one continuous
+    piece of narration that only happens to be stored as several files.
+
+    Returns the total duration in milliseconds.
+
+    Streams via ffmpeg's concat demuxer. The previous implementation built one
+    AudioSegment with ``full += ...`` and then ran ``_postprocess`` over it,
+    which is the whole book in memory several times over at the very last step
+    of the run. That was dormant while a structureless book produced a single
+    chapter file; splitting long chapters into parts woke it up, on exactly the
+    books least able to survive it.
+
+    Dropping ``_postprocess`` here is also a correctness fix: every input was
+    already low-passed and gain-normalized before it was written, so the old
+    code applied both a second time to the concatenation.
+    """
+    import shutil
+    import subprocess as sp
+    import tempfile
+
+    from pydub import AudioSegment
+
+    from src.ffmpeg_path import get_ffmpeg_exe, setup_ffmpeg_path
+
+    present = [(p, gap_after_ms[i]) for i, p in enumerate(paths) if p.exists()]
+    for p in paths:
+        if not p.exists():
+            print(f"[full] skipping missing {p.name}", flush=True)
+    if not present:
+        raise RuntimeError("no chapter files to concatenate")
+
+    setup_ffmpeg_path()
+    ffmpeg_exe = get_ffmpeg_exe()
+    if not ffmpeg_exe:
+        raise FileNotFoundError("ffmpeg not found; cannot build the full book")
+
+    staging = Path(tempfile.mkdtemp(prefix="abm_full_"))
+    try:
+        # One silence file, referenced as many times as needed, so a long book
+        # does not write N copies of the same gap to disk.
+        gap_path = staging / "gap.mp3"
+        if any(ms for _p, ms in present[:-1]):
+            AudioSegment.silent(
+                duration=INTER_CHAPTER_SILENCE_MS
+            ).export(str(gap_path), format="mp3", bitrate="128k")
+
+        listing = staging / "concat.txt"
+        lines = []
+        for i, (p, gap_ms) in enumerate(present):
+            lines.append(f"file '{p.as_posix()}'")
+            if gap_ms and i < len(present) - 1:
+                lines.append(f"file '{gap_path.as_posix()}'")
+        listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Re-encode rather than -c copy: the inputs came from separate encoder
+        # invocations and a stream copy can leave gaps or a broken duration.
+        result = sp.run(
+            [
+                ffmpeg_exe, "-y", "-f", "concat", "-safe", "0",
+                "-i", str(listing),
+                "-c:a", "libmp3lame", "-b:a", "128k",
+                str(out_path),
+            ],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            tail = (result.stderr or "").strip().splitlines()[-3:]
+            raise RuntimeError(
+                f"ffmpeg concat failed ({result.returncode}): {' | '.join(tail)}"
+            )
+        # Read the duration back from the header rather than decoding the file.
+        return int(_cached_audio_seconds(out_path) * 1000)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def _postprocess(seg):
     """7 kHz low-pass + loudness normalize to TARGET_DBFS."""
     seg = seg.low_pass_filter(LOWPASS_HZ)
@@ -1546,6 +2010,196 @@ def _postprocess(seg):
     if seg.dBFS != float("-inf"):
         seg = seg.apply_gain(delta)
     return seg
+
+
+def _fingerprint_path(path_str: str) -> str:
+    """Identify a file or directory by its CONTENTS, not just its name.
+
+    A voice pack is normally re-trained IN PLACE, writing back to the same
+    directory. Hashing only the path would leave the key byte-identical, every
+    chunk would hit, and the whole book would ship in the previous voice — the
+    exact failure the key exists to prevent, arriving through the door marked
+    "same voice".
+
+    Size and mtime rather than a full content hash: a pack holds hundreds of
+    megabytes of adapter weights and this runs once per conversion.
+    """
+    if not path_str:
+        return ""
+    target = Path(path_str)
+    if not target.exists():
+        return f"{path_str}|missing"
+    if target.is_file():
+        stat = target.stat()
+        return f"{path_str}|{stat.st_size}|{int(stat.st_mtime)}"
+    parts = []
+    for child in sorted(target.rglob("*")):
+        if child.is_file():
+            stat = child.stat()
+            parts.append(f"{child.name}|{stat.st_size}|{int(stat.st_mtime)}")
+    return f"{path_str}|" + "|".join(parts)
+
+
+def _voice_key(args) -> str:
+    """Identity of everything that shapes a chunk's audio besides its text.
+
+    Part of the cache key, so none of these can change under a cache that then
+    hands back audio made with the old ones. The GUI guards voice changes too,
+    but the runner must be correct when driven straight from the CLI — and the
+    GUI cannot guard the ones below that are not user-visible at all.
+
+    Included, and why each:
+
+    * The voice pack and reference clip, BY CONTENT. Re-training a pack in
+      place keeps its path identical; see _fingerprint_path.
+    * The sampling constants. Retune them and a resumed book is half old
+      renders and half new ones, spliced into one chapter with an audible
+      change of pace and nothing in the log.
+    * The chatterbox package version, as a stand-in for the model revision.
+      Not the model weights' hash, which would be better, but it means an
+      engine upgrade that moves the finetune cannot silently reuse the
+      previous engine's audio. Deliberately NOT the app version: that would
+      invalidate every cache on every release, including releases that do not
+      touch synthesis at all.
+    """
+    try:
+        from importlib.metadata import version as _pkg_version
+
+        engine_rev = _pkg_version("chatterbox-tts")
+    except Exception:
+        engine_rev = ""
+
+    return "|".join([
+        _fingerprint_path(str(getattr(args, "voice_pack", "") or "")),
+        _fingerprint_path(str(getattr(args, "ref_audio", "") or "")),
+        f"t={FI_TEMPERATURE}",
+        f"e={FI_EXAGGERATION}",
+        f"c={FI_CFG_WEIGHT}",
+        f"engine={engine_rev}",
+    ])
+
+
+def _chunk_cache_key(
+    text: str, language: str, voice_key: str, occurrence: int = 0
+) -> str:
+    """Content address for one synthesized chunk.
+
+    The cache used to be keyed by chunk INDEX. That made it worthless the
+    moment chunking changed: every index moved, so either the whole cache was
+    discarded (hours of GPU time) or — worse, before the plan fingerprint
+    landed — old audio was silently reused for different words.
+
+    Keying on the text itself makes the cache index-independent. Inserting a
+    heading at the top of a chapter shifts every chunk's position and re-uses
+    every chunk's audio, because the audio only depends on what is said, in
+    which language, in which voice. All three are in the key.
+    """
+    import hashlib
+
+    blob = json.dumps(
+        [text, language, voice_key, occurrence], ensure_ascii=False
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _chunk_cache_path(chunks_dir: Path, key: str) -> Path:
+    return chunks_dir / f"chunk_{key}.wav"
+
+
+def _chunk_keys(chunks: list, language: str, voice_key: str, seen=None) -> list:
+    """Cache keys for one chapter, in order.
+
+    Repeated text gets an occurrence number so two identical sentences keep
+    two independent cache entries. Without it they would collapse onto one
+    file: the sweep re-rolling one instance would silently change the other,
+    and a book with a repeated refrain would play the byte-identical take
+    every time instead of two separate renders.
+
+    The counter is per repeated TEXT, not a position, so it does not
+    reintroduce the index-dependence this scheme exists to remove: inserting a
+    heading above a repeated line leaves both occurrences exactly where they
+    were in the count.
+    """
+    # `seen` is threaded across the WHOLE BOOK by the caller. Kept per
+    # chapter it collided across chapters: a repeated epigraph in chapters 1
+    # and 7 both got occurrence 0, so both mapped to one file. Chapter 7's
+    # median sweep could then re-roll it and overwrite the audio chapter 1
+    # assembles from, changing chapter 1 without chapter 1 being touched.
+    # A fresh run also under-counted, because chapter 7 saw the file chapter 1
+    # had just written, took the cache-hit branch, and never incremented the
+    # progress total — so the bar could never reach 100%.
+    if seen is None:
+        seen = {}
+    keys = []
+    for text in chunks:
+        occurrence = seen.get(text, 0)
+        seen[text] = occurrence + 1
+        keys.append(_chunk_cache_key(text, language, voice_key, occurrence))
+    return keys
+
+
+# NOTE on a known limitation of the occurrence counter. If a chapter contains
+# the same sentence twice and the author edits only the FIRST, the survivor
+# becomes the sole instance of its text and is renumbered from occurrence 1 to
+# occurrence 0. Its words did not change, but its key did, so it is
+# re-synthesized once and its old file is swept as an orphan. This is not
+# position dependence -- inserting or removing unrelated chunks never moves
+# it -- but it is a dependence on the OTHER occurrences of the same text.
+#
+# Left as-is deliberately: the alternative is matching duplicates to existing
+# files by content at load time, which is real bookkeeping for a case that
+# costs one chunk when it happens.
+
+
+def _discard_orphaned_chunks(chunks_dir: Path, live_keys) -> int:
+    """Delete cached chunks that no chunk in the current plan refers to.
+
+    Content addressing means a superseded chunk is never overwritten, only
+    abandoned: edit three typos and three WAVs are orphaned, change the
+    normalizer and effectively the entire previous cache is. The old
+    plan-fingerprint wipe at least reclaimed that space; without a sweep here
+    the directory grows without bound across edits.
+
+    Only runs when the plan is known to be complete, so a resumed run cannot
+    delete chunks it is about to need.
+    """
+    live = {f"chunk_{key}.wav" for key in live_keys}
+    removed = 0
+    for path in sorted(chunks_dir.glob("chunk_*.wav")):
+        if path.name not in live:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _discard_legacy_index_cache(chunks_dir: Path) -> int:
+    """Delete chunks named by the old index scheme. Returns how many.
+
+    A cache written by an older build cannot be matched to the new keys: its
+    filenames record a position, not a content, and the plan that produced
+    those positions was never stored. It is a one-time loss on upgrade, and
+    the reason the scheme changed is so it is the LAST one.
+    """
+    removed = 0
+    failed = 0
+    for path in sorted(chunks_dir.glob("ch[0-9]*_chunk[0-9]*.wav")):
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            # Locked by a media player, or read-only. Counting it as removed
+            # would print the same "discarded N" line on every future run.
+            failed += 1
+    if failed:
+        print(
+            f"[setup] could not delete {failed} old chunk file(s); they are "
+            f"harmless but will keep taking up space",
+            flush=True,
+        )
+    return removed
 
 
 def _write_progress(progress_path: Path, state: dict) -> None:
@@ -1583,9 +2237,20 @@ def _selftest() -> int:
     """
     try:
         import torch
-        # Exercise CUDA with a real allocation so a CPU-only or broken cu124
-        # wheel fails here, not at first synthesis.
-        _ = torch.zeros(1).cuda()
+        if torch.version.cuda:
+            # A torch build without kernels for this GPU must fail here, with
+            # the reason, rather than mid-conversion. The kernel launch below
+            # alone would catch it, but only as "no kernel image".
+            _gpus, chosen = _select_gpu(torch)
+            mismatch = [] if chosen is not None else _gpu_arch_mismatch(torch)
+            if mismatch:
+                for line in mismatch:
+                    print(f"[error] {line}", flush=True)
+                return 2
+            # Run a real kernel: a broken CUDA wheel fails here, not at first
+            # synthesis. A plain copy to the GPU launches no kernel and would
+            # pass. A CPU build (no GPU any build supports) has nothing to run.
+            torch.ones(8, device="cuda").mul(2).sum().item()
         import torchaudio  # noqa: F401
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # noqa: F401
         import silero_vad  # noqa: F401
@@ -1868,17 +2533,46 @@ def main() -> int:
     print(f"[setup] {len(selected)} chapters selected", flush=True)
 
     # Pre-compute chunks for each selected chapter (deterministic, cheap).
-    plan = []  # [(pos, chapter, chunks)]
+    plan = []  # [(pos, chapter, chunks, heading_indices, cache_keys)]
     total_chunks = 0
+    # The voice is fixed for the whole run; derive it once. The occurrence
+    # counter spans the whole book so two chapters cannot share a key.
+    voice_key = _voice_key(args)
+    key_counter: dict = {}
     for pos, ch in selected:
-        chunks = _prepare_chapter_chunks(ch, args.chunk_chars,
-                                         args.chunks_per_chapter,
-                                         language=args.language)
+        chunks, heading_indices = _prepare_chapter_chunks(
+            ch, args.chunk_chars, args.chunks_per_chapter,
+            language=args.language,
+        )
         if not chunks:
             continue
-        plan.append((pos, ch, chunks))
+        plan.append((
+            pos, ch, chunks, heading_indices,
+            _chunk_keys(chunks, args.language, voice_key, seen=key_counter),
+        ))
         total_chunks += len(chunks)
     print(f"[setup] total chunks to synthesize: {total_chunks}", flush=True)
+
+    # One-time cleanup: chunks named by the old index scheme cannot be
+    # matched to content keys, because their filenames record a position
+    # and the plan that produced those positions was never stored.
+    orphans = _discard_orphaned_chunks(
+        chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
+    )
+    if orphans:
+        print(
+            f"[setup] removed {orphans} cached chunk(s) no longer referenced "
+            f"by this text",
+            flush=True,
+        )
+    legacy = _discard_legacy_index_cache(chunks_dir)
+    if legacy:
+        print(
+            f"[setup] discarded {legacy} chunk(s) cached under the old"
+            f" index-based names; they will be re-synthesized once and"
+            f" then reused across future changes",
+            flush=True,
+        )
 
     device = _resolve_device(args.device)
     print(f"[setup] device={device}", flush=True)
@@ -1908,6 +2602,17 @@ def main() -> int:
     engine, ref_wav_path = _load_engine(device, args.ref_audio,
                                          language=args.language,
                                          voice_pack_dir=voice_pack_dir)
+    if device == "cuda":
+        # The library's token loop is bound by Python, not the GPU; this
+        # replays each token as one CUDA graph instead. It falls back to the
+        # library's loop on its own if anything about it fails.
+        try:
+            from src.chatterbox_fast_decode import install as install_fast_decode
+        except ImportError as exc:  # a stale or partial bundle
+            print(f"[warn] fast decode unavailable ({exc}); using the standard "
+                  f"decoder", flush=True)
+        else:
+            install_fast_decode(engine, log=lambda line: print(line, flush=True))
     vad_model, get_speech_timestamps = _make_vad()
 
     wall_start = time.time()
@@ -1917,9 +2622,9 @@ def main() -> int:
     # counted — it will be re-synthesized below, so it is pending work.
     cached_done = 0
     stale_unhealthy = 0
-    for pos, ch, chunks in plan:
+    for pos, ch, chunks, _headings, keys in plan:
         for chi, chunk_text in enumerate(chunks):
-            cache_path = chunks_dir / f"ch{pos:02d}_chunk{chi:04d}.wav"
+            cache_path = _chunk_cache_path(chunks_dir, keys[chi])
             if not cache_path.exists():
                 continue
             if _cached_chunk_healthy(cache_path, len(chunk_text)):
@@ -1936,15 +2641,22 @@ def main() -> int:
 
     completed_chapters: list[dict] = []
     chapter_mp3_paths: list[Path] = []
+    # Silence to insert after each entry in chapter_mp3_paths. A real chapter
+    # break earns INTER_CHAPTER_SILENCE_MS; a boundary between two parts of the
+    # SAME chapter earns nothing, because that is one continuous piece of
+    # narration split only for memory reasons. Without this, a six-part chapter
+    # gained five artificial half-second gaps mid-sentence.
+    chapter_gap_after: list[int] = []
 
     synth_wall_s = 0.0
     synth_audio_s = 0.0
 
     try:
-        for ci_pos, (pos, ch, chunks) in enumerate(plan, start=1):
+        for ci_pos, (pos, ch, chunks, headings, keys) in enumerate(plan, start=1):
             safe = _safe_title(ch.title or f"chapter_{ch.index}")
             chapter_mp3 = out_root / f"{pos:02d}_{safe}.mp3"
             chapter_mp3_paths.append(chapter_mp3)
+            chapter_gap_after.append(INTER_CHAPTER_SILENCE_MS)
 
             print(
                 f"[chapter {ci_pos}/{len(plan)}] idx={ch.index} "
@@ -1956,7 +2668,7 @@ def main() -> int:
                 if stop_flag["stop"]:
                     raise _StopRequested()
 
-                cache_path = chunks_dir / f"ch{pos:02d}_chunk{chi:04d}.wav"
+                cache_path = _chunk_cache_path(chunks_dir, keys[chi])
                 # Reuse a cached chunk only if it is HEALTHY (long enough for
                 # its text). A stale truncation is treated as a miss and
                 # re-synthesized; the ta.save at the end of this block
@@ -2036,7 +2748,23 @@ def main() -> int:
                     "input_chars": len(chunk_text),
                     "audio_s": round(audio_s, 3),
                     "synth_s": round(dt, 3),
-                    "rtf": round(dt / audio_s, 3) if audio_s > 0 else None,
+                    # Two different questions, so two numbers.
+                    #
+                    # `rtf` is how fast the model generates: the WINNING
+                    # attempt's own time over its own audio. It used to divide
+                    # the total wall-clock (which `dt += dt_r` charges for
+                    # every discarded re-roll) by the winner's audio alone, so
+                    # a chunk that took four attempts reported four times the
+                    # generation cost. Averaged over a run, that turned a
+                    # rising retry rate into an apparent engine slowdown: a
+                    # tester reported RTF drifting 0.97 -> 1.61 overnight on a
+                    # run whose clean-generation RTF never left ~1.03.
+                    #
+                    # `wall_rtf` keeps the total including retries, because
+                    # that is the number the ETA is built from and the retries
+                    # are real time the user waits.
+                    "rtf": round(best_dt / audio_s, 3) if audio_s > 0 else None,
+                    "wall_rtf": round(dt / audio_s, 3) if audio_s > 0 else None,
                     "s_per_char": round(audio_s / max(1, len(chunk_text)), 4),
                     "retries_used": retries_used,
                     "hook_count": _chatterbox_hook_count(engine),
@@ -2048,7 +2776,13 @@ def main() -> int:
 
                 # ETA/RTF reporting based on THIS session's synthesis only
                 # (cached chunks aren't timed).
-                rtf = dt / audio_s if audio_s > 0 else float("inf")
+                #
+                # The displayed RTF is the winner's, for the reason spelled out
+                # in the stats record above: charging discarded re-rolls to it
+                # makes a rising retry rate look like a dying GPU. The ETA
+                # below still uses the full wall-clock, because retries are
+                # time the user genuinely waits.
+                rtf = best_dt / audio_s if audio_s > 0 else float("inf")
                 elapsed = time.time() - wall_start
                 remaining_chunks = total_chunks - total_done
                 if synth_wall_s > 0 and (total_done - cached_done) > 0:
@@ -2077,6 +2811,7 @@ def main() -> int:
                 chunks_dir,
                 pos,
                 chunks,
+                keys,
                 args.language,
                 ref_wav_path,
                 stats_path=chunk_stats_path,
@@ -2088,23 +2823,75 @@ def main() -> int:
                 raise _StopRequested()
             print(f"[chapter {ci_pos}/{len(plan)}] assembling MP3...",
                   flush=True)
-            combined = _assemble_chunks(
-                _iter_trimmed_chunks(
-                    chunks_dir, pos, len(chunks),
+            # Assembly is the most expensive possible place to fail: every
+            # chunk is already synthesized, so a crash here throws away the
+            # whole run's compute for want of a final encode. It is also the
+            # most memory-hungry step (one buffer for the chapter's PCM, a
+            # copy of it, then pydub's pure-Python low-pass filter on top), so
+            # MemoryError is a live outcome on a long single-chapter book.
+            #
+            # The `[error]` prefix matters: it is the only shape the GUI's line
+            # parser turns into a real error event. A bare traceback reaches
+            # the GUI as ordinary log lines.
+            try:
+                written_parts = _assemble_chapter_parts(
+                    chunks_dir, keys, chunks, chapter_mp3,
                     vad_model, get_speech_timestamps,
-                ),
-                chunks,
-            )
-            combined = _postprocess(combined)
-            combined.export(str(chapter_mp3), format="mp3", bitrate="128k")
-            print(f"[chapter {ci_pos}/{len(plan)}] wrote {chapter_mp3.name} "
-                  f"({len(combined) / 1000.0:.1f}s)", flush=True)
+                    should_stop=lambda: stop_flag["stop"],
+                    headings=headings,
+                )
+                if len(written_parts) > 1:
+                    # Replace the single planned path with the parts actually
+                    # written, so the full-book concat and progress.json both
+                    # describe what is on disk. Only the LAST part is followed
+                    # by a chapter break; the joins between parts are mid-
+                    # chapter and get no gap at all.
+                    chapter_mp3_paths.pop()
+                    chapter_gap_after.pop()
+                    chapter_mp3_paths.extend(p for p, _ms in written_parts)
+                    chapter_gap_after.extend(
+                        [0] * (len(written_parts) - 1) + [INTER_CHAPTER_SILENCE_MS]
+                    )
+                    # progress.json points at the FIRST part: it is where the
+                    # chapter starts, which is what any consumer looking for
+                    # "the chapter's audio" expects.
+                    chapter_mp3 = written_parts[0][0]
+            except _StopRequested:
+                raise
+            except MemoryError:
+                print(
+                    f"[error] ran out of memory assembling chapter {ci_pos} "
+                    f"({len(chunks)} parts). Every part is still cached in "
+                    f"{chunks_dir} — nothing was lost.",
+                    flush=True,
+                )
+                return 1
+            except Exception as exc:
+                print(
+                    f"[error] could not assemble chapter {ci_pos}: "
+                    f"{type(exc).__name__}: {exc}. Every part is still cached "
+                    f"in {chunks_dir} — nothing was lost.",
+                    flush=True,
+                )
+                return 1
+            for _part_path_written, _part_ms in written_parts:
+                print(
+                    f"[chapter {ci_pos}/{len(plan)}] wrote "
+                    f"{_part_path_written.name} ({_part_ms / 1000.0:.1f}s)",
+                    flush=True,
+                )
 
             completed_chapters.append({
                 "pos": pos,
                 "source_index": ch.index,
                 "title": ch.title,
+                # `mp3` stays the chapter's FIRST file so existing readers keep
+                # working; `parts` lists every file when the chapter was split,
+                # so nothing has to guess the naming scheme to find them all.
                 "mp3": str(chapter_mp3.relative_to(out_root)),
+                "parts": [
+                    str(p.relative_to(out_root)) for p, _ms in written_parts
+                ],
                 "chunks": len(chunks),
             })
             _write_progress(progress_path, {
@@ -2135,20 +2922,28 @@ def main() -> int:
 
     # Full-book concatenation.
     if len(chapter_mp3_paths) > 1:
-        print(f"[full] concatenating {len(chapter_mp3_paths)} chapters", flush=True)
-        full = AudioSegment.empty()
-        gap = AudioSegment.silent(duration=INTER_CHAPTER_SILENCE_MS)
-        for i, p in enumerate(chapter_mp3_paths):
-            if not p.exists():
-                print(f"[full] skipping missing {p.name}", flush=True)
-                continue
-            full += AudioSegment.from_file(str(p))
-            if i < len(chapter_mp3_paths) - 1:
-                full += gap
-        full = _postprocess(full)
+        print(f"[full] concatenating {len(chapter_mp3_paths)} files", flush=True)
         full_path = out_root / "00_full.mp3"
-        full.export(str(full_path), format="mp3", bitrate="128k")
-        print(f"[full] wrote {full_path} ({len(full) / 1000.0:.1f}s)",
+        try:
+            total_ms = _concat_to_full(
+                chapter_mp3_paths, full_path, chapter_gap_after,
+            )
+        except MemoryError:
+            print(
+                f"[error] ran out of memory building the full-book MP3. Every "
+                f"chapter file in {out_root} is complete and playable.",
+                flush=True,
+            )
+            return 1
+        except Exception as exc:
+            print(
+                f"[error] could not build the full-book MP3: "
+                f"{type(exc).__name__}: {exc}. Every chapter file in "
+                f"{out_root} is complete and playable.",
+                flush=True,
+            )
+            return 1
+        print(f"[full] wrote {full_path} ({total_ms / 1000.0:.1f}s)",
               flush=True)
 
     print(f"[done] {total_done}/{total_chunks} chunks, "
@@ -2157,4 +2952,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        # The fast decoder already printed what happened and what to do
+        # (src/chatterbox_fast_decode._after_failure); skip the traceback.
+        if type(exc).__name__ != "FastDecodeBrokeCuda":
+            raise
+        sys.exit(3)

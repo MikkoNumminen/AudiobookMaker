@@ -386,7 +386,10 @@ class TestRunnerConstruction:
         captured: dict = {}
 
         class _FakeProc:
-            stdout = io.StringIO("")
+            # BYTES. The reader is binary now; a str stream passes here only
+            # because the payload is empty, and raises TypeError inside the
+            # daemon reader thread the moment anyone gives it content.
+            stdout = io.BytesIO(b"")
 
             def poll(self) -> int:
                 return 0
@@ -429,6 +432,9 @@ class TestRunnerConstruction:
         assert "PYTHONSTARTUP" not in env
         assert env["PYTHONNOUSERSITE"] == "1"
         assert env["PATH"] == "/usr/bin"
+        # Convert and the installer's smoke test both read the runner's
+        # output as UTF-8; the ANSI default crashed on non-ASCII paths.
+        assert env["PYTHONIOENCODING"] == "utf-8:replace"
 
     def test_frozen_candidates_prefer_managed_venv_over_exe_dir(
         self, monkeypatch
@@ -674,20 +680,30 @@ class TestProgressEvent:
 
 
 class _FakeReadline:
-    """Minimal stand-in for proc.stdout that exposes the readline() +
-    close() pair the reader thread expects."""
+    """Minimal stand-in for proc.stdout: the read() + close() pair the reader
+    thread expects.
+
+    Binary now. The reader reads BYTES and splits lines itself, so that "the
+    child produced output" can be established before anything decides what the
+    output means. Accepts str lines for readability and encodes them.
+    """
 
     def __init__(self, lines):
-        self._lines = list(lines)
-        self._i = 0
+        payload = "".join(
+            line if isinstance(line, str) else line.decode("utf-8")
+            for line in lines
+        )
+        self._data = payload.encode("utf-8")
+        self._pos = 0
         self.closed = False
 
-    def readline(self):
-        if self._i >= len(self._lines):
-            return ""
-        line = self._lines[self._i]
-        self._i += 1
-        return line
+    def read(self, size=-1):
+        if self._pos >= len(self._data):
+            return b""
+        end = len(self._data) if size is None or size < 0 else self._pos + size
+        chunk = self._data[self._pos:end]
+        self._pos = end
+        return chunk
 
     def close(self):
         self.closed = True
@@ -778,12 +794,14 @@ class _WaiterState:
     Mirrors the fields of ``_RunnerState`` that ``_waiter_loop`` and its
     helpers touch — including ``cancel_requested``, which gates whether the
     waiter escalates to terminate/kill or just keeps waiting for the runner
-    to exit on its own.
+    to exit on its own, and ``last_output_at``, which the waiter compares
+    against the idle budget.
     """
 
     def __init__(self, proc):
         from queue import Queue as _Queue
         from threading import Event as _Event
+        from time import monotonic as _monotonic
 
         self.proc = proc
         self.reader = None
@@ -792,6 +810,7 @@ class _WaiterState:
         self.cancel_requested = _Event()
         self.reader_error = None
         self.waiter_error = None
+        self.last_output_at = _monotonic()
 
 
 def _make_runner_with_proc(proc, *, cancel: bool = False):

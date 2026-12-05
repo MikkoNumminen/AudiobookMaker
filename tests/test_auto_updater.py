@@ -173,6 +173,64 @@ class TestExtractWhatsNew:
         body = "### What's new\n### Installation\nRun it.\nSHA-256: " + "e" * 64
         assert extract_whats_new(body) == ""
 
+    # The pipeline now writes the news straight from docs/RELEASE_NOTES_NEXT.md,
+    # so a body has no literal "What's new" heading and the news carries its own
+    # "###" sub-headings. Stopping at the first heading emptied the banner
+    # entirely for v3.23.0 — the update prompt showed a version and no notes.
+    SECTIONED_BODY = "\n".join([
+        "## AudiobookMaker 3.23.0",
+        "",
+        "### Continue an interrupted conversion",
+        "The app now shows a Continue button.",
+        "",
+        "### Fixes",
+        "- Silence trimming works",
+        "",
+        "### Installation",
+        "Run the installer and dismiss SmartScreen.",
+        "",
+        "### CLI (command-line interface)",
+        "Download the CLI zip.",
+        "",
+        "---",
+        "SHA-256: " + "a" * 64,
+        "CLI: SHA-256: " + "b" * 64,
+    ])
+
+    def test_keeps_sub_headings_when_notes_are_sectioned(self) -> None:
+        out = extract_whats_new(self.SECTIONED_BODY)
+        assert "### Continue an interrupted conversion" in out
+        assert "The app now shows a Continue button." in out
+        assert "### Fixes" in out
+        assert "- Silence trimming works" in out
+
+    def test_sectioned_body_still_drops_the_technical_tail(self) -> None:
+        out = extract_whats_new(self.SECTIONED_BODY)
+        assert "Installation" not in out
+        assert "SmartScreen" not in out
+        assert "Download the CLI zip" not in out
+        assert "SHA-256" not in out
+        assert "a" * 64 not in out
+
+    def test_starts_after_title_when_no_whats_new_heading(self) -> None:
+        # The title itself must not leak into the banner text.
+        out = extract_whats_new(self.SECTIONED_BODY)
+        assert not out.startswith("## AudiobookMaker")
+        assert "3.23.0" not in out
+
+    def test_stops_at_horizontal_rule(self) -> None:
+        body = "## AudiobookMaker 1.0.0\n\n### Fixes\n- a fix\n\n---\nSHA-256: " + "c" * 64
+        assert extract_whats_new(body) == "### Fixes\n- a fix"
+
+    def test_bullet_list_is_not_mistaken_for_a_horizontal_rule(self) -> None:
+        body = "## AudiobookMaker 1.0.0\n\n- a change\n- another\n\n### Installation\nx"
+        assert extract_whats_new(body) == "- a change\n- another"
+
+    def test_no_title_and_no_heading_returns_empty(self) -> None:
+        # Hand-written release: caller hides the expander rather than dumping
+        # raw markdown into the banner.
+        assert extract_whats_new("Just some freeform text about the build.") == ""
+
 
 class TestUpdateInfoSha256Field:
     def test_dataclass_has_sha256_field(self) -> None:
@@ -1393,16 +1451,22 @@ class TestApplyUpdateClosesOrphans:
         def fake_exit(_code):
             raise _ExitCalled()
 
+        popen_kwargs = {}
+
+        def fake_popen(*_a, **k):
+            popen_kwargs.update(k)
+
         # Popen is a no-op (so the .bat is written and NOT cleaned up); os._exit
         # is intercepted so the test process survives and the .bat persists.
-        with patch("src.auto_updater.subprocess.Popen", lambda *a, **k: None), \
+        with patch("src.auto_updater.subprocess.Popen", fake_popen), \
              patch("src.auto_updater._write_pending_marker", lambda *a, **k: None), \
              patch("src.auto_updater.os._exit", fake_exit):
             with pytest.raises(_ExitCalled):
                 auto_updater.apply_update(fake_installer)
 
         bat = (tmp_path / "audiobookmaker_relaunch.bat").read_text(encoding="utf-8")
-        assert 'taskkill /F /IM "CustomName.exe"' in bat, bat
+        assert 'taskkill /F /IM "%ABM_APPEXE_NAME%"' in bat, bat
+        assert popen_kwargs["env"]["ABM_APPEXE_NAME"] == "CustomName.exe"
         # And it must precede the installer invocation (else it can't unlock).
         assert bat.index("taskkill") < bat.index("/VERYSILENT"), (
             "taskkill must run before the silent install"
@@ -1445,6 +1509,76 @@ class TestApplyUpdateClosesOrphans:
         assert 'set "EXITCODE=%ERRORLEVEL%"' in bat, bat
         assert '>"%RESULT%" echo {"exit_code": %EXITCODE%}' in bat, bat
         assert bat.index("EXITCODE") < bat.index('start "" "%APPEXE%"')
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="runs the relaunch .bat through cmd.exe"
+)
+class TestRelaunchBatNonAsciiInstallDir:
+    """Field report: an app installed under "Äänikirjat" relaunched from a
+    new "├ä├ñnikirjat" folder after an auto-update. The .bat carried the path
+    as UTF-8 and cmd.exe decoded it in the OEM codepage, so the silent install
+    went to the garbled folder. This runs the generated .bat's own variable
+    setup in a real cmd.exe and checks the path still resolves."""
+
+    def test_install_dir_reaches_cmd_intact(self, tmp_path, monkeypatch):
+        import subprocess
+        from unittest.mock import patch
+        from src import auto_updater
+
+        monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+        monkeypatch.setattr("src.auto_updater.UPDATE_RESULT", tmp_path / "result.json")
+        fake_installer = tmp_path / "installer.exe"
+        fake_installer.write_bytes(b"fake")
+        app_dir = tmp_path / "Äänikirjat" / "AudiobookMaker"
+        (app_dir / "_internal" / "assets").mkdir(parents=True)
+        (app_dir / "_internal" / "assets" / "icon.png").write_bytes(b"\x89PNG")
+        app_exe = app_dir / "AudiobookMaker.exe"
+        app_exe.write_bytes(b"fake")
+        monkeypatch.setattr("src.auto_updater.sys.executable", str(app_exe))
+        fake_single_instance = type("M", (), {"release": staticmethod(lambda: None)})()
+        monkeypatch.setitem(sys.modules, "src.single_instance", fake_single_instance)
+
+        class _ExitCalled(Exception):
+            pass
+
+        def fake_exit(_code):
+            raise _ExitCalled()
+
+        popen_kwargs = {}
+
+        def fake_popen(*_a, **k):
+            popen_kwargs.update(k)
+
+        with patch("src.auto_updater.subprocess.Popen", fake_popen), \
+             patch("src.auto_updater._write_pending_marker", lambda *a, **k: None), \
+             patch("src.auto_updater.os._exit", fake_exit):
+            with pytest.raises(_ExitCalled):
+                auto_updater.apply_update(fake_installer)
+
+        bat = (tmp_path / "audiobookmaker_relaunch.bat").read_bytes().decode("ascii")
+        # Keep the script's variable setup (everything before the first blank
+        # line), then check the variables the installer and relaunch use.
+        setup = bat.split("\r\n\r\n")[0]
+        probe = tmp_path / "probe.bat"
+        found = tmp_path / "found.txt"
+        probe.write_bytes(
+            (
+                setup + "\r\n"
+                f'if exist "%APPDIR%\\AudiobookMaker.exe" if exist "%APPEXE%" '
+                f'echo ok>"{found}"\r\n'
+            ).encode("ascii")
+        )
+        # CREATE_NO_WINDOW like the real launch: a fresh console starts in the
+        # system OEM codepage. Inheriting a UTF-8 (65001) developer console
+        # would make even the old in-file path resolve.
+        subprocess.run(
+            ["cmd.exe", "/c", str(probe)], env=popen_kwargs["env"], timeout=30,
+            check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        assert found.exists(), "cmd.exe could not resolve the non-ASCII install dir"
 
 
 class TestInstallConsistency:
