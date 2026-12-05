@@ -22,6 +22,31 @@ Before every commit, scan the staged diff for any accidental `TODO.md`
 entry (e.g. if it was briefly un-ignored, or if a script wrote content
 that mirrors task-list text). If found, stop and remove it.
 
+## Findings and decided TODOs — always write them to `docs/FINDINGS.md`
+
+Per user direction on 2026-12-05, this is a standing rule for every
+session. Any development-relevant finding goes into the tracked
+`docs/FINDINGS.md` log as soon as it is found, not when it is fixed:
+
+- bugs found but not fixed in the current change,
+- review findings that were deferred instead of fixed,
+- docs, skills, or code that disagree with each other,
+- workarounds used because the proper path was missing or broken,
+- TODOs the user has agreed on.
+
+When the work fixes something already in the log, close that entry in
+the same change. Findings fixed inside the same change that found them
+do not need an entry; the commit message records them.
+
+`TODO.md` stays the local scratch list. The difference: `TODO.md` is
+what this machine is doing next, `docs/FINDINGS.md` is what the project
+knows. The copyright and no-subjective-user-state rules below apply to
+the log in full. Keep every entry neutral and anonymous: describe how
+the code and pipeline behave, never the material that exposed it.
+Nothing about the contents of any source clip, recording, or text, and
+nothing about voice packs or voice banks, their names, or their
+contents.
+
 ## Commit messages — keep Claude and Anthropic vendor branding out
 
 The repo's public history must not feature vendor branding for the AI
