@@ -93,9 +93,12 @@ This skill encodes the workaround for all four.
   discipline"). Two concurrent whisper-large-v3 + pyannote stacks on
   a 12 GB GPU swap-thrash into system RAM and freeze the OS.
   Bisection / training / synth runs are strictly serial.
-- **Never download from URLs.** If the source is on YouTube / Spotify /
-  a podcast feed, ask the user to download it themselves and hand you a
-  local path.
+- **URLs go through `scripts/voice_pack_fetch.py` only.** When the user
+  hands you a page address (YouTube and anything else yt-dlp reads), fetch
+  it with that script, which saves the audio under `.local/sources/` and
+  records the address in the local `.local/sources/SOURCES.md`. Pass
+  `--name` with a generic stem. Never hand-roll a download, and never
+  write the address into a tracked file.
 
 ## Preconditions
 
@@ -115,7 +118,9 @@ This skill encodes the workaround for all four.
   call (per `docs/process_kill_policy.md`).
 - `.local/` directory exists at the repo root (gitignored). Create
   `.local/voice_runs/` explicitly when Step 1 tells you to.
-- The user has handed you a local audio file path. Never fetch from URLs.
+- A local audio file path, or a URL fetched first with
+  `.venv-chatterbox/Scripts/python.exe scripts/voice_pack_fetch.py <url> --name <stem>`
+  (needs `pip install yt-dlp` in that venv once).
 
 ## Step 0 — ask the operator before any analyze run
 
@@ -539,7 +544,7 @@ limitation clearly when reporting to the user.
   message, PR body, or doc file.
 - **Do not run synth concurrently** with the analyze step. Serial only
   (CLAUDE.md resource discipline — one heavy ML subprocess at a time).
-- **Do not download from URLs.** Hand local paths only.
+- **Do not download from URLs by hand.** Use `scripts/voice_pack_fetch.py`.
 - **Do not run this skill on non-Finnish audio.** No English / Swedish /
   other-language equivalent exists yet — the ASR step and ear-check
   model are both Finnish-specific.
