@@ -281,6 +281,7 @@ datas += [
     (os.path.join('src', '_en_pass_s_acronyms.py'), 'src'),
     (os.path.join('src', 'tts_chunking.py'), 'src'),
     (os.path.join('src', 'process_lock.py'), 'src'),
+    (os.path.join('src', 'take_scoring.py'), 'src'),
     (os.path.join('src', 'tts_audio.py'), 'src'),
     (os.path.join('src', 'pdf_parser.py'), 'src'),
     (os.path.join('src', 'ocr_path.py'), 'src'),
