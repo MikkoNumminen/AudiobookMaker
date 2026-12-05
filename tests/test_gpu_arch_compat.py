@@ -431,6 +431,26 @@ class TestLegacyVoicePackOnCpu:
             gca._apply_lora_adapter(MagicMock(), pack)
         assert torch.load.call_args.kwargs["map_location"] == "cpu"
 
+    def test_applying_an_adapter_is_visible_in_the_output(self, tmp_path, capsys) -> None:
+        """The runner configures no logging handler, so the adapter lines must
+        be printed, or an adapter run reads the same as a plain clone
+        (docs/FINDINGS.md F-010)."""
+        pack = tmp_path / "pack"
+        pack.mkdir()
+        (pack / "adapter.pt").write_bytes(b"pickled")
+        safetensors_torch = MagicMock()
+        peft = MagicMock()
+        modules = {
+            "torch": _fake_torch(), "peft": peft, "peft.utils": peft.utils,
+            "safetensors": MagicMock(torch=safetensors_torch),
+            "safetensors.torch": safetensors_torch,
+        }
+        with mock.patch.dict(sys.modules, modules):
+            gca._apply_lora_adapter(MagicMock(), pack)
+        out = capsys.readouterr().out
+        assert "[voice-pack] applying packaged LoRA adapter" in out
+        assert "[voice-pack] adapter merged and unloaded" in out
+
 
 class TestCheckpointsLoadOntoTheChosenGpu:
     """chatterbox loads its .pt files with map_location=None, which restores

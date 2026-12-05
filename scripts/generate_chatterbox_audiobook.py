@@ -958,6 +958,11 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
     import torch
 
     log = _logging.getLogger(__name__)
+    # Printed, not logged: the runner configures no logging handler, so
+    # INFO lines never reached the log and a run with an adapter looked
+    # the same as one without (docs/FINDINGS.md F-010).
+    def _say(msg, *args):
+        print(msg % args if args else msg, flush=True)
     cfg_path = voice_pack_dir / "adapter_config.json"
     pt_path = voice_pack_dir / "adapter.pt"
     peft_st_path = voice_pack_dir / "adapter_model.safetensors"
@@ -967,7 +972,7 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
     if cfg_path.is_file() and has_peft_weights:
         from peft import PeftModel
 
-        log.info(
+        _say(
             "[voice-pack] applying peft-native LoRA adapter from %s",
             voice_pack_dir,
         )
@@ -975,14 +980,14 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
             engine.t3.tfmr, str(voice_pack_dir)
         )
         engine.t3.tfmr = engine.t3.tfmr.merge_and_unload()
-        log.info("[voice-pack] adapter merged and unloaded")
+        _say("[voice-pack] adapter merged and unloaded")
         return
 
     if pt_path.is_file():
         from peft import LoraConfig, get_peft_model
         from peft.utils import set_peft_model_state_dict
 
-        log.info(
+        _say(
             "[voice-pack] applying packaged LoRA adapter from %s",
             pt_path,
         )
@@ -992,7 +997,7 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
         # (older packs predate the config preservation).
         if cfg_path.is_file():
             lora_cfg = LoraConfig.from_pretrained(str(voice_pack_dir))
-            log.info(
+            _say(
                 "[voice-pack] using sidecar adapter_config.json (r=%s, alpha=%s)",
                 lora_cfg.r,
                 lora_cfg.lora_alpha,
@@ -1005,7 +1010,7 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
                 bias="none",
             )
-            log.info("[voice-pack] using hardcoded LoRA defaults (no sidecar config)")
+            _say("[voice-pack] using hardcoded LoRA defaults (no sidecar config)")
         engine.t3.tfmr = get_peft_model(engine.t3.tfmr, lora_cfg)
 
         state: dict
@@ -1033,13 +1038,13 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
         incompat = set_peft_model_state_dict(engine.t3.tfmr, state)
         missing = getattr(incompat, "missing_keys", []) or []
         unexpected = getattr(incompat, "unexpected_keys", []) or []
-        log.info(
+        _say(
             "[voice-pack] loaded adapter state (missing=%d, unexpected=%d)",
             len(missing),
             len(unexpected),
         )
         engine.t3.tfmr = engine.t3.tfmr.merge_and_unload()
-        log.info("[voice-pack] adapter merged and unloaded")
+        _say("[voice-pack] adapter merged and unloaded")
         return
 
     raise FileNotFoundError(
@@ -1102,12 +1107,10 @@ def _apply_voice_pack_adapter(engine, voice_pack_dir: Path | None) -> None:
     if _voice_pack_has_adapter(voice_pack_dir):
         _apply_lora_adapter(engine, voice_pack_dir)
     else:
-        import logging as _logging
-
-        _logging.getLogger(__name__).info(
-            "[voice-pack] no LoRA adapter in %s (few-shot pack); "
+        print(
+            f"[voice-pack] no LoRA adapter in {voice_pack_dir} (few-shot pack); "
             "cloning from the pack's reference clip only",
-            voice_pack_dir,
+            flush=True,
         )
 
 
