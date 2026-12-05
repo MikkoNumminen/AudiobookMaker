@@ -28,7 +28,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -85,6 +85,39 @@ class AnalyzeResult:
     chunks: "list[VoiceChunk]"
     speakers: "list[SpeakerSummary]"
     out_dir: Path
+    warnings: "list[str]" = field(default_factory=list)
+
+
+# --- Diarization sanity ----------------------------------------------------
+
+ECAPA_NO_COUNT_WARNING = (
+    "ecapa without --num-speakers clusters by a distance threshold, which "
+    "can give every chunk its own speaker on noisy audio. Pass "
+    "--num-speakers when you know how many voices there are."
+)
+
+
+def diarization_warnings(
+    *, diarizer: str, num_speakers: "int | None", chunk_count: int,
+    speaker_count: int,
+) -> "list[str]":
+    """Return warnings about a diarization result that looks unreliable.
+
+    Threshold clustering can split a source into nearly one speaker per
+    chunk (docs/FINDINGS.md F-005). A real conversation has several chunks
+    per voice, so fewer than two chunks per speaker on average means the
+    labels are not worth picking from.
+    """
+    out: list[str] = []
+    if diarizer == "ecapa" and num_speakers is None:
+        out.append(ECAPA_NO_COUNT_WARNING)
+    if speaker_count > 1 and chunk_count >= 4 and speaker_count * 2 > chunk_count:
+        out.append(
+            f"{speaker_count} speakers for {chunk_count} chunks: fewer than two "
+            f"chunks per speaker, so the clustering has most likely split one "
+            f"voice into many. Rerun with --num-speakers."
+        )
+    return out
 
 
 # --- Tier legend -----------------------------------------------------------
@@ -311,10 +344,19 @@ def analyze(
         max_duration=max_duration,
         min_confidence=min_confidence,
     )
+    warnings = diarization_warnings(
+        diarizer=diarizer, num_speakers=num_speakers,
+        chunk_count=len(chunks), speaker_count=len(speakers),
+    )
+    if warnings:
+        report += "\n## Warnings\n\n" + "".join(f"- {w}\n" for w in warnings)
+        for w in warnings:
+            print(f"[voice_pack_analyze] warning: {w}", file=sys.stderr)
     (out_dir / "report.md").write_text(report, encoding="utf-8", newline="\n")
     _stamp("write", t0)
 
-    return AnalyzeResult(chunks=chunks, speakers=speakers, out_dir=out_dir)
+    return AnalyzeResult(chunks=chunks, speakers=speakers, out_dir=out_dir,
+                         warnings=warnings)
 
 
 # --- CLI -------------------------------------------------------------------
@@ -400,7 +442,9 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Exact number of readers in the source (pyannote hint). "
+            "Exact number of readers in the source. Strongly recommended "
+            "with --diarizer ecapa, which otherwise clusters by a distance "
+            "threshold and can split one voice into many. "
             "Use when you know the cast size, e.g. '1' for a solo "
             "narrator or '6' for a full-cast production. Overrides "
             "--min-speakers / --max-speakers when set."

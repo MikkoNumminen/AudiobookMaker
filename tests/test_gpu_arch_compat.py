@@ -486,3 +486,14 @@ class TestCheckpointsLoadOntoTheChosenGpu:
                 assert torch.load is original
                 torch.load("ve.pt", map_location=None)
         assert loaded == [{"map_location": None}]
+
+
+def test_adapter_load_line_counts_only_missing_lora_weights():
+    """Base weights are never in an adapter file, so they are not 'missing'
+    (docs/FINDINGS.md F-012)."""
+    base = [f"base_model.model.layers.{i}.mlp.up_proj.weight" for i in range(272)]
+    assert gca._adapter_load_summary(base, []) == (
+        "missing LoRA weights=0, unexpected=0")
+    lora = ["base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight"]
+    assert gca._adapter_load_summary(base + lora, ["stray"]) == (
+        "missing LoRA weights=1, unexpected=1")
