@@ -563,12 +563,12 @@ def test_spread_is_the_loudest_minus_the_quietest():
 
 
 def test_a_table_that_predicts_the_delivery_scores_near_one():
-    """PRESETS is written loudest first, so a run that follows it should
-    correlate strongly and negatively with loudness."""
+    """PRESETS is written loudest first; a run that follows it exactly
+    reports +1, which is what the run summary tells the reader."""
     rows = bwb.expression_spread(
         _kept("yksi", [("scream", -10.0), ("shout", -14.0),
                        ("basic", -22.0), ("sleepy", -30.0)]))
-    assert rows[0]["ordered"] < -0.9
+    assert rows[0]["ordered"] > 0.9
 
 
 def test_a_table_that_predicts_nothing_scores_near_zero():
@@ -730,7 +730,9 @@ def test_parse_args_defaults():
     assert args.takes == 4
     assert args.device == "auto"
     assert args.no_verify is False
-    assert Path(args.out) == Path(".local/word_bank")
+    # Anchored to the repo, so running from another directory cannot start
+    # a second bank somewhere else.
+    assert Path(args.out) == bwb.REPO_ROOT / ".local" / "word_bank"
     assert args.voice_pack is None
 
 
@@ -763,7 +765,7 @@ def test_dry_run_needs_no_model(capsys):
 def test_output_defaults_under_local():
     """CLAUDE.md: .local/ is the single dev-machine I/O root."""
     args = bwb.parse_args(["--language", "fi", "--words", "yksi"])
-    assert str(args.out).startswith(".local")
+    assert args.out == bwb.REPO_ROOT / ".local" / "word_bank"
 
 
 def test_parse_args_pipelines_by_default():
@@ -1027,3 +1029,64 @@ def test_merge_keeps_the_files_key_order():
             "presets": []}
     merged = bwb.merge_manifest(base, set(), [])
     assert list(merged) == ["format", "roots", "sample_rate", "presets"]
+
+
+# ---------------------------------------------------------------------------
+# review fixes
+# ---------------------------------------------------------------------------
+
+
+def test_parse_args_refuses_zero_takes():
+    with pytest.raises(SystemExit):
+        bwb.parse_args(["--language", "fi", "--words", "yksi", "--takes", "0"])
+
+
+def test_normalize_keeps_apostrophes_and_accented_letters():
+    assert bwb.normalize_transcript("Don't!") == ["don't"]
+    assert bwb.normalize_transcript("Café, šakki.") == ["café", "šakki"]
+    assert bwb.normalize_transcript("'Yksi'") == ["yksi"]
+
+
+def test_words_outside_plain_ascii_can_match_their_own_spelling():
+    assert bwb.transcript_matches("don't", "Don't.")
+    assert bwb.transcript_matches("café", "Café!")
+    assert bwb.transcript_matches("e-mail", "E-mail.")
+    assert not bwb.transcript_matches("e-mail", "mail")
+
+
+def test_locate_word_prefers_the_exact_word_over_a_near_carrier_word():
+    spans = [("Ja", 0.0, 0.2), ("sitten", 0.2, 0.5), ("hän", 0.5, 0.7),
+             ("sanoi", 0.7, 1.0), ("sano", 1.0, 1.3)]
+    assert bwb.locate_word(spans, "sano", slot=4) == 4
+    assert bwb.locate_word(spans, "sano") == 4
+
+
+def test_locate_word_breaks_fuzzy_ties_toward_the_slot():
+    spans = [("Kuula,", 0.0, 0.3), ("kuula", 0.3, 0.6)]
+    # Neither is exact; the one where the template put the word wins.
+    assert bwb.locate_word(spans, "kuule", slot=1) == 1
+
+
+def test_carrier_slot_counts_the_words_before_the_slot():
+    assert bwb.carrier_slot("Ja sitten hän sanoi {w}.") == 4
+    assert bwb.carrier_slot("{w}! Nyt heti.") == 0
+    assert bwb.carrier_slot(None) is None
+    assert bwb.carrier_slot("no slot here") is None
+
+
+def test_cut_span_never_snaps_into_a_neighbour(monkeypatch):
+    """The quiet-point search stops at the neighbours' reported edges."""
+    import numpy as np
+
+    calls = []
+
+    def fake_snap(samples, sr, at_s, back_s, forward_s):
+        calls.append((at_s, back_s, forward_s))
+        return int(at_s * sr)
+
+    monkeypatch.setattr(bwb, "snap_to_quiet", fake_snap)
+    spans = [("kuule", 0.0, 0.495), ("nolla", 0.505, 0.8), ("nyt", 0.81, 1.0)]
+    bwb.cut_span(np.ones(2000, dtype="float32"), 1000, spans, 1)
+    (start_at, back, _), (end_at, _, forward) = calls
+    assert start_at - back >= 0.495 - 1e-9
+    assert end_at + forward <= 0.81 + 1e-9

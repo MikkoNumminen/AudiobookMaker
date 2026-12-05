@@ -1,6 +1,6 @@
 ---
 name: word-bank
-description: Render single spoken words as clean sample-bank clips with Chatterbox (Grandmom for English, Isoäiti for Finnish), across many expressions, for use as musical samples in the SongGenerator project. Use whenever the user asks for "a bank of words", "words for the song project", "sung/spoken samples", "words in many octaves", "voice samples for music", or wants to extend an existing word bank with new words. Synthesis happens here; the pitch ladder and the bank index are built in SongGenerator, which owns that format. CRITICAL — Chatterbox has no seed and no pitch control, so kept audio is the only artifact and a transcript check is the only quality gate that exists.
+description: Render single spoken words as clean sample-bank clips with Chatterbox (Grandmom for English, Isoäiti for Finnish), across many expressions, for use as musical samples in the SongGenerator project. Use whenever the user asks for "a bank of words", "words for the song project", "sung/spoken samples", "words in many octaves", "voice samples for music", or wants to extend an existing word bank with new words. Synthesis happens here; the pitch ladder and the bank index are built in SongGenerator, which owns that format. CRITICAL. Chatterbox has no seed and no pitch control, so kept audio is the only artifact and a transcript check is the only quality gate that exists.
 ---
 
 # word-bank
@@ -42,7 +42,7 @@ Agent(
      Chatterbox needs ~6 GB. If less is free, STOP and report which PIDs hold
      it. Never kill a process yourself.
 
-  2. Finnish first, then English. NEVER both at once — the Finnish path
+  2. Finnish first, then English. NEVER both at once. The Finnish path
      loads a T3 finetune into the engine and the two cannot share one:
 
      ./.venv-chatterbox/Scripts/python.exe scripts/build_word_bank.py \
@@ -56,7 +56,7 @@ Agent(
 
   3. Read the summary. Report, per word and expression: kept or failed, the
      duration, and what the transcript check heard. Quote every rejection
-     verbatim — they are the most informative output the run produces.
+     verbatim: they are the most informative output the run produces.
 
   4. Report the LUFS and duration spread across expressions for each word.
      If the spread is small, the expressions did not actually differentiate

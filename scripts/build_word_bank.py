@@ -290,10 +290,15 @@ _DIGIT_WORDS = {
 
 
 def normalize_transcript(text: str) -> list[str]:
-    """Lowercase, drop punctuation, split into tokens. Keeps ä/ö/å."""
-    text = unicodedata.normalize("NFC", text).lower()
-    text = re.sub(r"[^0-9a-zäöå\s]+", " ", text)
-    return [t for t in text.split() if t]
+    """Lowercase, drop punctuation, split into tokens.
+
+    Keeps every letter (ä, ö, å, é, š, ...) and apostrophes inside a word,
+    so "don't" stays one token. The expected word goes through the same
+    function, so a word can always match its own spelling.
+    """
+    text = unicodedata.normalize("NFC", text).lower().replace("_", " ")
+    text = re.sub(r"[^\w\s']+", " ", text)
+    return [t.strip("'") for t in text.split() if t.strip("'")]
 
 
 def _edit_distance(a: str, b: str) -> int:
@@ -316,10 +321,14 @@ def transcript_matches(expected: str, transcript: str) -> bool:
     not reach the bank as a clip labelled "yksi".
     """
     tokens = normalize_transcript(transcript)
+    expected_tokens = normalize_transcript(expected)
+    if len(expected_tokens) != 1:
+        # A hyphenated or spaced entry: every part has to be heard exactly.
+        return bool(expected_tokens) and tokens == expected_tokens
     if len(tokens) != 1:
         return False
     got = tokens[0]
-    exp = expected.lower()
+    exp = expected_tokens[0]
     if got == exp:
         return True
     if got in _DIGIT_WORDS and exp in _DIGIT_WORDS[got]:
@@ -634,17 +643,34 @@ def word_spans(model, path: Path, language: str) -> list[tuple[str, float, float
     return out
 
 
-def locate_word(spans, expected: str) -> int | None:
+def locate_word(spans, expected: str, slot: int | None = None) -> int | None:
     """Which span is the word we asked for. None if the sentence lost it.
 
     Matched with the same rule that decides whether a finished clip says its
     own word, so a token cannot be good enough to cut on and then not good
-    enough to keep.
+    enough to keep. An exact match wins over a one-edit match, and among
+    equals the span nearest ``slot`` (where the template puts the word)
+    wins: otherwise a carrier word one edit away ("sanoi" for "sano")
+    could be cut out and kept under the target's name.
     """
-    for i, (token, _, _) in enumerate(spans):
-        if transcript_matches(expected, token):
+    order = list(range(len(spans)))
+    if slot is not None:
+        order.sort(key=lambda i: (abs(i - slot), i))
+    exp = normalize_transcript(expected)
+    for i in order:
+        if normalize_transcript(spans[i][0]) == exp:
+            return i
+    for i in order:
+        if transcript_matches(expected, spans[i][0]):
             return i
     return None
+
+
+def carrier_slot(template: str | None) -> int | None:
+    """How many words come before the word's slot in a carrier template."""
+    if not template or CARRIER_SLOT not in template:
+        return None
+    return len(normalize_transcript(template.split(CARRIER_SLOT, 1)[0]))
 
 
 def snap_to_quiet(samples, sr: int, at_s: float, back_s: float,
@@ -697,10 +723,18 @@ def cut_span(samples, sr: int, spans, index: int):
     # Search backwards further than forwards at the start, and the other way
     # at the end: losing a phoneme is the failure seen in practice, and
     # keeping a few extra milliseconds of quiet costs nothing.
-    start = snap_to_quiet(samples, sr, start, CARRIER_SNAP_S,
+    # The search windows stop at the neighbours' reported edges: a quiet
+    # moment inside the previous word is still inside the previous word.
+    back = CARRIER_SNAP_S
+    if prev_end is not None:
+        back = max(0.0, min(back, start - prev_end))
+    forward = CARRIER_SNAP_S
+    if next_start is not None:
+        forward = max(0.0, min(forward, next_start - end))
+    start = snap_to_quiet(samples, sr, start, back,
                           CARRIER_SNAP_S / 2.0) / sr
     end = snap_to_quiet(samples, sr, end, CARRIER_SNAP_S / 2.0,
-                        CARRIER_SNAP_S) / sr
+                        forward) / sr
 
     head = CARRIER_HEAD_PAD_S
     tail = CARRIER_TAIL_PAD_S
@@ -743,7 +777,7 @@ def choose_take(takes: list[dict], target: Path, word: str, language: str,
 
 
 def make_cutter(whisper, word: str, language: str, carrier_dir: Path,
-                stem: str):
+                stem: str, slot: int | None = None):
     """A callable that turns one carrier render into one word.
 
     The uncut sentence is kept. It is the only way to hear whether the
@@ -755,7 +789,7 @@ def make_cutter(whisper, word: str, language: str, carrier_dir: Path,
         path = carrier_dir / f"{stem}_t{take}.wav"
         write_wav(path, samples, sr)
         spans = word_spans(whisper, path, language)
-        index = locate_word(spans, word)
+        index = locate_word(spans, word, slot)
         heard = " ".join(t for t, _, _ in spans)
         if index is None:
             return None, None, heard
@@ -830,7 +864,9 @@ def run_jobs(jobs: list[Job], engine, ref_wav, language: str, n_takes: int,
     def cutter_for(job: Job, spoken: str | None):
         if not spoken:
             return None
-        return make_cutter(whisper, job.word, language, carrier_dir, job.stem)
+        template = dict(job.preset.carriers).get(language)
+        return make_cutter(whisper, job.word, language, carrier_dir, job.stem,
+                           carrier_slot(template))
 
     if not pipelined:
         while rounds:
@@ -1075,7 +1111,9 @@ def expression_spread(kept: list[dict]) -> list[dict]:
             "quietest": min(lufs),
             "loudest": max(lufs),
             "spread_lu": round(max(lufs) - min(lufs), 1),
-            "ordered": _spearman([names.index(r["expression"]) for r in rows],
+            # PRESETS runs loudest first, so the order is negated: 1.0 then
+            # means the takes came out exactly as loud as the table intends.
+            "ordered": _spearman([-names.index(r["expression"]) for r in rows],
                                  lufs),
             # How long the word was held is the other half of a delivery, and
             # it is the half a loudness meter cannot see: a sleepy reading and
@@ -1101,7 +1139,7 @@ def parse_args(argv=None):
     p.add_argument("--language", required=True, choices=("fi", "en"),
                    help="fi loads the Finnish T3 finetune; en uses the base "
                         "model with the bundled Grandmom reference clip")
-    p.add_argument("--out", default=".local/word_bank", type=Path,
+    p.add_argument("--out", default=REPO_ROOT / ".local" / "word_bank", type=Path,
                    help="output root (default: %(default)s)")
     p.add_argument("--takes", type=int, default=4,
                    help="attempts per word/expression (default: %(default)s)")
@@ -1138,13 +1176,21 @@ def parse_args(argv=None):
                    help="also write discarded takes, for debugging presets")
     p.add_argument("--dry-run", action="store_true",
                    help="list what would be rendered without loading a model")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.takes < 1:
+        # Zero takes would leave the pipelined consumer waiting forever for
+        # takes that are never rendered, while holding the GPU lock.
+        p.error("--takes must be at least 1")
+    return args
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
 
-    words = [w.strip().lower() for w in args.words.split(",") if w.strip()]
+    # Order kept, duplicates dropped: two jobs for one word would write the
+    # same files and list the same root twice.
+    words = list(dict.fromkeys(
+        w.strip().lower() for w in args.words.split(",") if w.strip()))
     if not words:
         raise SystemExit("--words was empty")
 
@@ -1292,8 +1338,9 @@ def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
                 for cand in takes:
                     if cand is chosen or cand["samples"] is None:
                         continue
+                    round_tag = "carrier" if cand.get("carrier") else "alone"
                     rej = (out_root / lang / "rejects" /
-                           f"{word}_{preset.name}_t{cand['take']}.wav")
+                           f"{word}_{preset.name}_{round_tag}_t{cand['take']}.wav")
                     write_wav(rej, cand["samples"], sr)
         # After every root rather than once at the end, so a run that dies
         # halfway still leaves a manifest describing every clip it kept.
