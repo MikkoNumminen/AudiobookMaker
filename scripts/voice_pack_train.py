@@ -53,6 +53,35 @@ from src.voice_pack.types import (  # noqa: E402
     classify_quality_tier,
 )
 
+# The Finnish T3 finetune that generate_chatterbox_audiobook.py loads for
+# --language fi. A Finnish adapter must be trained on top of these same
+# weights: synthesis applies the adapter after swapping them in, so an
+# adapter trained against the plain multilingual T3 lands on weights it
+# never saw and drops words. Kept in sync with the runner by a test
+# (the runner is a separately bundled file, so it is not imported here).
+FINNISH_REPO = "Finnish-NLP/Chatterbox-Finnish"
+FINNISH_T3_FILE = "models/best_finnish_multilingual_cp986.safetensors"
+FINNISH_REVISION = "d15775e1788055e67f49dfc6da402021e51bd0f0"
+
+
+def load_finnish_t3(engine: Any, *, download=None, load_file=None) -> tuple[int, int]:
+    """Swap the Finnish T3 finetune into ``engine.t3`` in place.
+
+    Mirrors the runner's loading exactly (same file, same pinned revision,
+    same ``t3.`` prefix strip, ``strict=False``). Returns the
+    ``(missing, unexpected)`` key counts. ``download`` and ``load_file`` are
+    injectable for tests.
+    """
+    if download is None:
+        from huggingface_hub import hf_hub_download as download
+    if load_file is None:
+        from safetensors.torch import load_file
+    path = download(FINNISH_REPO, FINNISH_T3_FILE, revision=FINNISH_REVISION)
+    sd = load_file(path)
+    sd = {k[3:] if k.startswith("t3.") else k: v for k, v in sd.items()}
+    missing, unexpected = engine.t3.load_state_dict(sd, strict=False)
+    return len(missing), len(unexpected)
+
 
 @dataclass
 class TrainConfig:
@@ -443,6 +472,13 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
 
     # --- Load base model ------------------------------------------------
     engine = ChatterboxMultilingualTTS.from_pretrained(device=device)
+    if config.language == "fi":
+        n_missing, n_unexpected = load_finnish_t3(engine)
+        print(
+            f"[voice_pack_train] Finnish T3 finetune loaded as the base "
+            f"(missing={n_missing}, unexpected={n_unexpected})",
+            flush=True,
+        )
 
     # Freeze everything; LoRA wrapper re-enables its own params below.
     for p in engine.t3.parameters():

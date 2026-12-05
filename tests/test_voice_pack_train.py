@@ -416,3 +416,61 @@ def test_main_language_en_dry_run(tmp_path: Path, capfd: pytest.CaptureFixture[s
         ]
     )
     assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# Finnish base weights: training must start from the same T3 the runner uses
+# ---------------------------------------------------------------------------
+
+
+def test_finnish_checkpoint_constants_match_runner():
+    """The trainer and the synthesis runner must name the same checkpoint.
+
+    Synthesis swaps the Finnish T3 in and then applies the adapter, so an
+    adapter trained on any other weights lands on weights it never saw.
+    """
+    import re
+
+    runner = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "generate_chatterbox_audiobook.py"
+    ).read_text(encoding="utf-8")
+    for name in ("FINNISH_REPO", "FINNISH_T3_FILE", "FINNISH_REVISION"):
+        m = re.search(rf'^{name} = "([^"]+)"', runner, re.M)
+        assert m, f"{name} not found in the runner"
+        assert getattr(voice_pack_train, name) == m.group(1), name
+
+
+def test_load_finnish_t3_strips_prefix_and_loads_non_strict():
+    calls = {}
+
+    class _T3:
+        def load_state_dict(self, sd, strict):
+            calls["sd"] = sd
+            calls["strict"] = strict
+            return ["a"], ["b", "c"]
+
+    class _Engine:
+        t3 = _T3()
+
+    def _download(repo, filename, revision):
+        calls["download"] = (repo, filename, revision)
+        return "ckpt.safetensors"
+
+    def _load_file(path):
+        assert path == "ckpt.safetensors"
+        return {"t3.tfmr.w": 1, "speech_head.w": 2}
+
+    counts = voice_pack_train.load_finnish_t3(
+        _Engine(), download=_download, load_file=_load_file
+    )
+
+    assert counts == (1, 2)
+    assert calls["strict"] is False
+    assert calls["sd"] == {"tfmr.w": 1, "speech_head.w": 2}
+    assert calls["download"] == (
+        voice_pack_train.FINNISH_REPO,
+        voice_pack_train.FINNISH_T3_FILE,
+        voice_pack_train.FINNISH_REVISION,
+    )
