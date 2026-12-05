@@ -332,3 +332,25 @@ def test_main_tier_mismatch_exits_one(
     captured = capsys.readouterr()
     assert "adapter" in captured.err.lower()
     assert captured.err.strip().count("\n") == 0
+
+
+def test_base_model_is_read_from_the_training_run(tmp_path):
+    run = tmp_path / "run"
+    (run / "adapter").mkdir(parents=True)
+    (run / "config.json").write_text(
+        '{"base_weights": "some/repo/model.safetensors@abc"}', encoding="utf-8"
+    )
+    assert voice_pack_package.base_model_from_training_run(run / "adapter") == (
+        "chatterbox-multilingual + some/repo/model.safetensors@abc"
+    )
+    weights = run / "adapter" / "adapter_model.safetensors"
+    weights.write_bytes(b"x")
+    assert voice_pack_package.base_model_from_training_run(weights).endswith("@abc")
+
+
+def test_base_model_falls_back_when_the_run_has_no_record(tmp_path):
+    run = tmp_path / "run"
+    (run / "adapter").mkdir(parents=True)
+    (run / "config.json").write_text('{"language": "fi"}', encoding="utf-8")
+    assert voice_pack_package.base_model_from_training_run(run / "adapter") is None
+    assert voice_pack_package.base_model_from_training_run(None) is None
