@@ -362,8 +362,15 @@ Continue to Step 6 (export) → Step 7 (train + package).
   --transcripts .local/voice_runs/run_ecapa/transcripts.jsonl \
   --source .local/voice_runs/source.wav \
   --speaker SPEAKER_00 \
+  --join-fragments \
   --out .local/voice_runs/dataset_speaker_00
 ```
+
+`--join-fragments` joins consecutive pieces of one sentence (gap under
+0.35 s, no sentence end, joined clip under 12 s) and drops clips under
+1.5 s. The analyzer can cut speech into 2-second pieces mid-sentence,
+and an adapter trained on those tends to stop sentences early
+(`docs/FINDINGS.md` F-006).
 
 CPU-only, ~1 minute per speaker. Two exports can run in parallel if
 both target different `--out` directories — they don't share GPU.
@@ -428,6 +435,16 @@ Required flags (per `voice_pack_package.py --help`):
 (The few-shot path uses `--reference` instead of `--adapter`; see
 Step 5a for that flag.)
 
+Two things the packager now records on its own:
+
+- `base_model` is read from the training run's `config.json`, so a
+  Finnish pack says it was trained on the Finnish T3 finetune.
+- `max_chunk_chars: 120` for LoRA tiers. A LoRA pack can end a long chunk
+  in garbled sound, so the runner keeps every chunk at or under this
+  when the pack is used (F-007). Override with `--max-chunk-chars N`
+  (60 or more, or 0 for no limit). A pack made before this has no limit:
+  repackage it with the same adapter and sample to add one.
+
 The pack stays in `.local/`. **Never copy it to
 `~/.audiobookmaker/voice_packs/`.** The Voice dropdown in the GUI must
 not surface copyright-derived packs.
@@ -471,13 +488,36 @@ Then synthesize. The command depends on which branch you took in Step 5.
   --out .local/voice_runs/synth_speaker_00 \
   --ref-audio .local/voice_runs/refs/SPEAKER_00.wav \
   --voice-pack .local/voice_packs/speaker_00_lora \
-  --language fi --device cuda
+  --language fi --device cuda --takes 3
 ```
 
 The `--voice-pack` flag loads the LoRA adapter on top of the base + T3
 stack. That's what makes cross-gender targets work. Without
 `--voice-pack` you're back to few-shot — symptom: target gender not
 preserved.
+
+`--takes 3` renders every chunk three times, transcribes each take, and
+keeps the one that matches the text best. Single takes with a LoRA pack
+sometimes drop the end of a sentence (F-008). The `[takes]` log lines
+show each take's match; a `[warn]` means every take missed something.
+It needs faster-whisper, which `.venv-chatterbox` has.
+
+For a handful of test lines, `scripts/voice_pack_say.py` does the same
+per line (one generation per line, lines over 120 characters refused)
+and writes `report.json` with what was heard in every take:
+
+```bash
+.venv-chatterbox/Scripts/python.exe scripts/voice_pack_say.py \
+  --text-file .local/voice_runs/test_text.txt \
+  --voice-pack .local/voice_packs/speaker_00_lora \
+  --out .local/voice_runs/say_speaker_00 --takes 3
+```
+
+**Dialect.** The recogniser writes dialect words in their standard form.
+Takes are scored letter by letter, so that costs little, but a match
+score is not a dialect check. For dialect text, add `--gloss-file` with
+a standard-Finnish version of each line (the say tool keeps the better
+of the two scores) and judge the dialect itself by ear (F-009).
 
 ### Few-shot branch synth
 
@@ -520,6 +560,14 @@ muddy), the root cause is almost always one of:
 4. Training under-fit → check `training.log` for early-stopping; if the
    run stopped at epoch 1-2, increase `--early-stopping-patience` to 5+
    and retrain.
+5. **Words missing at the end of sentences.** Use `--takes 3`. If every
+   take still misses words, check that the dataset was exported with
+   `--join-fragments` and that a Finnish adapter was trained after the
+   base-model fix (its pack `base_model` names the Finnish finetune).
+6. **Garbled sound before the last word of a chunk.** The chunk is too
+   long for the pack. Check the runner log for `pack says at most N
+   characters per chunk`; if it is missing, the pack predates the limit
+   and needs repackaging (Step 7b).
 
 ## When few-shot is "good enough"
 
