@@ -112,8 +112,12 @@ def _wait_for(path: Path, seconds: float = 10.0) -> bool:
 
 
 def _garbled(path: Path) -> str:
-    """What the old relaunch .bat turned the path into on cp850 Windows."""
-    return str(path).encode("utf-8").decode("cp850")
+    """What the old relaunch .bat turned the path into: UTF-8 bytes read in
+    this machine's OEM codepage (cp850 on Finnish Windows, cp437 on a US CI
+    runner), which is what cmd.exe decoded the .bat with."""
+    import ctypes
+
+    return str(path).encode("utf-8").decode(f"cp{ctypes.windll.kernel32.GetOEMCP()}")
 
 
 def test_garbled_dir_installs_into_the_previous_folder(setup_exe, clean_install, tmp_path):
@@ -204,3 +208,49 @@ def test_updating_in_place_starts_nothing(setup_exe, clean_install, tmp_path):
 
     assert _recorded_dir() == str(real)
     assert not _wait_for(real / "started.txt", seconds=2)
+
+
+def test_an_existing_garbled_twin_hands_the_update_back(setup_exe, clean_install, tmp_path):
+    # The machine that was already caught: an update by an old updater left
+    # the newer app in the garbled folder, and that folder is the one Inno has
+    # on record. The person keeps starting the stale copy in the real folder,
+    # whose updater passes the garbled folder again. Check 1 cannot fire (the
+    # garbled folder exists), so the exact read-back has to.
+    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    twin = Path(_garbled(real))
+    _install(setup_exe, str(twin), tmp_path / "twin.log")
+    assert _recorded_dir() == str(twin)
+    # The person's own files in the garbled folder must survive.
+    (twin / "book.mp3").write_bytes(b"audio")
+    (twin / "tmpabcd1234" / ".chunks").mkdir(parents=True)
+    (twin / "tmpabcd1234" / ".chunks" / "chunk_x.wav").write_bytes(b"wav")
+    # The stale copy in the real folder, the one that keeps being started.
+    real.mkdir(parents=True)
+    (real / "probe.bat").write_bytes(b"@echo off\r\nrem stale copy\r\n")
+
+    _install(setup_exe, str(twin), tmp_path / "update.log")
+
+    assert _recorded_dir() == str(real)
+    assert b"started" in (real / "probe.bat").read_bytes(), "real folder not updated"
+    assert _wait_for(real / "started.txt"), "the installer did not start the real copy"
+    # The twin can no longer be started, and nothing else of the person's went.
+    assert not (twin / "probe.bat").exists()
+    assert not (twin / "unins000.exe").exists()
+    assert (twin / "book.mp3").read_bytes() == b"audio"
+    assert (twin / "tmpabcd1234" / ".chunks" / "chunk_x.wav").is_file()
+    assert not (twin / "started.txt").exists()
+
+
+def test_a_garbled_looking_folder_without_an_app_behind_it_is_left_alone(
+    setup_exe, clean_install, tmp_path
+):
+    # Reading the name back gives a real folder, but no app lives there: the
+    # person chose this folder, so install exactly where asked.
+    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    real.mkdir(parents=True)
+    twin = Path(_garbled(real))
+    _install(setup_exe, str(twin), tmp_path / "first.log")
+
+    assert (twin / "probe.bat").is_file()
+    assert _recorded_dir() == str(twin)
+    assert not (real / "probe.bat").exists()

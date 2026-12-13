@@ -11,20 +11,50 @@
 // new code. So it recognises the garbled /DIR and installs into the folder
 // the app was really in.
 //
-// A /DIR counts as a garbled copy of the previous install folder only when
-// the install is silent (the updater's /VERYSILENT), that folder does not
-// exist, and it has the shape the garbling leaves: the same number of path
-// parts, every ASCII part identical, and each part that held non-ASCII
-// letters longer but with the same ASCII letters in the same order. Anything
-// else is a real choice and is left alone.
+// Two checks, both only for a silent install (the updater's /VERYSILENT):
+//
+// 1. The first fix. A /DIR counts as a garbled copy of the previous install
+//    folder when that folder does not exist and it has the shape the
+//    garbling leaves: the same number of path parts, every ASCII part
+//    identical, and each part that held non-ASCII letters longer but with
+//    the same ASCII letters in the same order.
+//
+// 2. A machine that was already caught. After one bad update the garbled
+//    folder exists, holds the newer app, and is the folder Inno has on
+//    record, so check 1 never fires. The person keeps starting the stale
+//    copy in the real folder, which updates into the garbled one again on
+//    every launch. So the /DIR is also read back exactly: turned into the
+//    OEM-codepage bytes cmd.exe decoded it from, and those bytes decoded as
+//    UTF-8. When that gives a different folder that holds the app, and
+//    garbling that folder again gives back the /DIR, the update goes to the
+//    real folder. The garbled twin then loses its program files (never the
+//    user's audiobooks or caches) so nothing can start the stale copy again.
+//
+// Anything else is a real choice and is left alone.
 
 #ifndef AppExeName
   #define AppExeName "AudiobookMaker.exe"
 #endif
 
+const
+  KeepDirCpOem = 1;          // CP_OEMCP: what cmd.exe decodes a .bat with
+  KeepDirCpUtf8 = 65001;     // CP_UTF8: what the old updater wrote
+  KeepDirStrictUtf8 = 8;     // MB_ERR_INVALID_CHARS
+
 var
-  KeepDirPrevious: String;
+  KeepDirTarget: String;     // where the install really goes when rerouted
+  KeepDirTwin: String;       // garbled copy to retire, '' for none
   KeepDirReroute: Boolean;
+
+function KeepDirWideToBytes(CodePage: Cardinal; Flags: Cardinal;
+  Wide: String; WideLen: Integer; Bytes: AnsiString; BytesLen: Integer;
+  DefaultChar: Integer; UsedDefaultChar: Integer): Integer;
+  external 'WideCharToMultiByte@kernel32.dll stdcall';
+
+function KeepDirBytesToWide(CodePage: Cardinal; Flags: Cardinal;
+  Bytes: AnsiString; BytesLen: Integer; Wide: String;
+  WideLen: Integer): Integer;
+  external 'MultiByteToWideChar@kernel32.dll stdcall';
 
 // Folder of the installed version, as Inno recorded it.
 function KeepDirReadPrevious(): String;
@@ -116,21 +146,90 @@ begin
   Result := ChangedNonAscii;
 end;
 
+// S encoded in FromCp and decoded again in ToCp. '' when either step fails;
+// RejectInvalid makes invalid bytes a failure instead of a replacement character.
+function KeepDirRecode(const S: String; FromCp, ToCp: Cardinal;
+  RejectInvalid: Boolean): String;
+var
+  Bytes: AnsiString;
+  ByteCount, WideCount: Integer;
+  Flags: Cardinal;
+begin
+  Result := '';
+  if S = '' then
+    exit;
+  ByteCount := KeepDirWideToBytes(FromCp, 0, S, Length(S), Bytes, 0, 0, 0);
+  if ByteCount <= 0 then
+    exit;
+  SetLength(Bytes, ByteCount);
+  if KeepDirWideToBytes(FromCp, 0, S, Length(S), Bytes, ByteCount, 0, 0)
+     <> ByteCount then
+    exit;
+  Flags := 0;
+  if RejectInvalid then
+    Flags := KeepDirStrictUtf8;
+  WideCount := KeepDirBytesToWide(ToCp, Flags, Bytes, ByteCount, Result, 0);
+  if WideCount <= 0 then
+    exit;
+  SetLength(Result, WideCount);
+  if KeepDirBytesToWide(ToCp, Flags, Bytes, ByteCount, Result, WideCount)
+     <> WideCount then
+    Result := '';
+end;
+
+// The folder the old updater meant when it passed Requested, or '' when
+// Requested is not a garbled path. Exact: garbling the answer again must
+// give back Requested, character for character.
+function KeepDirUngarble(const Requested: String): String;
+begin
+  Result := '';
+  if KeepDirIsAscii(Requested) then
+    exit; // garbling only ever adds non-ASCII characters
+  Result := KeepDirRecode(Requested, KeepDirCpOem, KeepDirCpUtf8, True);
+  if (Result = '') or (Result = Requested) or
+     (KeepDirRecode(Result, KeepDirCpUtf8, KeepDirCpOem, False) <> Requested) then
+    Result := '';
+end;
+
+function KeepDirHoldsApp(const Dir: String): Boolean;
+begin
+  Result := (Dir <> '') and FileExists(AddBackslash(Dir) + '{#AppExeName}');
+end;
+
 // Call from InitializeSetup.
 procedure KeepDirDecide();
 var
-  Requested: String;
+  Previous, Requested, Meant: String;
 begin
   KeepDirReroute := False;
-  KeepDirPrevious := RemoveBackslashUnlessRoot(KeepDirReadPrevious());
+  KeepDirTarget := '';
+  KeepDirTwin := '';
   Requested := RemoveBackslashUnlessRoot(ExpandConstant('{param:DIR|}'));
-  if WizardSilent() and (Requested <> '') and (KeepDirPrevious <> '')
-     and DirExists(KeepDirPrevious) and not DirExists(Requested)
-     and KeepDirLooksGarbled(KeepDirPrevious, Requested) then
+  if not WizardSilent() or (Requested = '') then
+    exit;
+
+  // Check 1: the garbled folder does not exist yet.
+  Previous := RemoveBackslashUnlessRoot(KeepDirReadPrevious());
+  if (Previous <> '') and DirExists(Previous) and not DirExists(Requested)
+     and KeepDirLooksGarbled(Previous, Requested) then
   begin
     KeepDirReroute := True;
+    KeepDirTarget := Previous;
     Log('Garbled /DIR from an older updater: ' + Requested +
-        '; installing into the previous folder instead: ' + KeepDirPrevious);
+        '; installing into the previous folder instead: ' + Previous);
+    exit;
+  end;
+
+  // Check 2: read the garbled /DIR back to the folder it was made from.
+  Meant := RemoveBackslashUnlessRoot(KeepDirUngarble(Requested));
+  if KeepDirHoldsApp(Meant) then
+  begin
+    KeepDirReroute := True;
+    KeepDirTarget := Meant;
+    if KeepDirHoldsApp(Requested) then
+      KeepDirTwin := Requested;
+    Log('Garbled /DIR from an older updater: ' + Requested +
+        '; installing into the folder it was made from: ' + Meant);
   end;
 end;
 
@@ -138,7 +237,28 @@ end;
 procedure KeepDirApply();
 begin
   if KeepDirReroute then
-    WizardForm.DirEdit.Text := KeepDirPrevious;
+    WizardForm.DirEdit.Text := KeepDirTarget;
+end;
+
+// Call from CurStepChanged(ssPostInstall), before KeepDirStartApp. Takes the
+// program files out of the garbled twin, so the stale app there can no longer
+// be started (by the old .bat, a pinned shortcut, or by hand) and update into
+// the wrong folder again. Only files this installer puts in {app}; the
+// person's audiobooks and conversion caches in that folder stay.
+procedure KeepDirRetireTwin();
+var
+  Twin: String;
+begin
+  if KeepDirTwin = '' then
+    exit;
+  Twin := AddBackslash(KeepDirTwin);
+  if not DeleteFile(Twin + '{#AppExeName}') then
+    Log('Could not delete the garbled copy''s app: ' + Twin + '{#AppExeName}');
+  DelTree(Twin + '_internal', True, True, True);
+  DeleteFile(Twin + 'unins000.exe');
+  DeleteFile(Twin + 'unins000.dat');
+  Log('Retired the program files of the garbled copy in ' + KeepDirTwin +
+      '; other files there were left alone');
 end;
 
 // Call from CurStepChanged(ssPostInstall). The old .bat relaunches the app

@@ -35,5 +35,8 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
+  begin
+    KeepDirRetireTwin();
     KeepDirStartApp();
+  end;
 end;
