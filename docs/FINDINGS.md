@@ -48,6 +48,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-015 | open | output | Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up |
 | F-016 | open | update | The update that heals a garbled install folder shows one "Windows cannot find" box |
 | F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
+| F-018 | open | resume | Continue neither restores nor checks the saved reference audio |
+| F-019 | open | resume | The automatic retry does not check that its job is still the one to run |
 
 ## Entries
 
@@ -295,3 +297,31 @@ Status values: `open`, `fixed`, `dropped`.
   MP3s in the twin.
 - **Fix idea:** a one-time note in the app after the heal that names the
   old folder, or an explicit "find earlier conversions" action.
+
+### F-018: Continue neither restores nor checks the saved reference audio
+
+- **Status:** open.
+- **Found:** 2026-12-13, in review (predates the resume fix).
+- **What:** the saved job keeps the reference-audio choice, but
+  `_on_continue_click` in `src/gui_unified.py` restores and checks only
+  the source, the output folder, the language and the voice pack. If the
+  reference WAV was changed in between, Continue passes every check, the
+  runner's cache keys (which include the reference) miss, the run starts
+  over, and `_discard_orphaned_chunks` deletes the chunks made with the
+  original reference.
+- **Fix idea:** restore the saved reference before starting, or refuse
+  Continue with an explanation when it differs, the way a changed
+  language is handled.
+
+### F-019: The automatic retry does not check that its job is still the one to run
+
+- **Status:** open.
+- **Found:** 2026-12-13, in review (predates the resume fix).
+- **What:** after a failed run the GUI goes idle and schedules the
+  automatic retry about 1.5 s later. The callback loads whatever job is
+  saved at that moment and changes GUI fields before `_on_convert_click`
+  sees that a run is already going. A Convert or sample started in that
+  window can have its fields changed under it. The runner-origin filter
+  does not cover this, because the callback is not a runner event.
+- **Fix idea:** capture the failed job's identity when scheduling, and
+  drop the retry if another run has started or the saved job changed.

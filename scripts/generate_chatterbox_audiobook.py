@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.4"
+RUNNER_BUILD = "2026-12-13.5"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -2569,7 +2569,11 @@ def _adopt_chunks_from_temp_named_runs(out_root: Path, chunks_dir: Path,
     adopted, donors = 0, 0
     for sibling in siblings:
         took = 0
-        for key in sorted(missing):
+        # That run's stand-in silence for chunks it gave up on is not audio
+        # for them.
+        stand_ins = {e["key"] for e in
+                     _read_skipped_keys(sibling / SKIPPED_CHUNKS_FILE)}
+        for key in sorted(missing - stand_ins):
             src = _chunk_cache_path(sibling / ".chunks", key)
             if not src.is_file():
                 continue
@@ -3125,9 +3129,10 @@ def _run() -> int:
             f"by this text",
             flush=True,
         )
-    adopted, donors = _adopt_chunks_from_temp_named_runs(
+    # Not with --no-resume: that asks for every chunk to be made again.
+    adopted, donors = (_adopt_chunks_from_temp_named_runs(
         out_root, chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
-    )
+    ) if args.resume else (0, 0))
     if adopted:
         print(
             f"[setup] reused {adopted} finished chunk(s) from {donors} earlier "

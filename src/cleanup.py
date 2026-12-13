@@ -375,19 +375,31 @@ def _rescue_user_mp3s(install_dir: Path, rescue_to: Optional[Path]) -> int:
 
 
 def _holds_conversion_work(directory: Path) -> bool:
-    """True when a folder holds a conversion's cache or progress.
+    """True when a folder holds conversion output, a cache or progress.
 
     The default output folder of a frozen install is the install folder, so
-    an old install can hold whole books' chunk caches (``<run>/.chunks``) next
-    to its program files. Those are what Continue resumes from.
+    an old install can hold whole books' chunk caches (``<run>/.chunks``) and
+    MP3s next to its program files, at any depth if the person picked a
+    subfolder. Those are what Continue resumes from. The bundled program
+    folder ``_internal`` is not searched. A folder that cannot be searched
+    counts as holding work: when in doubt, keep.
     """
+    work_suffixes = {".mp3", ".wav", ".m4b", ".m4a"}
+
+    def onerror(_exc: OSError) -> None:
+        raise _exc
+
     try:
-        return any(
-            (p / ".chunks").is_dir() or (p / ".progress.json").is_file()
-            for p in directory.iterdir() if p.is_dir()
-        )
+        for root, dirs, files in os.walk(directory, onerror=onerror):
+            if Path(root) == directory:
+                dirs[:] = [d for d in dirs if d != "_internal"]
+            if ".chunks" in dirs or ".progress.json" in files:
+                return True
+            if any(Path(f).suffix.lower() in work_suffixes for f in files):
+                return True
     except OSError:
-        return False
+        return True
+    return False
 
 
 def _remove_program_files(directory: Path) -> None:

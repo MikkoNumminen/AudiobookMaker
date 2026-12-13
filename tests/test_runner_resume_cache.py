@@ -125,3 +125,28 @@ def test_rewriting_an_adopted_chunk_leaves_the_old_folder_alone(runner, capsys):
     assert all(f.read_text(encoding="ascii") == "99.0" for f in old.glob("chunk_*.wav"))
     new = runner.out / "report_0a1b2c3d4e5f" / ".chunks"
     assert all(f.read_text(encoding="ascii") != "99.0" for f in new.glob("chunk_*.wav"))
+
+
+def test_no_resume_does_not_pull_old_chunks_back_in(runner, capsys):
+    with pytest.raises(KeyboardInterrupt):
+        runner(_DiesAfter(2), name="tmpk3j9x2ab.txt")
+    capsys.readouterr()
+
+    fresh = _Engine()
+    assert runner(fresh, name="report_0a1b2c3d4e5f.txt", extra=("--no-resume",)) == 0
+
+    assert len(fresh.calls) == 4
+    assert "reused" not in capsys.readouterr().out
+
+
+def test_a_donors_stand_in_silence_is_not_adopted(runner, capsys):
+    # An earlier run under a random name gave up on the second chunk and
+    # cached silence for it. That silence must not become this run's audio.
+    assert runner(_Engine(always_fail={"kappale kertoo"}), name="tmpk3j9x2ab.txt") == 0
+    capsys.readouterr()
+
+    resumed = _Engine()
+    assert runner(resumed, name="report_0a1b2c3d4e5f.txt") == 0
+
+    assert [t for t, _on in resumed.calls] == [FIRST]
+    assert "reused 3 finished chunk(s)" in capsys.readouterr().out

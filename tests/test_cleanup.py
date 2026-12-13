@@ -480,6 +480,44 @@ class TestRemoveOldInstallKeepsConversionWork:
         assert (inst.path / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").is_file()
         assert (inst.path / "notes.txt").is_file()
 
+    def test_work_in_a_nested_output_folder_is_found(self, tmp_path: Path) -> None:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "Books" / "Report" / ".chunks").mkdir(parents=True)
+        (d / "Books" / "Report" / "01_Text.mp3").write_bytes(b"m")
+        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+
+        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and (d / "Books" / "Report" / "01_Text.mp3").is_file()
+        assert not (d / "AudiobookMaker.exe").exists()
+
+    def test_a_folder_that_cannot_be_searched_is_kept(self, tmp_path: Path,
+                                                      monkeypatch) -> None:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "private").mkdir()
+        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+        import src.cleanup as cleanup_mod
+
+        real_walk = os.walk
+
+        def walk(top, *args, onerror=None, **kwargs):
+            if Path(top) != d or kwargs:  # shutil uses os.walk too
+                yield from real_walk(top, *args, onerror=onerror, **kwargs)
+                return
+            yield str(top), ["_internal", "private"], ["AudiobookMaker.exe"]
+            onerror(PermissionError("denied"))
+
+        monkeypatch.setattr(cleanup_mod.os, "walk", walk)
+        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and (d / "private").is_dir()
+
     def test_a_folder_without_work_is_still_removed(self, tmp_path: Path) -> None:
         d = tmp_path / "Stale"
         (d / "_internal").mkdir(parents=True)
