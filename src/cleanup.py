@@ -392,8 +392,10 @@ def _holds_conversion_work(directory: Path) -> bool:
     try:
         for root, dirs, files in os.walk(directory, onerror=onerror):
             if Path(root) == directory:
-                dirs[:] = [d for d in dirs if d != "_internal"]
-            if ".chunks" in dirs or ".progress.json" in files:
+                dirs[:] = [d for d in dirs if d.lower() != "_internal"]
+            # Case-blind, like the Windows file system.
+            if (".chunks" in {d.lower() for d in dirs}
+                    or ".progress.json" in {f.lower() for f in files}):
                 return True
             if any(Path(f).suffix.lower() in work_suffixes for f in files):
                 return True

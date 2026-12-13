@@ -550,3 +550,27 @@ class TestDamagedUnicodeShortcutIsNotAVerdict:
         def mutate(data, li):
             del data[-4:]  # drop both terminators at the end of LinkInfo
         assert _read_shortcut_target(self._lnk(tmp_path, mutate)) is None
+
+
+@pytest.mark.parametrize("make_work", [
+    pytest.param(lambda d: (d / "Books" / "Report" / ".chunks").mkdir(parents=True),
+                 id="cache-only"),
+    pytest.param(lambda d: (d / "Books" / "Report" / ".CHUNKS").mkdir(parents=True),
+                 id="cache-mixed-case"),
+    pytest.param(lambda d: ((d / "Books" / "Report").mkdir(parents=True),
+                            (d / "Books" / "Report" / ".PROGRESS.JSON").write_text("{}")),
+                 id="progress-only-mixed-case"),
+    *[pytest.param(lambda d, e=ext: ((d / "Books").mkdir(),
+                                     (d / "Books" / f"01_Text{e}").write_bytes(b"a")),
+                   id=f"audio{ext}")
+      for ext in (".mp3", ".WAV", ".m4b", ".m4a")],
+])
+def test_each_kind_of_nested_work_keeps_the_folder(tmp_path: Path, make_work) -> None:
+    from src.cleanup import _holds_conversion_work
+
+    d = tmp_path / "Stale"
+    (d / "_internal").mkdir(parents=True)
+    (d / "_internal" / "lib.wav").write_bytes(b"bundled, not the user's")
+    assert not _holds_conversion_work(d)
+    make_work(d)
+    assert _holds_conversion_work(d)

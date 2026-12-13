@@ -150,3 +150,34 @@ def test_a_donors_stand_in_silence_is_not_adopted(runner, capsys):
 
     assert [t for t, _on in resumed.calls] == [FIRST]
     assert "reused 3 finished chunk(s)" in capsys.readouterr().out
+
+
+def test_a_donor_whose_record_cannot_be_read_gives_nothing(runner, capsys):
+    # Which of its chunks are stand-in silence is unknown, so none is taken.
+    with pytest.raises(KeyboardInterrupt):
+        runner(_DiesAfter(2), name="tmpk3j9x2ab.txt")
+    (runner.out / "tmpk3j9x2ab" / gca.SKIPPED_CHUNKS_FILE).write_text("[{", encoding="utf-8")
+    capsys.readouterr()
+
+    fresh = _Engine()
+    assert runner(fresh, name="report_0a1b2c3d4e5f.txt") == 0
+    assert len(fresh.calls) == 4
+
+
+def test_an_old_record_does_not_delete_freshly_adopted_chunks(runner, capsys):
+    # A crash between recording a skipped chunk and caching its silence
+    # leaves a record with no file. Its key may be one a donor has real
+    # audio for: adopted, that audio must stay.
+    with pytest.raises(KeyboardInterrupt):
+        runner(_DiesAfter(2), name="tmpk3j9x2ab.txt")
+    donor_keys = [f.stem[len("chunk_"):] for f in
+                  (runner.out / "tmpk3j9x2ab" / ".chunks").glob("chunk_*.wav")]
+    dest = runner.out / "report_0a1b2c3d4e5f"
+    (dest / ".chunks").mkdir(parents=True)
+    gca._record_skipped_chunks(dest / gca.SKIPPED_CHUNKS_FILE,
+                               [(1, i + 1, "x", k) for i, k in enumerate(donor_keys)])
+    capsys.readouterr()
+
+    resumed = _Engine()
+    assert runner(resumed, name="report_0a1b2c3d4e5f.txt") == 0
+    assert [t for t, _on in resumed.calls] == ["B.", SECOND]

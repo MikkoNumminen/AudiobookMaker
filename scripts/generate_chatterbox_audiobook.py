@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.6"
+RUNNER_BUILD = "2026-12-13.7"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -2571,8 +2571,10 @@ def _adopt_chunks_from_temp_named_runs(out_root: Path, chunks_dir: Path,
         took = 0
         # That run's stand-in silence for chunks it gave up on is not audio
         # for them.
-        stand_ins = {e["key"] for e in
-                     _read_skipped_keys(sibling / SKIPPED_CHUNKS_FILE)}
+        records = _read_skipped_keys(sibling / SKIPPED_CHUNKS_FILE)
+        if records is None:
+            continue  # cannot tell its silence from speech: take nothing
+        stand_ins = {e["key"] for e in records}
         for key in sorted(missing - stand_ins):
             src = _chunk_cache_path(sibling / ".chunks", key)
             if not src.is_file():
@@ -2652,14 +2654,20 @@ def _record_skipped_chunks(path: Path, skipped) -> bool:
     return False
 
 
-def _read_skipped_keys(path: Path) -> list:
-    """The records in a .skipped_chunks.json, or [] if there is none."""
+def _read_skipped_keys(path: Path):
+    """The records in a .skipped_chunks.json: [] if there is no such file,
+    None if there is one that cannot be read (then which chunks are
+    stand-in silence is unknown)."""
+    if not path.exists():
+        return []
     try:
         entries = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return None
+    if not isinstance(entries, list):
+        return None
     return [e for e in entries if isinstance(e, dict)
-            and isinstance(e.get("key"), str)] if isinstance(entries, list) else []
+            and isinstance(e.get("key"), str)]
 
 
 def _forget_skipped_chunks(path: Path, chunks_dir: Path) -> tuple[int, list]:
@@ -2671,6 +2679,10 @@ def _forget_skipped_chunks(path: Path, chunks_dir: Path) -> tuple[int, list]:
     file); they stay recorded, so the silence is never taken for speech.
     """
     entries = _read_skipped_keys(path)
+    if entries is None:
+        print(f"[warn] {path.name} cannot be read; chunks an earlier run "
+              f"left as silence may be kept as silence", flush=True)
+        return 0, []
     if not entries:
         return 0, []
     removed, kept = 0, []
@@ -3134,6 +3146,15 @@ def _run() -> int:
             f"by this text",
             flush=True,
         )
+    # Chunks that failed last time were cached as silence so that run could
+    # finish. Drop those files so this run tries them again. Before adoption,
+    # so a chunk adopted below is never deleted again here.
+    skipped_path = out_root / SKIPPED_CHUNKS_FILE
+    retried, still_silent = _forget_skipped_chunks(skipped_path, chunks_dir)
+    if retried:
+        print(f"[setup] {retried} chunk(s) that failed last time will be "
+              f"tried again", flush=True)
+
     # Not with --no-resume: that asks for every chunk to be made again.
     adopted, donors = (_adopt_chunks_from_temp_named_runs(
         out_root, chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
@@ -3152,14 +3173,6 @@ def _run() -> int:
             f" then reused across future changes",
             flush=True,
         )
-
-    # Chunks that failed last time were cached as silence so that run could
-    # finish. Drop those files so this run tries them again.
-    skipped_path = out_root / SKIPPED_CHUNKS_FILE
-    retried, still_silent = _forget_skipped_chunks(skipped_path, chunks_dir)
-    if retried:
-        print(f"[setup] {retried} chunk(s) that failed last time will be "
-              f"tried again", flush=True)
 
     device = _resolve_device(args.device)
     print(f"[setup] device={device}", flush=True)
