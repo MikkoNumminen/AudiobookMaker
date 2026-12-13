@@ -255,6 +255,9 @@ class SynthMixin(_Base):
             return
 
         self._chatterbox_runner = plan.runner
+        # Chunks this run gives up on (runner "[skipped]" lines), repeated
+        # under the success line when it finishes.
+        self._skipped_chunks = []
         # Keep the whole plan, not just plan.runner — _set_idle_state calls
         # plan.cleanup() to delete the build's tempfiles when the run ends.
         self._chatterbox_plan = plan
@@ -303,11 +306,17 @@ class SynthMixin(_Base):
         runner = self._chatterbox_runner
         if runner is None:
             return
+        def forward(ev) -> None:
+            # Stamp the run, so the pump can drop this event if it is read
+            # after the run is over (see _pump_events).
+            ev.origin = runner
+            self._event_queue.put(ev)
+
         try:
             while not runner.finished:
                 ev = runner.poll_event(timeout=0.2)
                 if ev is not None:
-                    self._event_queue.put(ev)
+                    forward(ev)
             # Final drain: an event (including the terminating 'done'/'exit')
             # can be queued in the instant ``finished`` flips True, after the
             # while-loop's last poll. Without this, that last event is
@@ -316,7 +325,7 @@ class SynthMixin(_Base):
                 ev = runner.poll_event(timeout=0.0)
                 if ev is None:
                     break
-                self._event_queue.put(ev)
+                forward(ev)
         except Exception as exc:
             # Broken pipes, decoder errors, or any other unexpected
             # failure from poll_event must not silently kill the relay
@@ -327,7 +336,8 @@ class SynthMixin(_Base):
             logger.exception("Chatterbox relay thread crashed")
             try:
                 self._event_queue.put(
-                    ProgressEvent(kind="error", raw_line=f"relay: {exc}")
+                    ProgressEvent(kind="error", raw_line=f"relay: {exc}",
+                                  origin=runner)
                 )
             except Exception:
                 # Queue put should not raise for an unbounded Queue, but

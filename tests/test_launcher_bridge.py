@@ -950,3 +950,27 @@ class TestWaiterLoopCancelEscalation:
         mock_proc.kill.assert_not_called()
         ev = runner._state.event_queue.get_nowait()
         assert ev.returncode == 0
+
+
+def test_skipped_chunk_line_names_where_and_what():
+    # The runner's line for a chunk it gave up on; the GUI repeats chapter,
+    # chunk and text under its success line.
+    line = ("[skipped] chapter 1 chunk 156/658: synthesis failed twice "
+            "(IndexError: max(): Expected reduction dim 1 to have non-zero "
+            "size.); left as a short silence — text: 'A.'")
+    ev = ChatterboxLineParser().parse(line)
+    assert ev.kind == "chunk_skipped"
+    assert (ev.chapter_idx, ev.chunk_idx, ev.chunk_total) == (1, 156, 658)
+    assert ev.text == "'A.'"
+    assert ev.raw_line == line
+
+
+def test_runner_skip_line_matches_the_parser():
+    # The two sides live in different files; keep the format in step.
+    import re
+    runner = (REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py").read_text(
+        encoding="utf-8")
+    assert 'f"[skipped] chapter {ci_pos} chunk {chi + 1}/{len(chunks)}: "' in runner
+    assert re.search(r'text: \{chunk_text\[:80\]!r\}"', runner)
+    # The real runner's output is fed through the parser in
+    # tests/test_runner_short_chunks.py (_skipped_events).

@@ -43,6 +43,13 @@ Status values: `open`, `fixed`, `dropped`.
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
 | F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
 | F-012 | fixed | runner logging | The adapter load line reports base weights as missing |
+| F-013 | open | cleanup | Removing an old install runs its uninstaller, which shares the current install's AppId |
+| F-014 | open | fast decode | One input-caused error turns fast decode off for the rest of the run |
+| F-015 | open | output | Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up |
+| F-016 | open | update | The update that heals a garbled install folder shows one "Windows cannot find" box |
+| F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
+| F-018 | open | resume | Continue neither restores nor checks the saved reference audio |
+| F-019 | open | resume | The automatic retry does not check that its job is still the one to run |
 
 ## Entries
 
@@ -210,3 +217,111 @@ Status values: `open`, `fixed`, `dropped`.
   changed, and none of the 272 missing keys contained `lora_`. The number
   reads like a partial load when there is none.
 - **Fix idea:** count only keys containing `lora_` and print that.
+
+### F-013: Removing an old install runs its uninstaller, which shares the current install's AppId
+
+- **Status:** open.
+- **Found:** 2026-12-13, while fixing the garbled-folder update loop.
+- **What:** `src/cleanup.remove_old_install` runs the old copy's
+  `unins000.exe /VERYSILENT`. Every copy is installed under the same Inno
+  AppId, so that uninstaller works on the one shared uninstall record: it
+  can delete the uninstall registry key (and with it "Inno Setup: App
+  Path", which `installer/keep_install_dir.iss` reads) and the Start-menu
+  shortcuts that now belong to the running install. Not seen in a field
+  log yet.
+- **Fix idea:** do not run another copy's uninstaller. Delete its program
+  files directly, as `_remove_program_files` already does for a folder
+  that holds conversion work, and leave the registry to the current
+  install.
+
+### F-014: One input-caused error turns fast decode off for the rest of the run
+
+- **Status:** open.
+- **Found:** 2026-12-13.
+- **What:** the wrapper in `src/chatterbox_fast_decode.install` sets
+  `state["enabled"] = False` and releases the decoder on any exception,
+  then falls back to the library loop. An error caused by the input (the
+  alignment-analyzer crash on a very short chunk was one) fails the library
+  loop the same way, yet the fast path stays off for the remaining hours.
+  The short-chunk case is now prevented in the runner, so this costs speed
+  only for errors not seen yet.
+- **Fix idea:** when the library loop then fails with the same exception
+  type, treat the input as the cause and keep the fast path. That needs a
+  way to keep the decoder's buffers instead of releasing them first.
+
+### F-015: Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up
+
+- **Status:** open. Decided 2026-12-13 not to delete them automatically.
+- **Found:** 2026-12-13.
+- **What:** before the fix in this change, every Chatterbox run of a
+  `.docx` cached its chunks in a new `tmpXXXXXXXX` folder inside the output
+  folder, and nothing ever removed them. A user who converts long
+  documents can have many full-book chunk caches there. The runner now
+  hard-links (or copies) any chunk it needs out of those folders
+  (`_adopt_chunks_from_temp_named_runs`) but never deletes them, because
+  they may also hold the only copy of finished chapter MP3s.
+- **Fix idea:** an explicit, user-confirmed "remove old conversion caches"
+  action, or deleting a `tmp*` folder only once every chunk in it has been
+  adopted and its MP3s exist elsewhere.
+
+### F-016: The update that heals a garbled install folder shows one "Windows cannot find" box
+
+- **Status:** open.
+- **Found:** 2026-12-13, in review of the garbled-folder heal.
+- **What:** the relaunch `.bat` of updaters up to 3.24.0 ends with
+  `start "" "<garbled folder>\AudiobookMaker.exe"`. `installer/keep_install_dir.iss`
+  installs into the real folder instead and starts the app from there, so
+  nothing is left at the garbled path (check 1: the folder never existed;
+  check 2: the twin's program files were just retired). cmd's START hands a
+  missing file to the shell, which shows a modal "Windows cannot find" box.
+  Checked on Windows 11: a hidden `cmd /c start "" "<missing>.exe"` stays
+  blocked on it. It happens once, on the update that heals; the app is
+  already running from the right folder.
+- **Why not avoided:** keeping the stale app at the garbled path makes the
+  `.bat` start it next to the healed one; the single-instance check then asks
+  whether to open a second window, and a "yes" restarts the loop.
+- **Fix idea:** none that does not need a file at the garbled path. A small
+  signed stub that only starts the real copy would do it.
+
+### F-017: After the heal, a fresh Convert does not find caches left in the garbled folder
+
+- **Status:** open.
+- **Found:** 2026-12-13.
+- **What:** a frozen install's default output folder is its install folder.
+  Conversions made while an install was caught in the garbled-folder loop
+  wrote their MP3s and chunk caches into the garbled twin. After the heal
+  the default output folder is the real folder, and the runner only adopts
+  chunks from `tmp*` folders next to its own output folder. Continue still
+  works, because the saved job keeps its own output folder. A fresh Convert
+  of the same document starts over, and nothing in the app points at the
+  MP3s in the twin.
+- **Fix idea:** a one-time note in the app after the heal that names the
+  old folder, or an explicit "find earlier conversions" action.
+
+### F-018: Continue neither restores nor checks the saved reference audio
+
+- **Status:** open.
+- **Found:** 2026-12-13, in review (predates the resume fix).
+- **What:** the saved job keeps the reference-audio choice, but
+  `_on_continue_click` in `src/gui_unified.py` restores and checks only
+  the source, the output folder, the language and the voice pack. If the
+  reference WAV was changed in between, Continue passes every check, the
+  runner's cache keys (which include the reference) miss, the run starts
+  over, and `_discard_orphaned_chunks` deletes the chunks made with the
+  original reference.
+- **Fix idea:** restore the saved reference before starting, or refuse
+  Continue with an explanation when it differs, the way a changed
+  language is handled.
+
+### F-019: The automatic retry does not check that its job is still the one to run
+
+- **Status:** open.
+- **Found:** 2026-12-13, in review (predates the resume fix).
+- **What:** after a failed run the GUI goes idle and schedules the
+  automatic retry about 1.5 s later. The callback loads whatever job is
+  saved at that moment and changes GUI fields before `_on_convert_click`
+  sees that a run is already going. A Convert or sample started in that
+  window can have its fields changed under it. The runner-origin filter
+  does not cover this, because the callback is not a runner event.
+- **Fix idea:** capture the failed job's identity when scheduling, and
+  drop the retry if another run has started or the saved job changed.

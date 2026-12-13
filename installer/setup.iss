@@ -289,6 +289,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    KeepDirRetireTwin();
     KeepDirStartApp();
 
     // Only refresh associations if the user opted in to the pdfassoc task.

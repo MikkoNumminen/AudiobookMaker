@@ -56,6 +56,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -161,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-10-25.4"
+RUNNER_BUILD = "2026-12-13.7"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -285,6 +286,24 @@ MEDIAN_SWEEP_MAX_FRACTION = 0.25
 # Minimum chunk size handed to the chunker: fold stray sub-60-char clauses
 # into a neighbor so the model never sees a fragment it would ramble on.
 CHUNK_MIN_CHARS = 60
+
+# The engine's alignment check (chatterbox AlignmentStreamAnalyzer, 0.1.7)
+# reads `A[completed_at:, :-5].max(dim=1)` once it thinks speech is done,
+# where A has one column per text token: start token, language token, the
+# text's own tokens, stop token. With 5 or fewer there are no columns left
+# and torch raises "max(): Expected reduction dim 1 to have non-zero size",
+# ending the whole run on one chunk. A heading is always its own chunk and
+# is never folded into a neighbour, so a heading of one or two short tokens
+# ("A", a lone letter or number) reaches the engine like this. Such a chunk
+# is rendered with the check off; the rambling edge of the band guard still
+# re-rolls a take that runs on.
+ANALYZER_MIN_TEXT_TOKENS = 6
+
+# A chunk whose synthesis still fails after one retry becomes this much
+# silence, so one bad chunk costs a moment of the book instead of the run.
+SKIPPED_CHUNK_SILENCE_MS = 700
+# Failing this many chunks in a row means the problem is not the text.
+MAX_CONSECUTIVE_CHUNK_FAILURES = 3
 
 # Post-processing targets.
 LOWPASS_HZ = 7000
@@ -1422,29 +1441,167 @@ def _ratio_badness(audio_s: float, chunk_chars: int) -> float:
     return 0.0
 
 
-def _generate_chunk(engine, text: str, language: str, ref_wav_path):
+class _HpWithoutAlignmentCheck:
+    """Stand-in for ``t3.hp`` that reports a non-multilingual model.
+
+    ``is_multilingual`` is the one switch both the library loop
+    (``T3.inference``) and the fast decoder (``src/chatterbox_fast_decode``)
+    read to decide whether to build the alignment analyzer. Every other
+    attribute is the real config's.
+    """
+
+    is_multilingual = False
+
+    def __init__(self, hp):
+        self._hp = hp
+
+    def __getattr__(self, name):
+        return getattr(self._hp, name)
+
+
+@contextlib.contextmanager
+def _alignment_check_off(engine):
+    """Run one generation without the engine's alignment analyzer."""
+    t3 = getattr(engine, "t3", None)
+    hp = getattr(t3, "hp", None)
+    if hp is None or not getattr(hp, "is_multilingual", False):
+        yield
+        return
+    t3.hp = _HpWithoutAlignmentCheck(hp)
+    try:
+        yield
+    finally:
+        t3.hp = hp
+
+
+def _analyzer_text_tokens(engine, text: str, language: str):
+    """How many text positions the alignment analyzer would see, or None.
+
+    Mirrors ``ChatterboxMultilingualTTS.generate``: the same punctuation
+    clean-up and tokenizer, plus the start and stop tokens it pads on. None
+    when the engine has no analyzer (the English-only model) or the count
+    cannot be made, in which case the text is sent as it always was.
+    """
+    try:
+        if not engine.t3.hp.is_multilingual:
+            return None
+        from chatterbox.mtl_tts import punc_norm
+
+        tokens = engine.tokenizer.text_to_tokens(
+            punc_norm(text), language_id=language.lower() if language else None
+        )
+        return int(tokens.shape[-1]) + 2
+    except Exception:  # noqa: BLE001 — a count we cannot make changes nothing
+        return None
+
+
+_SHORT_TEXT_NOTED: set = set()
+
+
+def _too_short_for_analyzer(engine, text: str, language: str) -> bool:
+    """True for text the runner renders with the alignment check off."""
+    n = _analyzer_text_tokens(engine, text, language)
+    return n is not None and n < ANALYZER_MIN_TEXT_TOKENS
+
+
+def _generate_chunk(engine, text: str, language: str, ref_wav_path,
+                    *, alignment_check: bool = True):
     """One generation with the project's fixed sampling settings.
 
     Decoder state is cleared first so a re-roll cannot inherit whatever
     produced the previous bad take — a re-roll that starts from the same
     state tends to reproduce the same truncation.
 
+    A text too short for the alignment analyzer (ANALYZER_MIN_TEXT_TOKENS),
+    or a call with ``alignment_check=False``, is rendered with the analyzer
+    off.
+
     Returns:
         ``(wav, audio_seconds, wall_seconds)``.
     """
+    if alignment_check:
+        n_tokens = _analyzer_text_tokens(engine, text, language)
+        if n_tokens is not None and n_tokens < ANALYZER_MIN_TEXT_TOKENS:
+            alignment_check = False
+            if text not in _SHORT_TEXT_NOTED:
+                _SHORT_TEXT_NOTED.add(text)
+                print(
+                    f"[info] {text[:40]!r} is {n_tokens} text tokens, too short "
+                    f"for the engine's alignment check; rendering it with the "
+                    f"check off",
+                    flush=True,
+                )
     _clear_chatterbox_state(engine)
     t0 = time.time()
-    wav = engine.generate(
-        text,
-        language_id=language,
-        audio_prompt_path=ref_wav_path,
-        repetition_penalty=FI_REPETITION_PENALTY,
-        temperature=FI_TEMPERATURE,
-        exaggeration=FI_EXAGGERATION,
-        cfg_weight=FI_CFG_WEIGHT,
-    )
+    with (contextlib.nullcontext() if alignment_check
+          else _alignment_check_off(engine)):
+        wav = engine.generate(
+            text,
+            language_id=language,
+            audio_prompt_path=ref_wav_path,
+            repetition_penalty=FI_REPETITION_PENALTY,
+            temperature=FI_TEMPERATURE,
+            exaggeration=FI_EXAGGERATION,
+            cfg_weight=FI_CFG_WEIGHT,
+        )
     dt = time.time() - t0
     return wav, wav.shape[-1] / engine.sr, dt
+
+
+class _ChunkFailed(Exception):
+    """A chunk could not be synthesized, even after the safe retry."""
+
+
+def _cuda_unusable() -> bool:
+    """True when this process can no longer run anything on the GPU."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+            return False
+        from src.chatterbox_fast_decode import cuda_rng_usable
+
+        return not cuda_rng_usable(torch)
+    except Exception:  # noqa: BLE001 — cannot tell; let the retry decide
+        return False
+
+
+def _generate_chunk_or_fail(engine, text: str, language: str, ref_wav_path,
+                            *, generate=None):
+    """``_generate_chunk``, with one retry before a chunk is given up.
+
+    The retry turns the alignment analyzer off, since that is where an
+    input-dependent failure inside the engine has been seen, and starts from
+    cleared state, which also covers a one-off fault. Raises _ChunkFailed
+    when the retry fails too. Errors that end the run regardless (a stop
+    request, CUDA left unusable) are re-raised as they are.
+    """
+    generate = generate or _generate_chunk
+    try:
+        return generate(engine, text, language, ref_wav_path)
+    except Exception as exc:  # noqa: BLE001 — classified below
+        if type(exc).__name__ == "FastDecodeBrokeCuda" or _cuda_unusable():
+            raise
+        print(
+            f"[warn] synthesis failed ({type(exc).__name__}: {exc}); retrying "
+            f"once with the alignment check off — text: {text[:60]!r}",
+            flush=True,
+        )
+        first = exc
+    try:
+        return generate(engine, text, language, ref_wav_path,
+                        alignment_check=False)
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "FastDecodeBrokeCuda" or _cuda_unusable():
+            raise
+        raise _ChunkFailed(f"{type(exc).__name__}: {exc}") from first
+
+
+def _silence_wav(engine, ms: int):
+    """A mono silence tensor in the engine's sample rate."""
+    import torch
+
+    return torch.zeros(1, max(1, int(engine.sr * ms / 1000)))
 
 
 def _take_judge_available() -> bool:
@@ -1507,18 +1664,27 @@ def _best_of_takes(engine, text: str, language: str, ref_wav_path,
 
     generate = generate or _generate_chunk
     rendered = []
+    scores: list = [None] * takes  # None: that take failed
     total_dt = 0.0
+    failure = None
     for i in range(takes):
-        wav, audio_s, dt = generate(engine, text, language, ref_wav_path)
+        try:
+            wav, audio_s, dt = generate(engine, text, language, ref_wav_path)
+        except _ChunkFailed as exc:
+            # One failed take does not throw away the ones that worked.
+            failure = exc
+            continue
         total_dt += dt
         # The chunk text is normalized (numbers spelled out) while the
         # recogniser often writes digits; normalize what it heard the same way.
         heard = normalize_text(judge(wav, engine.sr), language)
         score = similarity(text, heard)
+        scores[i] = score
         rendered.append((score, -_ratio_badness(audio_s, len(text)), -i,
                          wav, audio_s, dt))
+    if not rendered:
+        raise failure
     best = max(rendered, key=lambda r: r[:3])
-    scores = [r[0] for r in rendered]
     return best[3], best[4], total_dt, best[5], scores, -best[2]
 
 
@@ -1582,6 +1748,7 @@ def _run_median_sweep(
     ref_wav_path,
     stats_path=None,
     should_stop=None,
+    skip_keys=frozenset(),
 ) -> int:
     """Re-roll chunks that are short relative to their chapter's median.
 
@@ -1595,12 +1762,16 @@ def _run_median_sweep(
     that babbles for thirty seconds would score as the best attempt, since
     it is certainly not truncated.
 
+    ``skip_keys`` are chunks whose synthesis failed this run and stand in as
+    silence: they are not short takes, and another try belongs to the next
+    run.
+
     Returns:
         The number of chunks actually replaced.
     """
     rates: list[tuple[int, int, float]] = []
     for chi, text in enumerate(chunk_texts):
-        if len(text) < MIN_AUDIO_RETRY_CHAR_FLOOR:
+        if len(text) < MIN_AUDIO_RETRY_CHAR_FLOOR or keys[chi] in skip_keys:
             continue
         secs = _cached_audio_seconds(_chunk_cache_path(chunks_dir, keys[chi]))
         if secs > 0:
@@ -1637,8 +1808,15 @@ def _run_median_sweep(
         text = chunk_texts[chi]
         best_secs, best_wav = secs, None
         for attempt in range(1, MEDIAN_SWEEP_MAX_RETRIES + 1):
-            wav_r, secs_r, _ = _generate_chunk(engine, text, language,
-                                               ref_wav_path)
+            try:
+                wav_r, secs_r, _ = _generate_chunk_or_fail(
+                    engine, text, language, ref_wav_path
+                )
+            except _ChunkFailed as exc:
+                # The original take exists and is merely short; keep it.
+                print(f"[sweep] ch{pos:02d} chunk{chi:04d}: re-roll failed "
+                      f"({exc}); keeping the original", flush=True)
+                break
             rate_r = secs_r / max(1, chars)
             # Reject a rambler outright, then prefer whichever attempt sits
             # nearest the median.
@@ -1658,10 +1836,8 @@ def _run_median_sweep(
             )
             continue
 
-        import torchaudio as ta  # only needed once there is a take to keep
-
         cache_path = _chunk_cache_path(chunks_dir, keys[chi])
-        ta.save(str(cache_path), best_wav, engine.sr)
+        _save_chunk_wav(cache_path, best_wav, engine.sr)
         replaced += 1
         print(
             f"[sweep] ch{pos:02d} chunk{chi:04d}: {secs:.2f}s -> "
@@ -2336,6 +2512,92 @@ def _discard_orphaned_chunks(chunks_dir: Path, live_keys) -> int:
     return removed
 
 
+def _save_chunk_wav(path: Path, wav, sr: int) -> None:
+    """Write a chunk's audio to the cache as a new file.
+
+    A cached chunk may be a hard link into an earlier run's folder (see
+    _adopt_chunks_from_temp_named_runs). Saving over it in place would write
+    through the link and change that folder too, so the old name is removed
+    first and the audio lands in a file of its own.
+    """
+    import torchaudio as ta
+
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    ta.save(str(path), wav, sr)
+
+
+# Output folders made by app versions that handed the runner a randomly named
+# tempfile (Python's tempfile names: "tmp" plus eight characters).
+_TEMP_RUN_DIR_RE = re.compile(r"^tmp[a-z0-9_]{8}$")
+
+
+def _adopt_chunks_from_temp_named_runs(out_root: Path, chunks_dir: Path,
+                                       live_keys) -> tuple[int, int]:
+    """Bring in finished chunks from earlier runs filed under random names.
+
+    Up to 3.24.x the GUI wrote a .docx's text to a random tempfile, and this
+    runner names its output folder after the input's stem, so every run of
+    the same document cached its chunks in a new ``tmpXXXXXXXX`` folder next
+    to the others and none were ever found again. The GUI now uses a stable
+    name, but the chunks finished under the old names are still on disk.
+    Cache keys depend only on text, language and voice, so a chunk with a
+    key this plan needs is the right audio wherever it lies.
+
+    Only those old ``tmp*`` siblings are searched, and nothing in them is
+    moved or deleted: a chunk is hard-linked (no extra disk space), or
+    copied where links are not possible. Returns ``(chunks adopted, folders
+    they came from)``.
+    """
+    import shutil
+
+    missing = {k for k in live_keys
+               if not _chunk_cache_path(chunks_dir, k).exists()}
+    if not missing:
+        return 0, 0
+    try:
+        siblings = sorted(
+            (d for d in out_root.parent.iterdir()
+             if d != out_root and _TEMP_RUN_DIR_RE.match(d.name)
+             and (d / ".chunks").is_dir()),
+            key=lambda d: d.stat().st_mtime, reverse=True,  # newest first
+        )
+    except OSError:
+        return 0, 0
+    adopted, donors = 0, 0
+    for sibling in siblings:
+        took = 0
+        # That run's stand-in silence for chunks it gave up on is not audio
+        # for them.
+        records = _read_skipped_keys(sibling / SKIPPED_CHUNKS_FILE)
+        if records is None:
+            continue  # cannot tell its silence from speech: take nothing
+        stand_ins = {e["key"] for e in records}
+        for key in sorted(missing - stand_ins):
+            src = _chunk_cache_path(sibling / ".chunks", key)
+            if not src.is_file():
+                continue
+            dst = _chunk_cache_path(chunks_dir, key)
+            try:
+                os.link(src, dst)
+            except OSError:
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    continue
+            took += 1
+        if took:
+            missing -= {k for k in missing
+                        if _chunk_cache_path(chunks_dir, k).exists()}
+            adopted += took
+            donors += 1
+        if not missing:
+            break
+    return adopted, donors
+
+
 def _discard_legacy_index_cache(chunks_dir: Path) -> int:
     """Delete chunks named by the old index scheme. Returns how many.
 
@@ -2361,6 +2623,86 @@ def _discard_legacy_index_cache(chunks_dir: Path) -> int:
             flush=True,
         )
     return removed
+
+
+SKIPPED_CHUNKS_FILE = ".skipped_chunks.json"
+
+
+def _record_skipped_chunks(path: Path, skipped) -> bool:
+    """Remember which cached chunks are stand-in silence, not speech.
+
+    Written to a side file and moved into place, so a crash mid-write never
+    leaves a half record. Returns False if it could not be written.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    error = None
+    for attempt in range(5):
+        try:
+            tmp.write_text(json.dumps(
+                [{"chapter": c_pos, "chunk": c_num, "text": text, "key": key}
+                 for c_pos, c_num, text, key in skipped],
+                ensure_ascii=False, indent=1,
+            ), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            # On Windows a scanner or indexer can hold the file for a moment.
+            error = exc
+            time.sleep(0.1 * (attempt + 1))
+    print(f"[warn] could not record skipped chunks in {path}: {error}",
+          flush=True)
+    return False
+
+
+def _read_skipped_keys(path: Path):
+    """The records in a .skipped_chunks.json: [] if there is no such file,
+    None if there is one that cannot be read (then which chunks are
+    stand-in silence is unknown)."""
+    if not path.exists():
+        return []
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    return [e for e in entries if isinstance(e, dict)
+            and isinstance(e.get("key"), str)]
+
+
+def _forget_skipped_chunks(path: Path, chunks_dir: Path) -> tuple[int, list]:
+    """Delete the silence a previous run cached for its failed chunks.
+
+    Without this a resumed run would find those files, judge a short one
+    healthy, and keep the silence for good. Returns ``(removed, kept)``:
+    *kept* are the records whose silence could not be deleted (a locked
+    file); they stay recorded, so the silence is never taken for speech.
+    """
+    entries = _read_skipped_keys(path)
+    if entries is None:
+        print(f"[warn] {path.name} cannot be read; chunks an earlier run "
+              f"left as silence may be kept as silence", flush=True)
+        return 0, []
+    if not entries:
+        return 0, []
+    removed, kept = 0, []
+    for entry in entries:
+        try:
+            _chunk_cache_path(chunks_dir, entry["key"]).unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept.append((entry.get("chapter", 0), entry.get("chunk", 0),
+                         entry.get("text", ""), entry["key"]))
+    if kept:
+        _record_skipped_chunks(path, kept)
+    else:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return removed, kept
 
 
 def _write_progress(progress_path: Path, state: dict) -> None:
@@ -2804,6 +3146,25 @@ def _run() -> int:
             f"by this text",
             flush=True,
         )
+    # Chunks that failed last time were cached as silence so that run could
+    # finish. Drop those files so this run tries them again. Before adoption,
+    # so a chunk adopted below is never deleted again here.
+    skipped_path = out_root / SKIPPED_CHUNKS_FILE
+    retried, still_silent = _forget_skipped_chunks(skipped_path, chunks_dir)
+    if retried:
+        print(f"[setup] {retried} chunk(s) that failed last time will be "
+              f"tried again", flush=True)
+
+    # Not with --no-resume: that asks for every chunk to be made again.
+    adopted, donors = (_adopt_chunks_from_temp_named_runs(
+        out_root, chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
+    ) if args.resume else (0, 0))
+    if adopted:
+        print(
+            f"[setup] reused {adopted} finished chunk(s) from {donors} earlier "
+            f"run folder(s) of the same text",
+            flush=True,
+        )
     legacy = _discard_legacy_index_cache(chunks_dir)
     if legacy:
         print(
@@ -2918,6 +3279,49 @@ def _run() -> int:
     synth_wall_s = 0.0
     synth_audio_s = 0.0
 
+    # Chunks given up this run: (chapter position, chunk number, text, key).
+    # Starts with any silence from last time that could not be deleted, so
+    # rewriting the record never drops it.
+    skipped: list[tuple[int, int, str, str]] = list(still_silent)
+    unrecorded_silence: list[Path] = []
+    consecutive_failures = 0
+
+    def _skip_chunk(exc: Exception | None, *, why: str = "") -> None:
+        """Put silence where the current chunk failed, and say which one.
+
+        *exc* is the error of a chunk that could not be synthesized; those
+        count toward the stop after several in a row. Without one, *why*
+        says what was wrong with audio that was made but is unusable.
+        """
+        nonlocal consecutive_failures, total_done
+        if exc is not None:
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES:
+                print(f"[error] {consecutive_failures} chunks in a row could "
+                      f"not be synthesized ({exc}); stopping. Finished parts "
+                      f"are kept.", flush=True)
+                raise exc
+            # One line: the GUI reads this line back by pattern.
+            why = "synthesis failed twice (" + " ".join(str(exc).split()) + ")"
+
+        # Record first, then cache the silence: a crash in between leaves a
+        # record of a file that is not there (harmless), never silence that
+        # a later run would take for a finished chunk.
+        skipped.append((ci_pos, chi + 1, chunk_text, keys[chi]))
+        recorded = _record_skipped_chunks(skipped_path, skipped)
+        _save_chunk_wav(cache_path,
+                        _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS), engine.sr)
+        if not recorded:
+            # The chapter still needs a file to put together, but silence
+            # nobody recorded must not outlive it: removed after assembly.
+            unrecorded_silence.append(cache_path)
+        total_done += 1
+        # The stand-in is trimmed like any chunk when the chapter is put
+        # together, so the book gets a short pause, not exactly this long.
+        print(f"[skipped] chapter {ci_pos} chunk {chi + 1}/{len(chunks)}: "
+              f"{why}; left as a short silence — "
+              f"text: {chunk_text[:80]!r}", flush=True)
+
     try:
         for ci_pos, (pos, ch, chunks, headings, keys) in enumerate(plan, start=1):
             safe = _safe_title(ch.title or f"chapter_{ch.index}")
@@ -2947,15 +3351,20 @@ def _run() -> int:
 
                 take_scores: list[float] = []
                 if takes > 1:
-                    (wav, audio_s, dt, kept_dt, take_scores,
-                     kept) = _best_of_takes(
-                        engine, chunk_text, args.language, ref_wav_path,
-                        takes, judge,
-                    )
+                    try:
+                        (wav, audio_s, dt, kept_dt, take_scores,
+                         kept) = _best_of_takes(
+                            engine, chunk_text, args.language, ref_wav_path,
+                            takes, judge, generate=_generate_chunk_or_fail,
+                        )
+                    except _ChunkFailed as exc:
+                        _skip_chunk(exc)
+                        continue
                     print(
                         f"[takes] ch{pos:02d} chunk{chi:04d}: kept take "
                         f"{kept + 1}/{takes} (match "
-                        + ", ".join(f"{s:.2f}" for s in take_scores) + ")",
+                        + ", ".join("failed" if s is None else f"{s:.2f}"
+                                    for s in take_scores) + ")",
                         flush=True,
                     )
                     if take_scores[kept] < TAKES_LOW_MATCH:
@@ -2969,11 +3378,16 @@ def _run() -> int:
                     # only swap in a take nobody has listened to.
                     retry_budget = 0
                 else:
-                    wav, audio_s, dt = _generate_chunk(
-                        engine, chunk_text, args.language, ref_wav_path
-                    )
+                    try:
+                        wav, audio_s, dt = _generate_chunk_or_fail(
+                            engine, chunk_text, args.language, ref_wav_path
+                        )
+                    except _ChunkFailed as exc:
+                        _skip_chunk(exc)
+                        continue
                     kept_dt = dt
                     retry_budget = MIN_AUDIO_MAX_RETRIES
+                consecutive_failures = 0
 
                 # Band guard: T3's alignment analyzer + EOS sampler can
                 # truncate synthesis (audio far too short — dropped speech) OR
@@ -3002,9 +3416,16 @@ def _run() -> int:
                         f"s_per_char={ratio:.4f} ({kind} suspected)",
                         flush=True,
                     )
-                    wav_r, audio_s_r, dt_r = _generate_chunk(
-                        engine, chunk_text, args.language, ref_wav_path
-                    )
+                    try:
+                        wav_r, audio_s_r, dt_r = _generate_chunk_or_fail(
+                            engine, chunk_text, args.language, ref_wav_path
+                        )
+                    except _ChunkFailed as exc:
+                        # A take already exists; keep the best one so far.
+                        print(f"[warn] ch{pos:02d} chunk{chi:04d}: re-roll "
+                              f"failed ({exc}); keeping the best take so far",
+                              flush=True)
+                        break
                     retries_used = attempt
                     # always charge the wall-clock
                     dt += dt_r
@@ -3017,6 +3438,15 @@ def _run() -> int:
                     ratio = best_audio_s / chunk_chars
                     kind = ("truncated" if ratio < MIN_AUDIO_S_PER_CHAR
                             else "rambling")
+                    if kind == "rambling" and _too_short_for_analyzer(
+                            engine, chunk_text, args.language):
+                        # Rendered with the alignment check off (see
+                        # _generate_chunk), so nothing made the model stop:
+                        # every take ran on. Silence beats seconds of babble.
+                        _skip_chunk(None, why=(
+                            f"still rambling after {MIN_AUDIO_MAX_RETRIES} "
+                            f"retries ({best_audio_s:.1f} s of audio)"))
+                        continue
                     print(
                         f"[warn] ch{pos:02d} chunk{chi:04d} STILL {kind} "
                         f"after {MIN_AUDIO_MAX_RETRIES} retries "
@@ -3070,14 +3500,15 @@ def _run() -> int:
                     "wall_rtf": round(dt / audio_s, 3) if audio_s > 0 else None,
                     "s_per_char": round(audio_s / max(1, len(chunk_text)), 4),
                     "retries_used": retries_used,
-                    **({"take_scores": [round(x, 3) for x in take_scores]}
+                    # None: that take failed (see _best_of_takes).
+                    **({"take_scores": [None if x is None else round(x, 3)
+                                        for x in take_scores]}
                        if take_scores else {}),
                     "hook_count": _chatterbox_hook_count(engine),
                     **_gpu_mem_stats_mb(),
                 })
 
-                import torchaudio as ta
-                ta.save(str(cache_path), wav, engine.sr)
+                _save_chunk_wav(cache_path, wav, engine.sr)
 
                 # ETA/RTF reporting based on THIS session's synthesis only
                 # (cached chunks aren't timed).
@@ -3124,6 +3555,7 @@ def _run() -> int:
                     ref_wav_path,
                     stats_path=chunk_stats_path,
                     should_stop=lambda: stop_flag["stop"],
+                    skip_keys=frozenset(k for *_r, k in skipped),
                 )
 
             # Concat + trim + postprocess this chapter.
@@ -3182,6 +3614,11 @@ def _run() -> int:
                     flush=True,
                 )
                 return 1
+            while unrecorded_silence:
+                try:
+                    unrecorded_silence.pop().unlink()
+                except OSError:
+                    pass
             for _part_path_written, _part_ms in written_parts:
                 print(
                     f"[chapter {ci_pos}/{len(plan)}] wrote "
@@ -3254,6 +3691,13 @@ def _run() -> int:
         print(f"[full] wrote {full_path} ({total_ms / 1000.0:.1f}s)",
               flush=True)
 
+    if skipped:
+        print(f"[warn] {len(skipped)} chunk(s) could not be synthesized and "
+              f"are silent in the audiobook. Converting the same file again "
+              f"retries only those:", flush=True)
+        for c_pos, c_num, c_text, _key in skipped:
+            print(f"[warn]   chapter {c_pos} chunk {c_num}: {c_text[:80]!r}",
+                  flush=True)
     print(f"[done] {total_done}/{total_chunks} chunks, "
           f"{_format_hms(time.time() - wall_start)} wall-clock", flush=True)
     return 0

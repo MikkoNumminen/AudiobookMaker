@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import struct
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from src.cleanup import (
     OldInstall,
     OrphanShortcut,
     _is_audiobook_install,
+    _read_shortcut_target,
     find_old_installs,
     find_orphan_shortcuts,
     remove_old_install,
@@ -221,6 +223,122 @@ class TestFindOrphanShortcuts:
         assert results == []
 
 
+def _build_unicode_lnk(target_path: str) -> bytes:
+    """A .lnk whose LinkInfo carries both the ANSI path and its UTF-16 copy.
+
+    The 0x24-byte LinkInfo header is the shape Windows writes when the ANSI
+    codepage cannot spell the path, so the ANSI copy here has "?" where the
+    shell would have put it.
+    """
+    header = bytearray(0x4C)
+    header[0:4] = b"\x4c\x00\x00\x00"
+    header[20:24] = struct.pack("<I", 0x02)  # HAS_LINK_INFO
+
+    ansi = target_path.encode("ascii", errors="replace") + b"\x00"
+    wide = target_path.encode("utf-16-le") + b"\x00\x00"
+    li_header_size = 0x24
+    ansi_off = li_header_size
+    ansi_suffix_off = ansi_off + len(ansi)
+    wide_off = ansi_suffix_off + 1
+    wide_suffix_off = wide_off + len(wide)
+    li_size = wide_suffix_off + 2
+
+    li = bytearray(li_size)
+    li[0:4] = struct.pack("<I", li_size)
+    li[4:8] = struct.pack("<I", li_header_size)
+    li[8:12] = struct.pack("<I", 0x01)
+    li[16:20] = struct.pack("<I", ansi_off)
+    li[24:28] = struct.pack("<I", ansi_suffix_off)
+    li[28:32] = struct.pack("<I", wide_off)
+    li[32:36] = struct.pack("<I", wide_suffix_off)
+    li[ansi_off:ansi_off + len(ansi)] = ansi
+    li[wide_off:wide_off + len(wide)] = wide
+    return bytes(header) + bytes(li)
+
+
+# What an old updater made of a folder named "Öljyvärit" (a made-up name). Its box-drawing
+# letters have no spelling in the ANSI codepage.
+GARBLED_DIR = "\u251c\u00fbljyv\u251c\u00f1rit"
+
+
+class TestShortcutToGarbledFolder:
+    """After an update the Start-menu shortcut points into a folder whose name
+    the ANSI codepage cannot spell. Reading the ANSI path gave "?" letters, the
+    target "did not exist", and the app deleted a working shortcut on every
+    launch (logged as a removed broken shortcut after each update)."""
+
+    def test_unicode_copy_of_the_path_is_used(self, tmp_path: Path) -> None:
+        target = tmp_path / GARBLED_DIR / "AudiobookMaker.exe"
+        lnk = tmp_path / "AudiobookMaker.lnk"
+        lnk.write_bytes(_build_unicode_lnk(str(target)))
+
+        assert _read_shortcut_target(lnk) == str(target)
+
+    def test_working_shortcut_into_the_folder_is_kept(self, tmp_path: Path) -> None:
+        target = tmp_path / GARBLED_DIR / "AudiobookMaker.exe"
+        target.parent.mkdir()
+        target.write_bytes(b"exe")
+        shortcut_dir = tmp_path / "shortcuts"
+        shortcut_dir.mkdir()
+        (shortcut_dir / "AudiobookMaker.lnk").write_bytes(_build_unicode_lnk(str(target)))
+
+        with patch("src.cleanup._candidate_shortcut_dirs", autospec=True,
+                   return_value=[shortcut_dir]):
+            assert find_orphan_shortcuts() == []
+
+    def test_shortcut_whose_unicode_target_is_gone_is_still_found(self, tmp_path: Path) -> None:
+        # Once the installer has moved the app back out of the garbled folder,
+        # a shortcut still pointing there really is broken.
+        target = tmp_path / GARBLED_DIR / "AudiobookMaker.exe"
+        shortcut_dir = tmp_path / "shortcuts"
+        shortcut_dir.mkdir()
+        lnk = shortcut_dir / "AudiobookMaker.lnk"
+        lnk.write_bytes(_build_unicode_lnk(str(target)))
+
+        with patch("src.cleanup._candidate_shortcut_dirs", autospec=True,
+                   return_value=[shortcut_dir]):
+            found = find_orphan_shortcuts()
+
+        assert [o.shortcut_path for o in found] == [lnk]
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="mbcs codec is Windows-only")
+    def test_lossy_ansi_path_alone_is_not_a_verdict(self, tmp_path: Path) -> None:
+        # Only the ANSI copy, with "?" for the letters it could not spell: the
+        # real target is unknown, so the shortcut must be left alone.
+        target = tmp_path / GARBLED_DIR / "AudiobookMaker.exe"
+        target.parent.mkdir()
+        target.write_bytes(b"exe")
+        shortcut_dir = tmp_path / "shortcuts"
+        shortcut_dir.mkdir()
+        lnk = shortcut_dir / "AudiobookMaker.lnk"
+        lnk.write_bytes(_build_minimal_lnk(str(target).replace(GARBLED_DIR, "?\u00fbljyv?\u00f1rit")))
+
+        assert _read_shortcut_target(lnk) is None
+        with patch("src.cleanup._candidate_shortcut_dirs", autospec=True,
+                   return_value=[shortcut_dir]):
+            assert find_orphan_shortcuts() == []
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows shell")
+    def test_real_shell_shortcut_into_the_folder_is_kept(self, tmp_path: Path) -> None:
+        target = tmp_path / GARBLED_DIR / "AudiobookMaker.exe"
+        target.parent.mkdir()
+        target.write_bytes(b"exe")
+        shortcut_dir = tmp_path / "shortcuts"
+        shortcut_dir.mkdir()
+        lnk = shortcut_dir / "AudiobookMaker.lnk"
+        script = (
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ABM_LNK);"
+            "$s.TargetPath = $env:ABM_TARGET; $s.Save()"
+        )
+        env = {**os.environ, "ABM_LNK": str(lnk), "ABM_TARGET": str(target)}
+        subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                       env=env, check=True, timeout=60)
+
+        with patch("src.cleanup._candidate_shortcut_dirs", autospec=True,
+                   return_value=[shortcut_dir]):
+            assert find_orphan_shortcuts() == []
+
+
 # ---------------------------------------------------------------------------
 # Cleanup actions
 # ---------------------------------------------------------------------------
@@ -333,3 +451,126 @@ class TestMp3Rescue:
         assert "rescued" not in msg
         # Rescue dir should not have been created if nothing was rescued.
         assert not rescue.exists()
+
+
+class TestRemoveOldInstallKeepsConversionWork:
+    """A frozen install's default output folder is the install folder, so an old
+    install can hold half-finished books' chunk caches. Removing it must not
+    take those with it."""
+
+    def _install_with_work(self, tmp_path: Path) -> OldInstall:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "_internal" / "x.bin").write_bytes(b"x")
+        (d / "book_0a1b2c3d4e5f" / ".chunks").mkdir(parents=True)
+        (d / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").write_bytes(b"w")
+        (d / "notes.txt").write_text("mine", encoding="utf-8")
+        return OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+
+    def test_only_program_files_go(self, tmp_path: Path) -> None:
+        inst = self._install_with_work(tmp_path)
+
+        ok, msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and "conversion files kept" in msg
+        assert not (inst.path / "AudiobookMaker.exe").exists()
+        assert not (inst.path / "_internal").exists()
+        assert (inst.path / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").is_file()
+        assert (inst.path / "notes.txt").is_file()
+
+    def test_work_in_a_nested_output_folder_is_found(self, tmp_path: Path) -> None:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "Books" / "Report" / ".chunks").mkdir(parents=True)
+        (d / "Books" / "Report" / "01_Text.mp3").write_bytes(b"m")
+        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+
+        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and (d / "Books" / "Report" / "01_Text.mp3").is_file()
+        assert not (d / "AudiobookMaker.exe").exists()
+
+    def test_a_folder_that_cannot_be_searched_is_kept(self, tmp_path: Path,
+                                                      monkeypatch) -> None:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "private").mkdir()
+        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+        import src.cleanup as cleanup_mod
+
+        real_walk = os.walk
+
+        def walk(top, *args, onerror=None, **kwargs):
+            if Path(top) != d or kwargs:  # shutil uses os.walk too
+                yield from real_walk(top, *args, onerror=onerror, **kwargs)
+                return
+            yield str(top), ["_internal", "private"], ["AudiobookMaker.exe"]
+            onerror(PermissionError("denied"))
+
+        monkeypatch.setattr(cleanup_mod.os, "walk", walk)
+        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and (d / "private").is_dir()
+
+    def test_a_folder_without_work_is_still_removed(self, tmp_path: Path) -> None:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+
+        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and not d.exists()
+
+
+class TestDamagedUnicodeShortcutIsNotAVerdict:
+    """A broken UTF-16 copy must read as "unknown", never as an empty or cut
+    path whose absence would get a working shortcut deleted."""
+
+    def _lnk(self, tmp_path: Path, mutate) -> Path:
+        data = bytearray(_build_unicode_lnk(r"C:\Apps\AudiobookMaker\AudiobookMaker.exe"))
+        mutate(data, 0x4C)  # LinkInfo starts right after the 0x4C header
+        lnk = tmp_path / "AudiobookMaker.lnk"
+        lnk.write_bytes(bytes(data))
+        return lnk
+
+    def test_offset_past_the_end(self, tmp_path: Path) -> None:
+        def mutate(data, li):
+            data[li + 28:li + 32] = struct.pack("<I", 0xFFFF)
+        assert _read_shortcut_target(self._lnk(tmp_path, mutate)) is None
+
+    def test_no_terminator(self, tmp_path: Path) -> None:
+        def mutate(data, li):
+            del data[-4:]  # drop both terminators at the end of LinkInfo
+        assert _read_shortcut_target(self._lnk(tmp_path, mutate)) is None
+
+
+@pytest.mark.parametrize("make_work", [
+    pytest.param(lambda d: (d / "Books" / "Report" / ".chunks").mkdir(parents=True),
+                 id="cache-only"),
+    pytest.param(lambda d: (d / "Books" / "Report" / ".CHUNKS").mkdir(parents=True),
+                 id="cache-mixed-case"),
+    pytest.param(lambda d: ((d / "Books" / "Report").mkdir(parents=True),
+                            (d / "Books" / "Report" / ".PROGRESS.JSON").write_text("{}")),
+                 id="progress-only-mixed-case"),
+    *[pytest.param(lambda d, e=ext: ((d / "Books").mkdir(),
+                                     (d / "Books" / f"01_Text{e}").write_bytes(b"a")),
+                   id=f"audio{ext}")
+      for ext in (".mp3", ".WAV", ".m4b", ".m4a")],
+])
+def test_each_kind_of_nested_work_keeps_the_folder(tmp_path: Path, make_work) -> None:
+    from src.cleanup import _holds_conversion_work
+
+    d = tmp_path / "Stale"
+    (d / "_internal").mkdir(parents=True)
+    (d / "_internal" / "lib.wav").write_bytes(b"bundled, not the user's")
+    assert not _holds_conversion_work(d)
+    make_work(d)
+    assert _holds_conversion_work(d)

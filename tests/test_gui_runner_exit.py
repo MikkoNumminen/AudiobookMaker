@@ -174,3 +174,104 @@ class TestResumeVisibility:
             ProgressEvent(kind="setup_cached", total_done=10, total_chunks=100)
         )
         assert _drain(app) != []
+
+
+class TestSkippedChunksAreNamedAtTheEnd:
+    def test_done_lists_the_chunks_that_became_silence(self, app):
+        app._skipped_chunks = []
+        app._event_queue.put(ProgressEvent(
+            kind="chunk_skipped", chapter_idx=1, chunk_idx=156,
+            chunk_total=658, text="'A.'", raw_line="[skipped] ...",
+        ))
+        app._event_queue.put(ProgressEvent(kind="done", total_done=658,
+                                           total_chunks=658))
+        warnings: list[str] = []
+        with patch.object(app, "_append_log_warning", side_effect=warnings.append), \
+                patch.object(app, "_finalize_chatterbox_output_if_needed"), \
+                patch.object(app, "_record_job_finished"):
+            _drain(app)
+
+        assert any("156/658" in w and "'A.'" in w for w in warnings)
+        assert app._skipped_chunks == []
+
+
+class TestEventsFromAFinishedRunAreDropped:
+    """The bridge queues "exit" right after "done", and the "done" branch stops
+    the pump, so that "exit" waited in the queue and was read as the first
+    event of the next run. The new run was declared dead within a tenth of a
+    second, the auto-retry deleted its text file while its runner was still
+    starting, and that runner died with "text file not found"."""
+
+    def test_stale_exit_does_not_kill_the_new_run(self, app):
+        finished, current = object(), object()
+        app._chatterbox_runner = current
+        app._event_queue.put(ProgressEvent(kind="exit", returncode=0, origin=finished))
+        with patch.object(app, "_handle_runner_exit") as handle, \
+                patch.object(app, "after"):
+            app._pump_events()
+        handle.assert_not_called()
+        assert app._synth_running
+
+    def test_exit_of_the_current_run_is_still_handled(self, app):
+        current = object()
+        app._chatterbox_runner = current
+        app._event_queue.put(ProgressEvent(kind="exit", returncode=1, origin=current))
+        with patch.object(app, "_handle_runner_exit") as handle:
+            _drain(app)
+        handle.assert_called_once()
+
+    def test_relay_stamps_each_event_with_its_runner(self, app):
+        class _Runner:
+            def __init__(self):
+                self._events = [ProgressEvent(kind="log", raw_line="x"),
+                                ProgressEvent(kind="exit", returncode=0)]
+
+            @property
+            def finished(self):
+                return not self._events
+
+            def poll_event(self, timeout=0.0):
+                return self._events.pop(0) if self._events else None
+
+        runner = _Runner()
+        app._chatterbox_runner = runner
+        app._relay_chatterbox_events()
+        got = [app._event_queue.get_nowait() for _ in range(2)]
+        assert all(ev.origin is runner for ev in got)
+
+
+    def test_relay_crash_event_carries_its_runner(self, app):
+        class _Broken:
+            finished = False
+
+            def poll_event(self, timeout=0.0):
+                raise RuntimeError("pipe gone")
+
+        runner = _Broken()
+        app._chatterbox_runner = runner
+        app._relay_chatterbox_events()
+        ev = app._event_queue.get_nowait()
+        assert ev.kind == "error" and ev.origin is runner
+
+
+class TestResumeSaysWhetherAnythingWasReused:
+    def test_nothing_reused_is_said_plainly(self, app):
+        app._resuming = True
+        app._event_queue.put(ProgressEvent(kind="setup_cached", total_done=0,
+                                           total_chunks=658))
+        warnings: list[str] = []
+        with patch.object(app, "_append_log_warning", side_effect=warnings.append), \
+                patch.object(app, "after"):
+            app._pump_events()
+        assert warnings == [app._s("resume_nothing_reused")]
+        assert app._resuming is False
+
+    def test_a_first_run_with_no_cache_says_nothing(self, app):
+        app._resuming = False
+        app._event_queue.put(ProgressEvent(kind="setup_cached", total_done=0,
+                                           total_chunks=658))
+        warnings: list[str] = []
+        with patch.object(app, "_append_log_warning", side_effect=warnings.append), \
+                patch.object(app, "after"):
+            app._pump_events()
+        assert warnings == []

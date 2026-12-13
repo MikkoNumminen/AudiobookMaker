@@ -682,6 +682,90 @@ def test_build_chatterbox_docx_extracts_to_text_file(
     assert plan.runner.text_path in plan.cleanup_files
 
 
+def test_build_chatterbox_docx_lands_in_the_same_cache_folder_every_run(
+    fake_chatterbox_env, tmp_path: Path
+):
+    # The runner names its output folder, and so its chunk cache, after the
+    # text file's stem. A random tempfile name gave every run of the same
+    # document a new folder, so every resume reported "cached chunks found:
+    # 0/N" and started over.
+    runner_script, default_out = fake_chatterbox_env
+    book = tmp_path / "Report part 3.docx"
+    _write_minimal_docx(book, "Hello from a Word document.")
+    req = ChatterboxRequest(input_mode="pdf", pdf_path=str(book))
+
+    first = build_chatterbox_runner(req, runner_script, default_out)
+    first.cleanup()  # the GUI deletes it when the run ends
+    second = build_chatterbox_runner(req, runner_script, default_out)
+
+    first_stem = Path(first.runner.text_path).stem
+    assert Path(second.runner.text_path).stem == first_stem
+    assert first_stem.startswith("Report part 3_")
+    assert first.out_dir == second.out_dir
+    # Deleted after the first run, written again for the second: a resume
+    # never depends on a file a previous run left behind.
+    assert "Hello from a Word document." in Path(
+        second.runner.text_path).read_text(encoding="utf-8")
+    second.cleanup()
+
+
+def test_build_chatterbox_docx_folder_follows_the_text(
+    fake_chatterbox_env, tmp_path: Path
+):
+    # Same file name, different content (another folder, or an edited file):
+    # a different cache folder.
+    runner_script, default_out = fake_chatterbox_env
+    a = tmp_path / "a" / "notes.docx"
+    b = tmp_path / "b" / "notes.docx"
+    a.parent.mkdir()
+    b.parent.mkdir()
+    _write_minimal_docx(a, "One text.")
+    _write_minimal_docx(b, "Another text.")
+
+    plan_a = build_chatterbox_runner(
+        ChatterboxRequest(input_mode="pdf", pdf_path=str(a)), runner_script, default_out)
+    plan_b = build_chatterbox_runner(
+        ChatterboxRequest(input_mode="pdf", pdf_path=str(b)), runner_script, default_out)
+
+    assert Path(plan_a.runner.text_path).stem != Path(plan_b.runner.text_path).stem
+    plan_a.cleanup()
+    plan_b.cleanup()
+
+
+def test_stable_text_name_is_safe_and_readable():
+    from src.synthesis_orchestrator import stable_text_name
+
+    path = Path(stable_text_name("C:/x/Chapter: one?*.docx", "text"))
+    assert path.suffix == ".txt"
+    assert not set(':?*"<>|') & set(path.name)
+    assert path.stem.startswith("Chapter_ one_")
+    assert len(path.stem) <= 40 + 1 + 12
+    assert stable_text_name("C:/x/....docx", "t").startswith("document_")
+
+
+def test_one_runs_cleanup_cannot_delete_another_runs_text(
+    fake_chatterbox_env, tmp_path: Path
+):
+    # Two plans for the same document (say the CLI and the GUI, or a retry
+    # built before the old plan was cleaned up) share the file NAME, so
+    # they share the cache folder, but not the file: cleaning up one must
+    # leave the other's input in place for its runner.
+    runner_script, default_out = fake_chatterbox_env
+    book = tmp_path / "notes.docx"
+    _write_minimal_docx(book, "Shared text.")
+    req = ChatterboxRequest(input_mode="pdf", pdf_path=str(book))
+
+    first = build_chatterbox_runner(req, runner_script, default_out)
+    second = build_chatterbox_runner(req, runner_script, default_out)
+    assert Path(first.runner.text_path).name == Path(second.runner.text_path).name
+    first.cleanup()
+
+    assert Path(second.runner.text_path).is_file()
+    assert not Path(first.runner.text_path).parent.exists()  # no folder left
+    second.cleanup()
+    assert not Path(second.runner.text_path).parent.exists()
+
+
 def test_build_chatterbox_bad_docx_raises_build_error(
     fake_chatterbox_env, tmp_path: Path
 ):

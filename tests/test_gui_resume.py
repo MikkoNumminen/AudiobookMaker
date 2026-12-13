@@ -157,6 +157,27 @@ class TestContinueRestoresTheJob:
         assert err.call_count == 1
 
 
+    def test_a_continue_that_never_started_is_forgotten(self, app, tmp_path):
+        """Convert can stop before a run starts (a setting to fix). The next
+        plain Convert must not be reported as a Continue that reused nothing."""
+        _saved_job(tmp_path)
+        app._synth_running = False
+        with patch.object(app, "_on_convert_click"):
+            app._on_continue_click()
+        assert app._resuming is False
+
+    def test_a_continue_that_started_waits_for_the_count(self, app, tmp_path):
+        _saved_job(tmp_path)
+
+        def start():
+            app._synth_running = True
+
+        with patch.object(app, "_on_convert_click", side_effect=start):
+            app._on_continue_click()
+        assert app._resuming is True
+        app._synth_running = False
+
+
 class TestAutoRetry:
     def test_first_failure_retries_by_itself(self, app, tmp_path):
         _saved_job(tmp_path, auto_retries=0)
