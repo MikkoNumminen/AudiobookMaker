@@ -451,3 +451,42 @@ class TestMp3Rescue:
         assert "rescued" not in msg
         # Rescue dir should not have been created if nothing was rescued.
         assert not rescue.exists()
+
+
+class TestRemoveOldInstallKeepsConversionWork:
+    """A frozen install's default output folder is the install folder, so an old
+    install can hold half-finished books' chunk caches. Removing it must not
+    take those with it."""
+
+    def _install_with_work(self, tmp_path: Path) -> OldInstall:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "_internal" / "x.bin").write_bytes(b"x")
+        (d / "book_0a1b2c3d4e5f" / ".chunks").mkdir(parents=True)
+        (d / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").write_bytes(b"w")
+        (d / "notes.txt").write_text("mine", encoding="utf-8")
+        return OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+
+    def test_only_program_files_go(self, tmp_path: Path) -> None:
+        inst = self._install_with_work(tmp_path)
+
+        ok, msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and "conversion files kept" in msg
+        assert not (inst.path / "AudiobookMaker.exe").exists()
+        assert not (inst.path / "_internal").exists()
+        assert (inst.path / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").is_file()
+        assert (inst.path / "notes.txt").is_file()
+
+    def test_a_folder_without_work_is_still_removed(self, tmp_path: Path) -> None:
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
+                          has_uninstaller=False, size_mb=1.0)
+
+        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+
+        assert ok and not d.exists()

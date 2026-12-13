@@ -306,11 +306,17 @@ class SynthMixin(_Base):
         runner = self._chatterbox_runner
         if runner is None:
             return
+        def forward(ev) -> None:
+            # Stamp the run, so the pump can drop this event if it is read
+            # after the run is over (see _pump_events).
+            ev.origin = runner
+            self._event_queue.put(ev)
+
         try:
             while not runner.finished:
                 ev = runner.poll_event(timeout=0.2)
                 if ev is not None:
-                    self._event_queue.put(ev)
+                    forward(ev)
             # Final drain: an event (including the terminating 'done'/'exit')
             # can be queued in the instant ``finished`` flips True, after the
             # while-loop's last poll. Without this, that last event is
@@ -319,7 +325,7 @@ class SynthMixin(_Base):
                 ev = runner.poll_event(timeout=0.0)
                 if ev is None:
                     break
-                self._event_queue.put(ev)
+                forward(ev)
         except Exception as exc:
             # Broken pipes, decoder errors, or any other unexpected
             # failure from poll_event must not silently kill the relay

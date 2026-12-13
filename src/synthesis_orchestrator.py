@@ -484,6 +484,31 @@ class ChatterboxPlan:
                 pass
 
 
+def stable_text_path(source_path: str, text: str) -> Path:
+    """Where to put the text extracted from *source_path* for the runner.
+
+    The runner names its output folder, and with it the chunk cache, after
+    this file's stem. A random tempfile name (``tmpk3j9x2ab.txt``) gave every
+    run of the same document a new folder, so a resumed or retried run found
+    none of the chunks the previous run had finished and started from zero.
+
+    The stem is the document's own name plus a hash of the extracted text:
+    the same document with the same text lands in the same folder on every
+    run, and a different document with the same name, or an edited one, does
+    not. Settings need not be in the name: the runner keys every cached chunk
+    by its text, language and voice, so other settings never reuse the wrong
+    audio. The folder is a subfolder of the output folder the user chose, so
+    that is part of the identity too.
+    """
+    import hashlib
+    import re
+
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    stem = re.sub(r"[^\w\- ]+", "_", Path(source_path).stem, flags=re.UNICODE)
+    stem = re.sub(r"\s+", " ", stem).strip(" ._")[:40].rstrip(" ._") or "document"
+    return Path(tempfile.gettempdir()) / "audiobookmaker-text" / f"{stem}_{digest}.txt"
+
+
 def build_chatterbox_runner(
     request: ChatterboxRequest,
     runner_script: Path,
@@ -556,12 +581,9 @@ def build_chatterbox_runner(
                     book = parse_docx(request.pdf_path)
                 except Exception as exc:
                     raise ChatterboxBuildError("docx_parse_failed") from exc
-                tmp = tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".txt", delete=False, encoding="utf-8",
-                )
-                tmp.write(book.full_text)
-                tmp.close()
-                text_path = tmp.name
+                text_path = str(stable_text_path(request.pdf_path, book.full_text))
+                Path(text_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(text_path).write_text(book.full_text, encoding="utf-8")
                 tmp_files.append(text_path)
                 docx_source = request.pdf_path
             elif ext == ".txt":

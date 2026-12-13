@@ -366,6 +366,32 @@ def _rescue_user_mp3s(install_dir: Path, rescue_to: Optional[Path]) -> int:
     return rescued
 
 
+def _holds_conversion_work(directory: Path) -> bool:
+    """True when a folder holds a conversion's cache or progress.
+
+    The default output folder of a frozen install is the install folder, so
+    an old install can hold whole books' chunk caches (``<run>/.chunks``) next
+    to its program files. Those are what Continue resumes from.
+    """
+    try:
+        return any(
+            (p / ".chunks").is_dir() or (p / ".progress.json").is_file()
+            for p in directory.iterdir() if p.is_dir()
+        )
+    except OSError:
+        return False
+
+
+def _remove_program_files(directory: Path) -> None:
+    """Delete only what the installer puts in an install folder."""
+    for name in ("AudiobookMaker.exe", "unins000.exe", "unins000.dat"):
+        try:
+            (directory / name).unlink()
+        except OSError:
+            pass
+    shutil.rmtree(directory / "_internal", ignore_errors=True)
+
+
 def remove_old_install(
     install: OldInstall,
     timeout: int = 60,
@@ -378,10 +404,15 @@ def remove_old_install(
     *rescue_to* (default: ~/Documents/AudiobookMaker/rescued) so the
     user never loses audiobooks they made with an earlier version.
 
+    A folder that holds conversion work (see _holds_conversion_work) loses
+    only its program files: deleting the whole tree would take the caches a
+    half-finished book resumes from, and anything else the user kept there.
+
     Returns (success, message). Never raises.
     """
     rescued = _rescue_user_mp3s(install.path, rescue_to)
     rescue_note = f" (rescued {rescued} MP3)" if rescued else ""
+    keep_work = _holds_conversion_work(install.path)
 
     if install.has_uninstaller:
         uninstaller = install.path / "unins000.exe"
@@ -392,12 +423,16 @@ def remove_old_install(
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             )
             # Inno Setup may leave the directory behind even after success.
-            if install.path.exists():
+            if install.path.exists() and not keep_work:
                 shutil.rmtree(install.path, ignore_errors=True)
             return (True, f"Uninstalled via {uninstaller.name}{rescue_note}")
         except (subprocess.TimeoutExpired, OSError):
             # Fall through to rmtree
             pass
+
+    if keep_work:
+        _remove_program_files(install.path)
+        return (True, f"Program files removed; conversion files kept{rescue_note}")
 
     try:
         shutil.rmtree(install.path, ignore_errors=False)

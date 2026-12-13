@@ -245,7 +245,8 @@ _STRINGS = {
         "resume_available_nocount": "Keskeytynyt muunnos: {name}. Jatka-painike käyttää jo tehdyt osat uudelleen.",
         "resume_auto_retrying": "Muunnos keskeytyi. Yritetään automaattisesti uudelleen (yritys {n}). Jo tehdyt osat säilyvät.",
         "resume_auto_failed": "Muunnos keskeytyi myös automaattisen uudelleenyrityksen jälkeen. Jo tehdyt osat on tallennettu.",
-        "resume_started": "Jatketaan keskeytynyttä muunnosta.",
+        "resume_started": "Yritetään jatkaa keskeytynyttä muunnosta.",
+        "resume_nothing_reused": "Aiemmasta ajosta ei löytynyt käytettäviä valmiita osia, joten muunnos alkaa alusta.",
         "resume_settings_changed": "Osan pituus on eri kuin keskeytyneessä muunnoksessa ({saved} merkkiä). Jatkaminen käyttäisi vanhoja osia väärille sanoille. Palauta arvoksi {saved} tai aloita alusta.",
         "resume_voice_changed": "Ääni on eri kuin keskeytyneessä muunnoksessa. Jatkaminen vaihtaisi kertojan kesken kirjan. Valitse alkuperäinen ääni tai aloita alusta.",
         "resume_source_missing": "Alkuperäistä tiedostoa ei löydy enää: {path}",
@@ -399,7 +400,8 @@ _STRINGS = {
         "resume_available_nocount": "Unfinished conversion: {name}. Continue reuses the parts already made.",
         "resume_auto_retrying": "The conversion stopped. Retrying automatically (attempt {n}). The parts already made are kept.",
         "resume_auto_failed": "The conversion stopped again after one automatic retry. The parts already made have been saved.",
-        "resume_started": "Continuing the unfinished conversion.",
+        "resume_started": "Trying to continue the unfinished conversion.",
+        "resume_nothing_reused": "No finished parts of the earlier run could be reused, so the conversion starts from the beginning.",
         "resume_settings_changed": "The part length differs from the unfinished conversion ({saved} characters). Continuing would reuse old parts for different words. Set it back to {saved} or start over.",
         "resume_voice_changed": "The voice differs from the unfinished conversion. Continuing would change narrator partway through the book. Pick the original voice or start over.",
         "resume_source_missing": "The original file is no longer there: {path}",
@@ -3421,6 +3423,19 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             except queue.Empty:
                 break
 
+            # An event from a run that is no longer the current one. The
+            # bridge queues "exit" right after "done", and the "done" branch
+            # stops the pump, so that "exit" stayed in the queue and was read
+            # as the first event of the NEXT run: the new run was reported
+            # dead within a tenth of a second, the auto-retry cleaned up its
+            # text file while its runner was still starting (which then died
+            # with "text file not found"), and the run after that inherited
+            # the same mix-up.
+            origin = getattr(ev, "origin", None)
+            if origin is not None and origin is not self._chatterbox_runner:
+                logger.debug("dropped %r event from a finished run", ev.kind)
+                continue
+
             # Route the line to the right severity color (yellow for
             # WARNING/FutureWarning/DeprecationWarning, red for ERROR /
             # Traceback, green for success markers). _log_line_by_severity
@@ -3457,14 +3472,21 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 # from zero — indistinguishable from starting over. A user who
                 # had just lost a 14 hour run watched that and concluded the
                 # app could not continue.
+                #
+                # A Continue run says which way it went: "continue" must not
+                # be the last word when nothing could be reused.
+                resuming, self._resuming = getattr(self, "_resuming", False), False
                 if ev.total_chunks > 0 and ev.total_done > 0:
                     self._progress_to_determinate()
                     self._progress_bar.set(ev.total_done / ev.total_chunks)
-                    self._status_label_val.configure(
-                        text=self._s("resuming_count").format(
-                            done=ev.total_done, total=ev.total_chunks
-                        )
+                    status = self._s("resuming_count").format(
+                        done=ev.total_done, total=ev.total_chunks
                     )
+                    self._status_label_val.configure(text=status)
+                    if resuming:
+                        self._append_log(status)
+                elif resuming:
+                    self._append_log_warning(self._s("resume_nothing_reused"))
 
             elif ev.kind == "chunk":
                 if ev.total_chunks > 0:
@@ -4129,6 +4151,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # already-auto-retried job does not reset the budget.
         self._pending_auto_retries = state.auto_retries
         self._append_log(self._s("resume_started"))
+        # Read back when the runner reports how many chunks it found.
+        self._resuming = True
         self._on_convert_click()
 
     def _auto_retry_or_offer_continue(self) -> bool:
@@ -4268,6 +4292,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         actually exists, and Convert / Make sample only when input + voice
         are configured. Runs once per run-end."""
         super()._set_idle_state()
+        self._resuming = False
         self._update_action_buttons_state()
 
 

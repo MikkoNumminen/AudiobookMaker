@@ -56,6 +56,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -2498,6 +2499,69 @@ def _discard_orphaned_chunks(chunks_dir: Path, live_keys) -> int:
     return removed
 
 
+# Output folders made by app versions that handed the runner a randomly named
+# tempfile (Python's tempfile names: "tmp" plus eight characters).
+_TEMP_RUN_DIR_RE = re.compile(r"^tmp[a-z0-9_]{8}$")
+
+
+def _adopt_chunks_from_temp_named_runs(out_root: Path, chunks_dir: Path,
+                                       live_keys) -> tuple[int, int]:
+    """Bring in finished chunks from earlier runs filed under random names.
+
+    Up to 3.24.x the GUI wrote a .docx's text to a random tempfile, and this
+    runner names its output folder after the input's stem, so every run of
+    the same document cached its chunks in a new ``tmpXXXXXXXX`` folder next
+    to the others and none were ever found again. The GUI now uses a stable
+    name, but the chunks finished under the old names are still on disk.
+    Cache keys depend only on text, language and voice, so a chunk with a
+    key this plan needs is the right audio wherever it lies.
+
+    Only those old ``tmp*`` siblings are searched, and nothing in them is
+    moved or deleted: a chunk is hard-linked (no extra disk space), or
+    copied where links are not possible. Returns ``(chunks adopted, folders
+    they came from)``.
+    """
+    import shutil
+
+    missing = {k for k in live_keys
+               if not _chunk_cache_path(chunks_dir, k).exists()}
+    if not missing:
+        return 0, 0
+    try:
+        siblings = sorted(
+            (d for d in out_root.parent.iterdir()
+             if d != out_root and _TEMP_RUN_DIR_RE.match(d.name)
+             and (d / ".chunks").is_dir()),
+            key=lambda d: d.stat().st_mtime, reverse=True,  # newest first
+        )
+    except OSError:
+        return 0, 0
+    adopted, donors = 0, 0
+    for sibling in siblings:
+        took = 0
+        for key in sorted(missing):
+            src = _chunk_cache_path(sibling / ".chunks", key)
+            if not src.is_file():
+                continue
+            dst = _chunk_cache_path(chunks_dir, key)
+            try:
+                os.link(src, dst)
+            except OSError:
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    continue
+            took += 1
+        if took:
+            missing -= {k for k in missing
+                        if _chunk_cache_path(chunks_dir, k).exists()}
+            adopted += took
+            donors += 1
+        if not missing:
+            break
+    return adopted, donors
+
+
 def _discard_legacy_index_cache(chunks_dir: Path) -> int:
     """Delete chunks named by the old index scheme. Returns how many.
 
@@ -3007,6 +3071,15 @@ def _run() -> int:
         print(
             f"[setup] removed {orphans} cached chunk(s) no longer referenced "
             f"by this text",
+            flush=True,
+        )
+    adopted, donors = _adopt_chunks_from_temp_named_runs(
+        out_root, chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
+    )
+    if adopted:
+        print(
+            f"[setup] reused {adopted} finished chunk(s) from {donors} earlier "
+            f"run folder(s) of the same text",
             flush=True,
         )
     legacy = _discard_legacy_index_cache(chunks_dir)

@@ -38,7 +38,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Callable, Iterator, Optional
+from typing import IO, Any, Callable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +161,10 @@ class ProgressEvent:
     # kind="chunk_skipped": the start of the text of the chunk that became
     # silence (chapter_idx, chunk_idx and chunk_total say where it is).
     text: str = ""
+    # The ChatterboxRunner this event came from, set by the GUI relay. The
+    # GUI queue outlives a run, so an event can be read after its run is
+    # over; this is how the pump tells one apart from the current run's.
+    origin: Any = field(default=None, repr=False, compare=False)
 
 
 # ---------------------------------------------------------------------------
