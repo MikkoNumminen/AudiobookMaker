@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.3"
+RUNNER_BUILD = "2026-12-13.4"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -2622,44 +2622,66 @@ def _discard_legacy_index_cache(chunks_dir: Path) -> int:
 SKIPPED_CHUNKS_FILE = ".skipped_chunks.json"
 
 
-def _record_skipped_chunks(path: Path, skipped) -> None:
-    """Remember which cached chunks are stand-in silence, not speech."""
+def _record_skipped_chunks(path: Path, skipped) -> bool:
+    """Remember which cached chunks are stand-in silence, not speech.
+
+    Written to a side file and moved into place, so a crash mid-write never
+    leaves a half record. Returns False if it could not be written.
+    """
+    tmp = path.with_name(path.name + ".tmp")
     try:
-        path.write_text(json.dumps(
+        tmp.write_text(json.dumps(
             [{"chapter": c_pos, "chunk": c_num, "text": text, "key": key}
              for c_pos, c_num, text, key in skipped],
             ensure_ascii=False, indent=1,
         ), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
     except OSError as exc:
         print(f"[warn] could not record skipped chunks in {path}: {exc}",
               flush=True)
+        return False
 
 
-def _forget_skipped_chunks(path: Path, chunks_dir: Path) -> int:
-    """Delete the silence a previous run cached for its failed chunks.
-
-    Without this a resumed run would find those files, judge a short one
-    healthy, and keep the silence for good. Returns how many were removed.
-    """
+def _read_skipped_keys(path: Path) -> list:
+    """The records in a .skipped_chunks.json, or [] if there is none."""
     try:
         entries = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return 0
-    removed = 0
-    for entry in entries if isinstance(entries, list) else []:
-        key = entry.get("key") if isinstance(entry, dict) else None
-        if not isinstance(key, str):
-            continue
+        return []
+    return [e for e in entries if isinstance(e, dict)
+            and isinstance(e.get("key"), str)] if isinstance(entries, list) else []
+
+
+def _forget_skipped_chunks(path: Path, chunks_dir: Path) -> tuple[int, list]:
+    """Delete the silence a previous run cached for its failed chunks.
+
+    Without this a resumed run would find those files, judge a short one
+    healthy, and keep the silence for good. Returns ``(removed, kept)``:
+    *kept* are the records whose silence could not be deleted (a locked
+    file); they stay recorded, so the silence is never taken for speech.
+    """
+    entries = _read_skipped_keys(path)
+    if not entries:
+        return 0, []
+    removed, kept = 0, []
+    for entry in entries:
         try:
-            _chunk_cache_path(chunks_dir, key).unlink()
+            _chunk_cache_path(chunks_dir, entry["key"]).unlink()
             removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept.append((entry.get("chapter", 0), entry.get("chunk", 0),
+                         entry.get("text", ""), entry["key"]))
+    if kept:
+        _record_skipped_chunks(path, kept)
+    else:
+        try:
+            path.unlink()
         except OSError:
             pass
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    return removed
+    return removed, kept
 
 
 def _write_progress(progress_path: Path, state: dict) -> None:
@@ -3124,7 +3146,7 @@ def _run() -> int:
     # Chunks that failed last time were cached as silence so that run could
     # finish. Drop those files so this run tries them again.
     skipped_path = out_root / SKIPPED_CHUNKS_FILE
-    retried = _forget_skipped_chunks(skipped_path, chunks_dir)
+    retried, still_silent = _forget_skipped_chunks(skipped_path, chunks_dir)
     if retried:
         print(f"[setup] {retried} chunk(s) that failed last time will be "
               f"tried again", flush=True)
@@ -3235,7 +3257,9 @@ def _run() -> int:
     synth_audio_s = 0.0
 
     # Chunks given up this run: (chapter position, chunk number, text, key).
-    skipped: list[tuple[int, int, str, str]] = []
+    # Starts with any silence from last time that could not be deleted, so
+    # rewriting the record never drops it.
+    skipped: list[tuple[int, int, str, str]] = list(still_silent)
     consecutive_failures = 0
 
     def _skip_chunk(exc: Exception | None, *, why: str = "") -> None:
@@ -3256,13 +3280,18 @@ def _run() -> int:
             # One line: the GUI reads this line back by pattern.
             why = "synthesis failed twice (" + " ".join(str(exc).split()) + ")"
 
-        _save_chunk_wav(cache_path,
-                        _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS), engine.sr)
+        # Record first, then cache the silence: a crash in between leaves a
+        # record of a file that is not there (harmless), never silence that
+        # a later run would take for a finished chunk.
         skipped.append((ci_pos, chi + 1, chunk_text, keys[chi]))
         _record_skipped_chunks(skipped_path, skipped)
+        _save_chunk_wav(cache_path,
+                        _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS), engine.sr)
         total_done += 1
+        # The stand-in is trimmed like any chunk when the chapter is put
+        # together, so the book gets a short pause, not exactly this long.
         print(f"[skipped] chapter {ci_pos} chunk {chi + 1}/{len(chunks)}: "
-              f"{why}; left as {SKIPPED_CHUNK_SILENCE_MS} ms of silence — "
+              f"{why}; left as a short silence — "
               f"text: {chunk_text[:80]!r}", flush=True)
 
     try:
@@ -3443,7 +3472,9 @@ def _run() -> int:
                     "wall_rtf": round(dt / audio_s, 3) if audio_s > 0 else None,
                     "s_per_char": round(audio_s / max(1, len(chunk_text)), 4),
                     "retries_used": retries_used,
-                    **({"take_scores": [round(x, 3) for x in take_scores]}
+                    # None: that take failed (see _best_of_takes).
+                    **({"take_scores": [None if x is None else round(x, 3)
+                                        for x in take_scores]}
                        if take_scores else {}),
                     "hook_count": _chatterbox_hook_count(engine),
                     **_gpu_mem_stats_mb(),

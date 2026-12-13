@@ -21,6 +21,7 @@ on the CPU when torch is installed.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -196,3 +197,72 @@ def test_every_take_failing_is_a_failed_chunk():
     with pytest.raises(gca._ChunkFailed):
         gca._best_of_takes(_Engine(), "Hei.", "fi", None, 2,
                            judge=lambda w, sr: "", generate=generate)
+
+
+def test_a_run_with_one_failed_take_finishes(runner, monkeypatch, capsys):
+    # The failed take's score is None; the per-chunk stats must still write.
+    class _SecondTakeFails(_Engine):
+        def __init__(self):
+            super().__init__()
+            self.first_calls = 0
+
+        def generate(self, text, **kwargs):
+            if text == FIRST:
+                self.first_calls += 1
+                if self.first_calls in (2, 3):  # take 2 and its safe retry
+                    raise RuntimeError("engine failure")
+            return super().generate(text, **kwargs)
+
+    monkeypatch.setattr(gca, "_take_judge_available", lambda: True)
+    monkeypatch.setattr(gca, "_make_take_judge",
+                        lambda *a, **k: (lambda wav, sr: FIRST))
+
+    assert runner(_SecondTakeFails(), extra=("--takes", "2")) == 0
+
+    out = capsys.readouterr().out
+    assert "failed)" in out and "[skipped]" not in out
+    stats = [json.loads(ln) for ln in
+             (runner.out_root / ".chunk_stats.jsonl").read_text().splitlines()]
+    assert any(st.get("take_scores", [0])[-1] is None for st in stats)
+
+
+def test_silence_is_recorded_before_it_is_cached(runner, monkeypatch):
+    # If the run dies between the two steps, a recorded chunk with no file
+    # is harmless; a cached silence with no record would be kept for good.
+    order = []
+    real_record = gca._record_skipped_chunks
+    real_save = gca._save_chunk_wav
+    monkeypatch.setattr(gca, "_record_skipped_chunks",
+                        lambda *a: order.append("record") or real_record(*a))
+    monkeypatch.setattr(gca, "_save_chunk_wav",
+                        lambda p, w, sr: order.append(("save", w.shape[1]))
+                        or real_save(p, w, sr))
+
+    assert runner(_Engine(always_fail={"kappale kertoo"})) == 0
+
+    silence = ("save", gca.SKIPPED_CHUNK_SILENCE_MS)  # 1 frame per ms at sr=1000
+    assert order.index("record") < order.index(silence)
+
+
+def test_silence_that_cannot_be_deleted_stays_recorded(tmp_path, monkeypatch):
+    chunks = tmp_path / ".chunks"
+    chunks.mkdir()
+    record = tmp_path / gca.SKIPPED_CHUNKS_FILE
+    for key in ("gone", "locked", "fine"):
+        gca._chunk_cache_path(chunks, key).write_text("0.7")
+    gca._chunk_cache_path(chunks, "gone").unlink()
+    gca._record_skipped_chunks(record, [(1, 1, "a", "gone"), (1, 2, "b", "locked"),
+                                        (1, 3, "c", "fine")])
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        if "locked" in self.name:
+            raise PermissionError("in use")
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    removed, kept = gca._forget_skipped_chunks(record, chunks)
+
+    assert removed == 1
+    assert [k[3] for k in kept] == ["locked"]
+    assert [e["key"] for e in gca._read_skipped_keys(record)] == ["locked"]

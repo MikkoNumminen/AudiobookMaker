@@ -957,7 +957,7 @@ def test_skipped_chunk_line_names_where_and_what():
     # chunk and text under its success line.
     line = ("[skipped] chapter 1 chunk 156/658: synthesis failed twice "
             "(IndexError: max(): Expected reduction dim 1 to have non-zero "
-            "size.); left as 700 ms of silence — text: 'A.'")
+            "size.); left as a short silence — text: 'A.'")
     ev = ChatterboxLineParser().parse(line)
     assert ev.kind == "chunk_skipped"
     assert (ev.chapter_idx, ev.chunk_idx, ev.chunk_total) == (1, 156, 658)

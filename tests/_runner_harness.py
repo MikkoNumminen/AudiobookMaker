@@ -78,7 +78,7 @@ class _Engine:
 def make_runner(tmp_path, monkeypatch):
     """Return ``run(engine, name="book.txt")``: the real gca.main() over TEXT,
     read from a text file called *name*, with the engine and audio stubbed.
-    ``run.out`` is the --out folder; the runner files a run under
+    *extra* are more runner arguments. ``run.out`` is the --out folder; the runner files a run under
     ``run.out / <stem of name>``."""
     out = tmp_path / "out"
 
@@ -131,13 +131,13 @@ def make_runner(tmp_path, monkeypatch):
     monkeypatch.setattr(gca.signal, "signal", lambda *a: None)
     monkeypatch.setattr(gca, "_SHORT_TEXT_NOTED", set(), raising=False)
 
-    def run(engine, name="book.txt"):
+    def run(engine, name="book.txt", extra=()):
         text_file = tmp_path / name
         text_file.write_text(TEXT, encoding="utf-8")
         monkeypatch.setattr(gca, "_load_engine", lambda *a, **k: (engine, None))
         monkeypatch.setattr(sys, "argv", [
             "generate_chatterbox_audiobook.py", "--text-file", str(text_file),
-            "--out", str(out), "--language", "fi", "--device", "cpu",
+            "--out", str(out), "--language", "fi", "--device", "cpu", *extra,
         ])
         return gca.main()
 
