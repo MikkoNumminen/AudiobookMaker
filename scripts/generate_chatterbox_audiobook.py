@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.5"
+RUNNER_BUILD = "2026-12-13.6"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -2633,18 +2633,23 @@ def _record_skipped_chunks(path: Path, skipped) -> bool:
     leaves a half record. Returns False if it could not be written.
     """
     tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(json.dumps(
-            [{"chapter": c_pos, "chunk": c_num, "text": text, "key": key}
-             for c_pos, c_num, text, key in skipped],
-            ensure_ascii=False, indent=1,
-        ), encoding="utf-8")
-        os.replace(tmp, path)
-        return True
-    except OSError as exc:
-        print(f"[warn] could not record skipped chunks in {path}: {exc}",
-              flush=True)
-        return False
+    error = None
+    for attempt in range(5):
+        try:
+            tmp.write_text(json.dumps(
+                [{"chapter": c_pos, "chunk": c_num, "text": text, "key": key}
+                 for c_pos, c_num, text, key in skipped],
+                ensure_ascii=False, indent=1,
+            ), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            # On Windows a scanner or indexer can hold the file for a moment.
+            error = exc
+            time.sleep(0.1 * (attempt + 1))
+    print(f"[warn] could not record skipped chunks in {path}: {error}",
+          flush=True)
+    return False
 
 
 def _read_skipped_keys(path: Path) -> list:
@@ -3265,6 +3270,7 @@ def _run() -> int:
     # Starts with any silence from last time that could not be deleted, so
     # rewriting the record never drops it.
     skipped: list[tuple[int, int, str, str]] = list(still_silent)
+    unrecorded_silence: list[Path] = []
     consecutive_failures = 0
 
     def _skip_chunk(exc: Exception | None, *, why: str = "") -> None:
@@ -3289,9 +3295,13 @@ def _run() -> int:
         # record of a file that is not there (harmless), never silence that
         # a later run would take for a finished chunk.
         skipped.append((ci_pos, chi + 1, chunk_text, keys[chi]))
-        _record_skipped_chunks(skipped_path, skipped)
+        recorded = _record_skipped_chunks(skipped_path, skipped)
         _save_chunk_wav(cache_path,
                         _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS), engine.sr)
+        if not recorded:
+            # The chapter still needs a file to put together, but silence
+            # nobody recorded must not outlive it: removed after assembly.
+            unrecorded_silence.append(cache_path)
         total_done += 1
         # The stand-in is trimmed like any chunk when the chapter is put
         # together, so the book gets a short pause, not exactly this long.
@@ -3591,6 +3601,11 @@ def _run() -> int:
                     flush=True,
                 )
                 return 1
+            while unrecorded_silence:
+                try:
+                    unrecorded_silence.pop().unlink()
+                except OSError:
+                    pass
             for _part_path_written, _part_ms in written_parts:
                 print(
                     f"[chapter {ci_pos}/{len(plan)}] wrote "

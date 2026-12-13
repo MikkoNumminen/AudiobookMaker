@@ -266,3 +266,30 @@ def test_silence_that_cannot_be_deleted_stays_recorded(tmp_path, monkeypatch):
     assert removed == 1
     assert [k[3] for k in kept] == ["locked"]
     assert [e["key"] for e in gca._read_skipped_keys(record)] == ["locked"]
+
+
+def test_silence_that_could_not_be_recorded_does_not_outlive_its_chapter(
+        runner, monkeypatch, capsys):
+    # The record cannot be written (the folder is held by another program).
+    # The chapter is still put together, but the unrecorded silence is
+    # removed after that, so the next run makes the chunk again instead of
+    # keeping silence it cannot tell from speech.
+    monkeypatch.setattr(gca.time, "sleep", lambda s: None)
+
+    real_replace = gca.os.replace
+
+    def replace(src, dst):
+        if Path(dst).name == gca.SKIPPED_CHUNKS_FILE:
+            raise PermissionError("in use")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(gca.os, "replace", replace)
+    # A short heading: its 0.7 s of silence would pass the duration check.
+    assert runner(_Engine(always_fail={"B."})) == 0
+    assert runner.assembled[-1] == ["A.", FIRST, "B.", SECOND]
+    monkeypatch.setattr(gca.os, "replace", real_replace)
+    capsys.readouterr()
+
+    again = _Engine()
+    assert runner(again) == 0
+    assert [t for t, _on in again.calls] == ["B."]
