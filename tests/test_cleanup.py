@@ -490,3 +490,25 @@ class TestRemoveOldInstallKeepsConversionWork:
         ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
 
         assert ok and not d.exists()
+
+
+class TestDamagedUnicodeShortcutIsNotAVerdict:
+    """A broken UTF-16 copy must read as "unknown", never as an empty or cut
+    path whose absence would get a working shortcut deleted."""
+
+    def _lnk(self, tmp_path: Path, mutate) -> Path:
+        data = bytearray(_build_unicode_lnk(r"C:\Apps\AudiobookMaker\AudiobookMaker.exe"))
+        mutate(data, 0x4C)  # LinkInfo starts right after the 0x4C header
+        lnk = tmp_path / "AudiobookMaker.lnk"
+        lnk.write_bytes(bytes(data))
+        return lnk
+
+    def test_offset_past_the_end(self, tmp_path: Path) -> None:
+        def mutate(data, li):
+            data[li + 28:li + 32] = struct.pack("<I", 0xFFFF)
+        assert _read_shortcut_target(self._lnk(tmp_path, mutate)) is None
+
+    def test_no_terminator(self, tmp_path: Path) -> None:
+        def mutate(data, li):
+            del data[-4:]  # drop both terminators at the end of LinkInfo
+        assert _read_shortcut_target(self._lnk(tmp_path, mutate)) is None

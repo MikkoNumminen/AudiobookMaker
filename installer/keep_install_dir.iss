@@ -262,8 +262,12 @@ begin
 end;
 
 // Call from CurStepChanged(ssPostInstall). The old .bat relaunches the app
-// from the garbled path, which now does not exist (cmd.exe only prints an
-// error to its hidden console), so start it from where it really is.
+// from the garbled path, where no app is left, so start it from where it
+// really is. That relaunch is not silent: cmd's START falls back to the shell
+// for a missing file, and the shell shows a one-time "Windows cannot find"
+// box. Leaving the stale app there instead would be worse: it would start
+// next to this one (the single-instance check asks the person whether to open
+// a second window) and keep the loop alive. See docs/FINDINGS.md F-016.
 procedure KeepDirStartApp();
 var
   ResultCode: Integer;

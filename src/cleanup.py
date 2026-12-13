@@ -248,8 +248,11 @@ def _read_shortcut_target(lnk_path: Path) -> Optional[str]:
                 _read_wstr(link_info, unicode_suffix_offset)
                 if unicode_suffix_offset else ""
             )
-            if base is not None and suffix is not None:
-                return base + suffix
+            # A damaged UTF-16 copy means the target cannot be told, and an
+            # unknown target must never make the shortcut look broken.
+            if base is None or suffix is None or not base + suffix:
+                return None
+            return base + suffix
 
     # Read null-terminated ANSI strings
     def _read_cstr(buf: bytes, off: int) -> str:
@@ -273,10 +276,15 @@ def _read_shortcut_target(lnk_path: Path) -> Optional[str]:
 
 
 def _read_wstr(buf: bytes, off: int) -> Optional[str]:
-    """Null-terminated UTF-16LE string at *off*, or None if it is malformed."""
+    """Null-terminated UTF-16LE string at *off*, or None if it is malformed
+    (offset outside the buffer, or no terminator before the end)."""
+    if off <= 0 or off >= len(buf):
+        return None
     end = off
     while end + 1 < len(buf) and buf[end:end + 2] != b"\x00\x00":
         end += 2
+    if end + 1 >= len(buf):
+        return None
     try:
         return buf[off:end].decode("utf-16-le")
     except UnicodeDecodeError:

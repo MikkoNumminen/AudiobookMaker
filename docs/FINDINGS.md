@@ -46,6 +46,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-013 | open | cleanup | Removing an old install runs its uninstaller, which shares the current install's AppId |
 | F-014 | open | fast decode | One input-caused error turns fast decode off for the rest of the run |
 | F-015 | open | output | Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up |
+| F-016 | open | update | The update that heals a garbled install folder shows one "Windows cannot find" box |
+| F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
 
 ## Entries
 
@@ -259,3 +261,37 @@ Status values: `open`, `fixed`, `dropped`.
 - **Fix idea:** an explicit, user-confirmed "remove old conversion caches"
   action, or deleting a `tmp*` folder only once every chunk in it has been
   adopted and its MP3s exist elsewhere.
+
+### F-016: The update that heals a garbled install folder shows one "Windows cannot find" box
+
+- **Status:** open.
+- **Found:** 2026-12-13, in review of the garbled-folder heal.
+- **What:** the relaunch `.bat` of updaters up to 3.24.0 ends with
+  `start "" "<garbled folder>\AudiobookMaker.exe"`. `installer/keep_install_dir.iss`
+  installs into the real folder instead and starts the app from there, so
+  nothing is left at the garbled path (check 1: the folder never existed;
+  check 2: the twin's program files were just retired). cmd's START hands a
+  missing file to the shell, which shows a modal "Windows cannot find" box.
+  Checked on Windows 11: a hidden `cmd /c start "" "<missing>.exe"` stays
+  blocked on it. It happens once, on the update that heals; the app is
+  already running from the right folder.
+- **Why not avoided:** keeping the stale app at the garbled path makes the
+  `.bat` start it next to the healed one; the single-instance check then asks
+  whether to open a second window, and a "yes" restarts the loop.
+- **Fix idea:** none that does not need a file at the garbled path. A small
+  signed stub that only starts the real copy would do it.
+
+### F-017: After the heal, a fresh Convert does not find caches left in the garbled folder
+
+- **Status:** open.
+- **Found:** 2026-12-13.
+- **What:** a frozen install's default output folder is its install folder.
+  Conversions made while an install was caught in the garbled-folder loop
+  wrote their MP3s and chunk caches into the garbled twin. After the heal
+  the default output folder is the real folder, and the runner only adopts
+  chunks from `tmp*` folders next to its own output folder. Continue still
+  works, because the saved job keeps its own output folder. A fresh Convert
+  of the same document starts over, and nothing in the app points at the
+  MP3s in the twin.
+- **Fix idea:** a one-time note in the app after the heal that names the
+  old folder, or an explicit "find earlier conversions" action.
