@@ -240,6 +240,20 @@ class TestEventsFromAFinishedRunAreDropped:
         assert all(ev.origin is runner for ev in got)
 
 
+    def test_relay_crash_event_carries_its_runner(self, app):
+        class _Broken:
+            finished = False
+
+            def poll_event(self, timeout=0.0):
+                raise RuntimeError("pipe gone")
+
+        runner = _Broken()
+        app._chatterbox_runner = runner
+        app._relay_chatterbox_events()
+        ev = app._event_queue.get_nowait()
+        assert ev.kind == "error" and ev.origin is runner
+
+
 class TestResumeSaysWhetherAnythingWasReused:
     def test_nothing_reused_is_said_plainly(self, app):
         app._resuming = True

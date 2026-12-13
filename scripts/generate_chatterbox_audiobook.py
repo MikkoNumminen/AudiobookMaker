@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.2"
+RUNNER_BUILD = "2026-12-13.3"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -1836,10 +1836,8 @@ def _run_median_sweep(
             )
             continue
 
-        import torchaudio as ta  # only needed once there is a take to keep
-
         cache_path = _chunk_cache_path(chunks_dir, keys[chi])
-        ta.save(str(cache_path), best_wav, engine.sr)
+        _save_chunk_wav(cache_path, best_wav, engine.sr)
         replaced += 1
         print(
             f"[sweep] ch{pos:02d} chunk{chi:04d}: {secs:.2f}s -> "
@@ -2512,6 +2510,23 @@ def _discard_orphaned_chunks(chunks_dir: Path, live_keys) -> int:
             except OSError:
                 pass
     return removed
+
+
+def _save_chunk_wav(path: Path, wav, sr: int) -> None:
+    """Write a chunk's audio to the cache as a new file.
+
+    A cached chunk may be a hard link into an earlier run's folder (see
+    _adopt_chunks_from_temp_named_runs). Saving over it in place would write
+    through the link and change that folder too, so the old name is removed
+    first and the audio lands in a file of its own.
+    """
+    import torchaudio as ta
+
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    ta.save(str(path), wav, sr)
 
 
 # Output folders made by app versions that handed the runner a randomly named
@@ -3241,10 +3256,8 @@ def _run() -> int:
             # One line: the GUI reads this line back by pattern.
             why = "synthesis failed twice (" + " ".join(str(exc).split()) + ")"
 
-        import torchaudio as ta
-
-        ta.save(str(cache_path), _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS),
-                engine.sr)
+        _save_chunk_wav(cache_path,
+                        _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS), engine.sr)
         skipped.append((ci_pos, chi + 1, chunk_text, keys[chi]))
         _record_skipped_chunks(skipped_path, skipped)
         total_done += 1
@@ -3436,8 +3449,7 @@ def _run() -> int:
                     **_gpu_mem_stats_mb(),
                 })
 
-                import torchaudio as ta
-                ta.save(str(cache_path), wav, engine.sr)
+                _save_chunk_wav(cache_path, wav, engine.sr)
 
                 # ETA/RTF reporting based on THIS session's synthesis only
                 # (cached chunks aren't timed).

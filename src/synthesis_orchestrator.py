@@ -477,15 +477,44 @@ class ChatterboxPlan:
         the runner down.
         """
         while self.cleanup_files:
-            path = self.cleanup_files.pop()
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            _remove_temp_file(self.cleanup_files.pop())
 
 
-def stable_text_path(source_path: str, text: str) -> Path:
-    """Where to put the text extracted from *source_path* for the runner.
+_RUN_TEXT_ROOT = "audiobookmaker-text"
+
+
+def _write_run_text(name: str, text: str) -> str:
+    """Write *text* to ``<temp>/audiobookmaker-text/<fresh folder>/<name>``.
+
+    The runner only uses the file's stem, so *name* carries the identity
+    (and with it the cache folder). The folder around it is new for every
+    run, so one run's cleanup can never delete the file another run of the
+    same document is about to read.
+    """
+    root = Path(tempfile.gettempdir()) / _RUN_TEXT_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix="run_", dir=root)) / name
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def _remove_temp_file(path: str) -> None:
+    """Delete a temp file the build made, and the per-run folder around it
+    if _write_run_text made one. Errors are ignored."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    parent = Path(path).parent
+    if parent.parent.name == _RUN_TEXT_ROOT:
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
+
+
+def stable_text_name(source_path: str, text: str) -> str:
+    """File name for the text extracted from *source_path* for the runner.
 
     The runner names its output folder, and with it the chunk cache, after
     this file's stem. A random tempfile name (``tmpk3j9x2ab.txt``) gave every
@@ -498,7 +527,8 @@ def stable_text_path(source_path: str, text: str) -> Path:
     not. Settings need not be in the name: the runner keys every cached chunk
     by its text, language and voice, so other settings never reuse the wrong
     audio. The folder is a subfolder of the output folder the user chose, so
-    that is part of the identity too.
+    that is part of the identity too. See _write_run_text for where the file
+    goes.
     """
     import hashlib
     import re
@@ -506,7 +536,7 @@ def stable_text_path(source_path: str, text: str) -> Path:
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     stem = re.sub(r"[^\w\- ]+", "_", Path(source_path).stem, flags=re.UNICODE)
     stem = re.sub(r"\s+", " ", stem).strip(" ._")[:40].rstrip(" ._") or "document"
-    return Path(tempfile.gettempdir()) / "audiobookmaker-text" / f"{stem}_{digest}.txt"
+    return f"{stem}_{digest}.txt"
 
 
 def build_chatterbox_runner(
@@ -581,9 +611,10 @@ def build_chatterbox_runner(
                     book = parse_docx(request.pdf_path)
                 except Exception as exc:
                     raise ChatterboxBuildError("docx_parse_failed") from exc
-                text_path = str(stable_text_path(request.pdf_path, book.full_text))
-                Path(text_path).parent.mkdir(parents=True, exist_ok=True)
-                Path(text_path).write_text(book.full_text, encoding="utf-8")
+                text_path = _write_run_text(
+                    stable_text_name(request.pdf_path, book.full_text),
+                    book.full_text,
+                )
                 tmp_files.append(text_path)
                 docx_source = request.pdf_path
             elif ext == ".txt":
@@ -604,8 +635,7 @@ def build_chatterbox_runner(
             import hashlib
 
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
-            text_path = str(Path(tempfile.gettempdir()) / f"abm_text_{digest}.txt")
-            Path(text_path).write_text(content, encoding="utf-8")
+            text_path = _write_run_text(f"abm_text_{digest}.txt", content)
             tmp_files.append(text_path)
 
         python_exe = resolve_chatterbox_python()
@@ -644,10 +674,7 @@ def build_chatterbox_runner(
         # from mkdir, etc.) must not leak tempfiles — the caller never
         # receives a ChatterboxPlan so no one else will clean them up.
         for path in tmp_files:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            _remove_temp_file(path)
         raise
 
     input_label = pdf_path or epub_path or docx_source or text_path or "text"

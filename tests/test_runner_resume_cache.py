@@ -105,3 +105,23 @@ def test_adopted_chunk_texts_match_the_new_plan(runner, capsys):
     assert runner(_Engine(), name="report_0a1b2c3d4e5f.txt") == 0
     assert runner.assembled[-1] == ["A.", FIRST, "B.", SECOND]
     assert gca._TEMP_RUN_DIR_RE.match("tmpzzzz9999")
+
+
+def test_rewriting_an_adopted_chunk_leaves_the_old_folder_alone(runner, capsys):
+    # Adopted chunks are hard links. A chunk that turns out unhealthy is
+    # rendered again; saving it in place would write through the link into
+    # the old folder.
+    with pytest.raises(KeyboardInterrupt):
+        runner(_DiesAfter(2), name="tmpk3j9x2ab.txt")
+    old = runner.out / "tmpk3j9x2ab" / ".chunks"
+    for f in old.glob("chunk_*.wav"):
+        f.write_text("99.0", encoding="ascii")  # far too long: unhealthy
+    capsys.readouterr()
+
+    resumed = _Engine()
+    assert runner(resumed, name="report_0a1b2c3d4e5f.txt") == 0
+
+    assert len(resumed.calls) == 4  # both adopted chunks were rendered again
+    assert all(f.read_text(encoding="ascii") == "99.0" for f in old.glob("chunk_*.wav"))
+    new = runner.out / "report_0a1b2c3d4e5f" / ".chunks"
+    assert all(f.read_text(encoding="ascii") != "99.0" for f in new.glob("chunk_*.wav"))

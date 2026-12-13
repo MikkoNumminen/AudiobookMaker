@@ -336,7 +336,8 @@ class SynthMixin(_Base):
             logger.exception("Chatterbox relay thread crashed")
             try:
                 self._event_queue.put(
-                    ProgressEvent(kind="error", raw_line=f"relay: {exc}")
+                    ProgressEvent(kind="error", raw_line=f"relay: {exc}",
+                                  origin=runner)
                 )
             except Exception:
                 # Queue put should not raise for an unbounded Queue, but

@@ -4154,6 +4154,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Read back when the runner reports how many chunks it found.
         self._resuming = True
         self._on_convert_click()
+        if not self._synth_running:
+            # Convert stopped before starting a run (a missing file, a
+            # setting to fix): a later plain Convert is not a Continue.
+            self._resuming = False
 
     def _auto_retry_or_offer_continue(self) -> bool:
         """Silently resume once; afterwards leave it to the user.
