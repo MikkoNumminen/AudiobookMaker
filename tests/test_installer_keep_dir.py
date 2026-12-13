@@ -279,5 +279,6 @@ def test_a_garbled_name_that_is_a_link_to_the_real_folder_is_not_retired(
         assert (real / "probe.bat").is_file(), "the fresh install was deleted"
         assert (real / "unins000.exe").is_file()
         assert _recorded_dir() == str(real)
+        assert not list(real.glob("keep_install_dir_*.probe")), "probe left behind"
     finally:
         os.rmdir(twin)  # removes the junction only

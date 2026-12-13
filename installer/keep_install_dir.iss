@@ -256,8 +256,17 @@ begin
   // The twin's name differs from {app}, but it could still be the same
   // folder (a junction or link someone made to get out of the loop). Then
   // deleting "its" program files would delete the ones just installed. A
-  // file written in {app} that shows up in the twin settles it.
-  Probe := 'keep_install_dir.probe';
+  // file written in {app} that shows up in the twin settles it. Its name is
+  // new each time, and an existing file is never written over.
+  Probe := 'keep_install_dir_' +
+           GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.probe';
+  // Two steps on purpose: whether Pascal Script short-circuits "or" is not
+  // something to bet a user's file on.
+  if FileExists(ExpandConstant('{app}\') + Probe) then
+  begin
+    Log('A file named like the folder probe exists; leaving the garbled copy alone');
+    exit;
+  end;
   if not SaveStringToFile(ExpandConstant('{app}\') + Probe, 'probe', False) then
   begin
     Log('Could not write the folder probe; leaving the garbled copy alone');
