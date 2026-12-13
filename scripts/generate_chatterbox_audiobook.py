@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.1"
+RUNNER_BUILD = "2026-12-13.2"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -1498,6 +1498,12 @@ def _analyzer_text_tokens(engine, text: str, language: str):
 _SHORT_TEXT_NOTED: set = set()
 
 
+def _too_short_for_analyzer(engine, text: str, language: str) -> bool:
+    """True for text the runner renders with the alignment check off."""
+    n = _analyzer_text_tokens(engine, text, language)
+    return n is not None and n < ANALYZER_MIN_TEXT_TOKENS
+
+
 def _generate_chunk(engine, text: str, language: str, ref_wav_path,
                     *, alignment_check: bool = True):
     """One generation with the project's fixed sampling settings.
@@ -1658,18 +1664,27 @@ def _best_of_takes(engine, text: str, language: str, ref_wav_path,
 
     generate = generate or _generate_chunk
     rendered = []
+    scores: list = [None] * takes  # None: that take failed
     total_dt = 0.0
+    failure = None
     for i in range(takes):
-        wav, audio_s, dt = generate(engine, text, language, ref_wav_path)
+        try:
+            wav, audio_s, dt = generate(engine, text, language, ref_wav_path)
+        except _ChunkFailed as exc:
+            # One failed take does not throw away the ones that worked.
+            failure = exc
+            continue
         total_dt += dt
         # The chunk text is normalized (numbers spelled out) while the
         # recogniser often writes digits; normalize what it heard the same way.
         heard = normalize_text(judge(wav, engine.sr), language)
         score = similarity(text, heard)
+        scores[i] = score
         rendered.append((score, -_ratio_badness(audio_s, len(text)), -i,
                          wav, audio_s, dt))
+    if not rendered:
+        raise failure
     best = max(rendered, key=lambda r: r[:3])
-    scores = [r[0] for r in rendered]
     return best[3], best[4], total_dt, best[5], scores, -best[2]
 
 
@@ -3208,15 +3223,24 @@ def _run() -> int:
     skipped: list[tuple[int, int, str, str]] = []
     consecutive_failures = 0
 
-    def _skip_chunk(exc: Exception) -> None:
-        """Put silence where the current chunk failed, and say which one."""
+    def _skip_chunk(exc: Exception | None, *, why: str = "") -> None:
+        """Put silence where the current chunk failed, and say which one.
+
+        *exc* is the error of a chunk that could not be synthesized; those
+        count toward the stop after several in a row. Without one, *why*
+        says what was wrong with audio that was made but is unusable.
+        """
         nonlocal consecutive_failures, total_done
-        consecutive_failures += 1
-        if consecutive_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES:
-            print(f"[error] {consecutive_failures} chunks in a row could not "
-                  f"be synthesized ({exc}); stopping. Finished parts are "
-                  f"kept.", flush=True)
-            raise exc
+        if exc is not None:
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_CHUNK_FAILURES:
+                print(f"[error] {consecutive_failures} chunks in a row could "
+                      f"not be synthesized ({exc}); stopping. Finished parts "
+                      f"are kept.", flush=True)
+                raise exc
+            # One line: the GUI reads this line back by pattern.
+            why = "synthesis failed twice (" + " ".join(str(exc).split()) + ")"
+
         import torchaudio as ta
 
         ta.save(str(cache_path), _silence_wav(engine, SKIPPED_CHUNK_SILENCE_MS),
@@ -3225,9 +3249,8 @@ def _run() -> int:
         _record_skipped_chunks(skipped_path, skipped)
         total_done += 1
         print(f"[skipped] chapter {ci_pos} chunk {chi + 1}/{len(chunks)}: "
-              f"synthesis failed twice ({exc}); left as "
-              f"{SKIPPED_CHUNK_SILENCE_MS} ms of silence — text: "
-              f"{chunk_text[:80]!r}", flush=True)
+              f"{why}; left as {SKIPPED_CHUNK_SILENCE_MS} ms of silence — "
+              f"text: {chunk_text[:80]!r}", flush=True)
 
     try:
         for ci_pos, (pos, ch, chunks, headings, keys) in enumerate(plan, start=1):
@@ -3270,7 +3293,8 @@ def _run() -> int:
                     print(
                         f"[takes] ch{pos:02d} chunk{chi:04d}: kept take "
                         f"{kept + 1}/{takes} (match "
-                        + ", ".join(f"{s:.2f}" for s in take_scores) + ")",
+                        + ", ".join("failed" if s is None else f"{s:.2f}"
+                                    for s in take_scores) + ")",
                         flush=True,
                     )
                     if take_scores[kept] < TAKES_LOW_MATCH:
@@ -3344,6 +3368,15 @@ def _run() -> int:
                     ratio = best_audio_s / chunk_chars
                     kind = ("truncated" if ratio < MIN_AUDIO_S_PER_CHAR
                             else "rambling")
+                    if kind == "rambling" and _too_short_for_analyzer(
+                            engine, chunk_text, args.language):
+                        # Rendered with the alignment check off (see
+                        # _generate_chunk), so nothing made the model stop:
+                        # every take ran on. Silence beats seconds of babble.
+                        _skip_chunk(None, why=(
+                            f"still rambling after {MIN_AUDIO_MAX_RETRIES} "
+                            f"retries ({best_audio_s:.1f} s of audio)"))
+                        continue
                     print(
                         f"[warn] ch{pos:02d} chunk{chi:04d} STILL {kind} "
                         f"after {MIN_AUDIO_MAX_RETRIES} retries "

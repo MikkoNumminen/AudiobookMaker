@@ -120,3 +120,79 @@ def test_the_library_error_reproduced_on_cpu():
     with pytest.raises(IndexError, match="Expected reduction dim 1"):
         repetition_check(gca.ANALYZER_MIN_TEXT_TOKENS - 1)
     assert not repetition_check(gca.ANALYZER_MIN_TEXT_TOKENS)
+
+
+def _skipped_events(out):
+    from src.launcher_bridge import ChatterboxLineParser
+
+    parser = ChatterboxLineParser()
+    lines = [ln for ln in out.splitlines() if ln.startswith("[skipped]")]
+    return lines, [parser.parse(ln) for ln in lines]
+
+
+class _ShortTextRambles(_Engine):
+    """With the alignment check off nothing makes the model stop: every take
+    of a short heading runs on for twenty seconds."""
+
+    def generate(self, text, **kwargs):
+        wav = super().generate(text, **kwargs)
+        if not self.t3.hp.is_multilingual:
+            return type(wav)(self.sr * 20)
+        return wav
+
+
+def test_a_short_chunk_that_keeps_rambling_becomes_silence(runner, capsys):
+    engine = _ShortTextRambles()
+
+    assert runner(engine) == 0
+
+    out = capsys.readouterr().out
+    lines, events = _skipped_events(out)
+    assert len(lines) == 2 and all("still rambling" in ln for ln in lines)
+    assert [e.kind for e in events] == ["chunk_skipped"] * 2
+    assert [e.text for e in events] == ["'A.'", "'B.'"]
+    # Babble does not count as an engine failure in a row.
+    assert "[done]" in out
+    record = json.loads((runner.out_root / gca.SKIPPED_CHUNKS_FILE).read_text())
+    assert len(record) == 2
+
+
+def test_a_multi_line_error_still_gives_one_parsable_skip_line(runner, capsys):
+    class _MultiLine(_Engine):
+        def generate(self, text, **kwargs):
+            if text == FIRST:
+                raise RuntimeError("first line\nsecond line")
+            return super().generate(text, **kwargs)
+
+    assert runner(_MultiLine()) == 0
+
+    lines, events = _skipped_events(capsys.readouterr().out)
+    assert len(lines) == 1 and "first line second line" in lines[0]
+    assert events[0].kind == "chunk_skipped" and events[0].chunk_idx == 2
+
+
+def test_one_failed_take_keeps_the_takes_that_worked():
+    calls = []
+
+    def generate(engine, text, language, ref):
+        calls.append(text)
+        if len(calls) == 2:
+            raise gca._ChunkFailed("take two failed")
+        return _Engine().generate(text), 1.0, 0.1
+
+    engine = _Engine()
+    wav, _secs, _all, _kept, scores, kept = gca._best_of_takes(
+        engine, FIRST, "fi", None, 3,
+        judge=lambda w, sr: FIRST, generate=generate)
+
+    assert scores[1] is None and scores[0] is not None and scores[2] is not None
+    assert kept in (0, 2)
+
+
+def test_every_take_failing_is_a_failed_chunk():
+    def generate(engine, text, language, ref):
+        raise gca._ChunkFailed("no")
+
+    with pytest.raises(gca._ChunkFailed):
+        gca._best_of_takes(_Engine(), "Hei.", "fi", None, 2,
+                           judge=lambda w, sr: "", generate=generate)

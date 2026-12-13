@@ -971,4 +971,6 @@ def test_runner_skip_line_matches_the_parser():
     runner = (REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py").read_text(
         encoding="utf-8")
     assert 'f"[skipped] chapter {ci_pos} chunk {chi + 1}/{len(chunks)}: "' in runner
-    assert re.search(r'text: "\s*f"\{chunk_text\[:80\]!r\}"', runner)
+    assert re.search(r'text: \{chunk_text\[:80\]!r\}"', runner)
+    # The real runner's output is fed through the parser in
+    # tests/test_runner_short_chunks.py (_skipped_events).
