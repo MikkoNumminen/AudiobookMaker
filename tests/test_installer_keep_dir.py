@@ -150,12 +150,15 @@ def test_the_old_updater_script_end_to_end(setup_exe, clean_install, tmp_path):
             '"%INSTALLER%" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES /DIR="%APPDIR%"\r\n'
         ).encode("utf-8")
     )
-    subprocess.run(
+    done = subprocess.run(
         ["cmd.exe", "/c", str(bat)], timeout=120,
         creationflags=subprocess.CREATE_NO_WINDOW,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
+    # The .bat ends with the installer, so this is the installer's exit code:
+    # without it, a second install that never ran would pass every check below.
+    assert done.returncode == 0, f"installer exit code {done.returncode}"
     assert not Path(_garbled(real)).exists(), "installed into the garbled folder"
     assert _recorded_dir() == str(real)
     assert (real / "probe.bat").is_file()
@@ -254,3 +257,27 @@ def test_a_garbled_looking_folder_without_an_app_behind_it_is_left_alone(
     assert (twin / "probe.bat").is_file()
     assert _recorded_dir() == str(twin)
     assert not (real / "probe.bat").exists()
+
+
+def test_a_garbled_name_that_is_a_link_to_the_real_folder_is_not_retired(
+    setup_exe, clean_install, tmp_path
+):
+    # Someone made the garbled folder a junction to the real one to get out
+    # of the loop. Both names hold the app, but they are one folder: retiring
+    # "the twin" would delete the install that was just made.
+    real = tmp_path / "Öljyvärit" / "KeepDirTest"
+    _install(setup_exe, str(real), tmp_path / "first.log")
+    twin = Path(_garbled(real))
+    twin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(twin), str(real)],
+                   check=True, timeout=30, stdout=subprocess.DEVNULL)
+    try:
+        assert (twin / "probe.bat").is_file()
+
+        _install(setup_exe, str(twin), tmp_path / "update.log")
+
+        assert (real / "probe.bat").is_file(), "the fresh install was deleted"
+        assert (real / "unins000.exe").is_file()
+        assert _recorded_dir() == str(real)
+    finally:
+        os.rmdir(twin)  # removes the junction only

@@ -247,11 +247,29 @@ end;
 // person's audiobooks and conversion caches in that folder stay.
 procedure KeepDirRetireTwin();
 var
-  Twin: String;
+  Twin, Probe: String;
+  SameFolder: Boolean;
 begin
   if KeepDirTwin = '' then
     exit;
   Twin := AddBackslash(KeepDirTwin);
+  // The twin's name differs from {app}, but it could still be the same
+  // folder (a junction or link someone made to get out of the loop). Then
+  // deleting "its" program files would delete the ones just installed. A
+  // file written in {app} that shows up in the twin settles it.
+  Probe := 'keep_install_dir.probe';
+  if not SaveStringToFile(ExpandConstant('{app}\') + Probe, 'probe', False) then
+  begin
+    Log('Could not write the folder probe; leaving the garbled copy alone');
+    exit;
+  end;
+  SameFolder := FileExists(Twin + Probe);
+  DeleteFile(ExpandConstant('{app}\') + Probe);
+  if SameFolder then
+  begin
+    Log('The garbled folder is the install folder itself; leaving it alone');
+    exit;
+  end;
   if not DeleteFile(Twin + '{#AppExeName}') then
     Log('Could not delete the garbled copy''s app: ' + Twin + '{#AppExeName}');
   DelTree(Twin + '_internal', True, True, True);
