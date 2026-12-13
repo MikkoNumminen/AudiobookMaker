@@ -1,8 +1,8 @@
 """The installer undoes the garbled /DIR that the 3.24.0-and-older updater passes.
 
 Those updaters wrote the install folder into their relaunch .bat as UTF-8,
-and cmd.exe read it in the OEM codepage, so an app under "Äänikirjat" was
-updated into "├ä├ñnikirjat". They keep doing it on the way to a fixed version,
+and cmd.exe read it in the OEM codepage, so an app under "Öljyvärit" was
+updated into "├ûljyv├ñrit". They keep doing it on the way to a fixed version,
 because the .bat comes from the version being replaced. Only the installer is
 new code, so installer/keep_install_dir.iss recognises the garbled folder and
 installs into the real one.
@@ -121,12 +121,12 @@ def _garbled(path: Path) -> str:
 
 
 def test_garbled_dir_installs_into_the_previous_folder(setup_exe, clean_install, tmp_path):
-    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    real = tmp_path / "Öljyvärit" / "KeepDirTest"
     _install(setup_exe, str(real), tmp_path / "first.log")
     assert (real / "probe.bat").is_file()
 
     garbled = _garbled(real)
-    assert "├ä├ñnikirjat" in garbled
+    assert "├ûljyv├ñrit" in garbled
     _install(setup_exe, garbled, tmp_path / "update.log")
 
     assert not Path(garbled).exists(), "installed into the garbled folder"
@@ -138,7 +138,7 @@ def test_garbled_dir_installs_into_the_previous_folder(setup_exe, clean_install,
 def test_the_old_updater_script_end_to_end(setup_exe, clean_install, tmp_path):
     # The real field path: an old-style UTF-8 .bat run by a hidden cmd.exe,
     # which starts in the OEM codepage.
-    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    real = tmp_path / "Öljyvärit" / "KeepDirTest"
     _install(setup_exe, str(real), tmp_path / "first.log")
 
     bat = tmp_path / "old_relaunch.bat"
@@ -162,9 +162,9 @@ def test_the_old_updater_script_end_to_end(setup_exe, clean_install, tmp_path):
 
 
 def test_an_already_garbled_install_is_not_garbled_further(setup_exe, clean_install, tmp_path):
-    # A tester's app already sits in "├ä├ñnikirjat" after one bad update. The
+    # A tester's app already sits in "├ûljyv├ñrit" after one bad update. The
     # next old-updater run garbles that name again; the app must stay put.
-    already = Path(_garbled(tmp_path / "Äänikirjat")) / "KeepDirTest"
+    already = Path(_garbled(tmp_path / "Öljyvärit")) / "KeepDirTest"
     _install(setup_exe, str(already), tmp_path / "first.log")
 
     twice = _garbled(already)
@@ -189,7 +189,7 @@ def test_a_rename_to_another_non_ascii_name_is_left_alone(setup_exe, clean_insta
 def test_a_real_choice_of_folder_is_left_alone(setup_exe, clean_install, tmp_path):
     # A different ASCII folder is not a garbled copy: install exactly there,
     # and do not start anything (the normal updater .bat does that).
-    first = tmp_path / "Äänikirjat" / "KeepDirTest"
+    first = tmp_path / "Öljyvärit" / "KeepDirTest"
     _install(setup_exe, str(first), tmp_path / "first.log")
 
     moved = tmp_path / "Elsewhere" / "KeepDirTest"
@@ -202,7 +202,7 @@ def test_a_real_choice_of_folder_is_left_alone(setup_exe, clean_install, tmp_pat
 
 def test_updating_in_place_starts_nothing(setup_exe, clean_install, tmp_path):
     # The normal update: /DIR is the folder the app is already in.
-    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    real = tmp_path / "Öljyvärit" / "KeepDirTest"
     _install(setup_exe, str(real), tmp_path / "first.log")
     _install(setup_exe, str(real), tmp_path / "update.log")
 
@@ -216,7 +216,7 @@ def test_an_existing_garbled_twin_hands_the_update_back(setup_exe, clean_install
     # on record. The person keeps starting the stale copy in the real folder,
     # whose updater passes the garbled folder again. Check 1 cannot fire (the
     # garbled folder exists), so the exact read-back has to.
-    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    real = tmp_path / "Öljyvärit" / "KeepDirTest"
     twin = Path(_garbled(real))
     _install(setup_exe, str(twin), tmp_path / "twin.log")
     assert _recorded_dir() == str(twin)
@@ -246,7 +246,7 @@ def test_a_garbled_looking_folder_without_an_app_behind_it_is_left_alone(
 ):
     # Reading the name back gives a real folder, but no app lives there: the
     # person chose this folder, so install exactly where asked.
-    real = tmp_path / "Äänikirjat" / "KeepDirTest"
+    real = tmp_path / "Öljyvärit" / "KeepDirTest"
     real.mkdir(parents=True)
     twin = Path(_garbled(real))
     _install(setup_exe, str(twin), tmp_path / "first.log")

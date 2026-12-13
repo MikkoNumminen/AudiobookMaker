@@ -256,9 +256,9 @@ def _build_unicode_lnk(target_path: str) -> bytes:
     return bytes(header) + bytes(li)
 
 
-# The folder an old updater garbled "Äänikirjat" into. Its box-drawing
+# What an old updater made of a folder named "Öljyvärit" (a made-up name). Its box-drawing
 # letters have no spelling in the ANSI codepage.
-GARBLED_DIR = "\u251c\u00e4\u251c\u00f1nikirjat"
+GARBLED_DIR = "\u251c\u00fbljyv\u251c\u00f1rit"
 
 
 class TestShortcutToGarbledFolder:
@@ -311,7 +311,7 @@ class TestShortcutToGarbledFolder:
         shortcut_dir = tmp_path / "shortcuts"
         shortcut_dir.mkdir()
         lnk = shortcut_dir / "AudiobookMaker.lnk"
-        lnk.write_bytes(_build_minimal_lnk(str(target).replace(GARBLED_DIR, "?\u00e4?\u00f1nikirjat")))
+        lnk.write_bytes(_build_minimal_lnk(str(target).replace(GARBLED_DIR, "?\u00fbljyv?\u00f1rit")))
 
         assert _read_shortcut_target(lnk) is None
         with patch("src.cleanup._candidate_shortcut_dirs", autospec=True,
