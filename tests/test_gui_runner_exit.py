@@ -174,3 +174,22 @@ class TestResumeVisibility:
             ProgressEvent(kind="setup_cached", total_done=10, total_chunks=100)
         )
         assert _drain(app) != []
+
+
+class TestSkippedChunksAreNamedAtTheEnd:
+    def test_done_lists_the_chunks_that_became_silence(self, app):
+        app._skipped_chunks = []
+        app._event_queue.put(ProgressEvent(
+            kind="chunk_skipped", chapter_idx=1, chunk_idx=156,
+            chunk_total=658, text="'A.'", raw_line="[skipped] ...",
+        ))
+        app._event_queue.put(ProgressEvent(kind="done", total_done=658,
+                                           total_chunks=658))
+        warnings: list[str] = []
+        with patch.object(app, "_append_log_warning", side_effect=warnings.append), \
+                patch.object(app, "_finalize_chatterbox_output_if_needed"), \
+                patch.object(app, "_record_job_finished"):
+            _drain(app)
+
+        assert any("156/658" in w and "'A.'" in w for w in warnings)
+        assert app._skipped_chunks == []

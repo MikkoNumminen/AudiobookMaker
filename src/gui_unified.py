@@ -264,6 +264,8 @@ _STRINGS = {
         ),
         "cancelling": "Peruuta\u2026",
         "done": "Valmis!",
+        "skipped_chunks_summary": "{n} kohtaa ei saatu luettua, ja ne ovat kirjassa lyhyenä hiljaisuutena. Saman tiedoston muuntaminen uudelleen yrittää vain niitä:",
+        "skipped_chunk_item": "  luku {chapter}, osa {chunk}/{total}: {text}",
         "error": "Virhe",
         "no_pdf": "Valitse ensin kirjatiedosto (PDF, EPUB, DOCX tai TXT).",
         "no_text": "Kirjoita tai liitä ensin teksti.",
@@ -416,6 +418,8 @@ _STRINGS = {
         ),
         "cancelling": "Cancelling\u2026",
         "done": "Done!",
+        "skipped_chunks_summary": "{n} passage(s) could not be read and are a short silence in the book. Converting the same file again retries only those:",
+        "skipped_chunk_item": "  chapter {chapter}, part {chunk}/{total}: {text}",
         "error": "Error",
         "no_pdf": "Please select a book file first (PDF, EPUB, DOCX, or TXT).",
         "no_text": "Please enter or paste text first.",
@@ -626,6 +630,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # newest result without having to remember which button produced it.
         self._last_playable_path: Optional[str] = None
         self._event_queue: "queue.Queue[ProgressEvent]" = queue.Queue()
+        # ProgressEvents of chunks the current Chatterbox run gave up on.
+        self._skipped_chunks: list = []
         self._log_visible = True
         self._pending_update: Optional[UpdateInfo] = None
         # True if the user explicitly chose the output path via Vaihda…
@@ -3473,6 +3479,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     self._update_synthesizing_strip(ev)
                     self._record_job_progress(ev.total_done, ev.total_chunks)
 
+            elif ev.kind == "chunk_skipped":
+                # The runner gave one chunk up and carries on. Remember it so
+                # the success line below is not the last word on this run.
+                self._skipped_chunks.append(ev)
+
             elif ev.kind in ("chapter_done", "full_done"):
                 # A file was written — treat this as "done enough" for
                 # progress-bar purposes. Chatterbox's final "assembling
@@ -3518,6 +3529,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                         self._log_success_summary(self._output_path)
                         self._last_playable_path = self._output_path
                     self._update_done_strip(self._output_path)
+                self._log_skipped_chunks()
                 # Finished for real: nothing left to continue.
                 self._record_job_finished("done")
                 self._set_idle_state()
@@ -3776,6 +3788,21 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
     def _append_log_error(self, line: str) -> None:
         self._append_log_styled(line, severity="error")
+
+    def _log_skipped_chunks(self) -> None:
+        """Say which chunks became silence, right under the success line."""
+        skipped = getattr(self, "_skipped_chunks", [])
+        if not skipped:
+            return
+        self._append_log_warning(
+            self._s("skipped_chunks_summary").format(n=len(skipped))
+        )
+        for ev in skipped:
+            self._append_log_warning(self._s("skipped_chunk_item").format(
+                chapter=ev.chapter_idx, chunk=ev.chunk_idx,
+                total=ev.chunk_total, text=ev.text,
+            ))
+        self._skipped_chunks = []
 
     def _log_success_summary(self, saved_path: str, elapsed_s: Optional[float] = None) -> None:
         """Write a friendly final summary line to the log after a job finishes."""

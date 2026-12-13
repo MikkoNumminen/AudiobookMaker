@@ -138,8 +138,8 @@ class ProgressEvent:
 
     kind: str
     """One of: setup_total, setup_cached, setup_loading, gpu_fallback,
-    chapter_start, chunk, chapter_done, full_done, done, error, signal, log,
-    exit."""
+    chapter_start, chunk, chunk_skipped, chapter_done, full_done, done, error,
+    signal, log, exit."""
 
     chapter_idx: int = 0  # 1-based
     chapter_total: int = 0
@@ -158,6 +158,9 @@ class ProgressEvent:
     gpu_name: str = ""
     gpu_capability: str = ""
     torch_build: str = ""
+    # kind="chunk_skipped": the start of the text of the chunk that became
+    # silence (chapter_idx, chunk_idx and chunk_total say where it is).
+    text: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +213,11 @@ class ChatterboxLineParser:
     _FULL_WROTE_RE = re.compile(r"^\[full\] wrote (\S+\.mp3) \(([\d.]+)s\)")
     _DONE_RE = re.compile(r"^\[done\] (\d+)/(\d+) chunks")
     _ERROR_RE = re.compile(r"^\[error\]")
+    # One chunk could not be synthesized and stands in as silence; the run
+    # goes on. The GUI repeats these after its success line.
+    _SKIPPED_RE = re.compile(
+        r"^\[skipped\] chapter (\d+) chunk (\d+)/(\d+):.*? text: (.*)$"
+    )
     _SIGNAL_RE = re.compile(r"^\[signal\]")
 
     _HMS_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
@@ -395,6 +403,17 @@ class ChatterboxLineParser:
                 kind="done",
                 total_done=int(m.group(1)),
                 total_chunks=int(m.group(2)),
+                raw_line=line,
+            )
+
+        m = self._SKIPPED_RE.match(line)
+        if m:
+            return ProgressEvent(
+                kind="chunk_skipped",
+                chapter_idx=int(m.group(1)),
+                chunk_idx=int(m.group(2)),
+                chunk_total=int(m.group(3)),
+                text=m.group(4),
                 raw_line=line,
             )
 

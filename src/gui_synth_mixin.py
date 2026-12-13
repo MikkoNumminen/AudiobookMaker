@@ -255,6 +255,9 @@ class SynthMixin(_Base):
             return
 
         self._chatterbox_runner = plan.runner
+        # Chunks this run gives up on (runner "[skipped]" lines), repeated
+        # under the success line when it finishes.
+        self._skipped_chunks = []
         # Keep the whole plan, not just plan.runner — _set_idle_state calls
         # plan.cleanup() to delete the build's tempfiles when the run ends.
         self._chatterbox_plan = plan
