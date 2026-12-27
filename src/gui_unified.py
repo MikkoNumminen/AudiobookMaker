@@ -813,7 +813,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             (lbl for lbl, val in new_speed_opts.items() if val == current_rate),
             list(new_speed_opts.keys())[1],  # fallback to Normal
         )
-        self._speed_cb.set(new_label)
+        self._set_speed_label(new_label)
 
         # Voice label + test button.
         self._voice_label.configure(text=s("voice_label"))
@@ -1781,7 +1781,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._voice_cb.set("")
             self._update_voice_count_label(0)
             self._engine_status_lbl.configure(text="")
-            self._update_capability_widgets(False, False)
+            self._update_capability_widgets(False, False, False)
             return
 
         status = engine.check_status()
@@ -1807,6 +1807,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._update_capability_widgets(
             supports_cloning=bool(engine.supports_voice_cloning),
             supports_description=bool(engine.supports_voice_description),
+            supports_speed=bool(engine.supports_speed),
         )
         self._update_action_buttons_state()
 
@@ -1829,8 +1830,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._update_voice_count_label(len(names))
 
     def _update_capability_widgets(
-        self, supports_cloning: bool, supports_description: bool
+        self, supports_cloning: bool, supports_description: bool,
+        supports_speed: bool,
     ) -> None:
+        # Greyed out, not hidden: the pack buttons share its row.
+        self._speed_cb.configure(
+            state="readonly" if supports_speed else "disabled"
+        )
+
         for w in (self._ref_label, self._ref_frame):
             if supports_cloning:
                 w.grid()
@@ -2628,10 +2635,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._status_label_val.configure(text=self._s("synthesizing_sample"))
 
         threading.Thread(
-            target=self._test_voice_worker, daemon=True, name="voice-test"
+            target=self._test_voice_worker, args=(self._current_rate(),),
+            daemon=True, name="voice-test",
         ).start()
 
-    def _test_voice_worker(self) -> None:
+    def _test_voice_worker(self, rate: str) -> None:
         try:
             engine = self._current_engine()
             voice = self._current_voice()
@@ -2655,6 +2663,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 lambda c, t, m: None,
                 reference_audio=ref_audio,
                 voice_description=voice_desc,
+                rate=rate,
             )
             self._safe_play_sample(tmp.name)
         except Exception as exc:
@@ -2839,13 +2848,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         threading.Thread(
             target=self._listen_worker,
-            args=(text, engine, voice),
+            args=(text, engine, voice, self._current_rate()),
             daemon=True,
             name="listen",
         ).start()
 
     def _listen_worker(
-        self, text: str, engine: TTSEngine, voice: Voice,
+        self, text: str, engine: TTSEngine, voice: Voice, rate: str,
     ) -> None:
         import time
         tmp_path: Optional[str] = None
@@ -2879,6 +2888,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 lambda c, t, m: None,
                 reference_audio=ref_audio,
                 voice_description=voice_desc,
+                rate=rate,
             )
 
             elapsed = time.perf_counter() - t0
@@ -3064,7 +3074,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Speed.
         for label, val in SPEED_OPTIONS[self._ui_lang].items():
             if val == cfg.speed:
-                self._speed_cb.set(label)
+                self._set_speed_label(label)
                 break
 
         # Reference audio + voice description.
@@ -3096,6 +3106,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # (input mode, voice, pdf path) is back to the persisted value.
         self._update_action_buttons_state()
 
+    def _current_rate(self) -> str:
+        """The Speed choice as an edge-tts rate string ("+0%", "-25%")."""
+        return SPEED_OPTIONS[self._ui_lang].get(self._speed_cb.get(), "+0%")
+
+    def _set_speed_label(self, label: str) -> None:
+        """Select a Speed entry. CTkComboBox.set() does nothing while the
+        widget is disabled, which it is for engines that ignore speed."""
+        state = self._speed_cb.cget("state")
+        self._speed_cb.configure(state="readonly")
+        self._speed_cb.set(label)
+        self._speed_cb.configure(state=state)
+
     def _save_current_config(self) -> None:
         """Snapshot current UI state into on-disk config."""
         cfg = self._user_cfg
@@ -3103,7 +3125,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         voice = self._current_voice()
         cfg.voice_id = voice.id if voice else ""
         cfg.language = self._current_language()
-        cfg.speed = SPEED_OPTIONS[self._ui_lang].get(self._speed_cb.get(), "+0%")
+        cfg.speed = self._current_rate()
         cfg.reference_audio = self._ref_audio_var.get()
         cfg.voice_description = self._voice_desc_var.get()
         cfg.input_mode = self._input_mode
@@ -3397,6 +3419,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             input_text=input_text,
             reference_audio=ref_audio,
             voice_description=voice_desc,
+            rate=self._current_rate(),
         )
 
         threading.Thread(

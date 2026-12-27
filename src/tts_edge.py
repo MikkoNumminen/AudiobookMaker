@@ -44,6 +44,7 @@ class EdgeTTSEngine(TTSEngine):
     requires_gpu = False
     requires_internet = True
     supports_voice_cloning = False
+    supports_speed = True
     supports_per_chapter = True
 
     # --------------------------------------------------------------------- #

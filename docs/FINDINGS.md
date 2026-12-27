@@ -50,9 +50,9 @@ Status values: `open`, `fixed`, `dropped`.
 | F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
 | F-018 | open | resume | Continue neither restores nor checks the saved reference audio |
 | F-019 | open | resume | The automatic retry does not check that its job is still the one to run |
-| F-020 | open | GUI | The Speed dropdown has no effect on any engine |
+| F-020 | fixed | GUI | The Speed dropdown has no effect on any engine |
 | F-021 | open | GUI | The Chatterbox time estimate predates fast decode and is far too long |
-| F-022 | open | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
+| F-022 | fixed | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
 | F-023 | open | runner | A failed write of `.progress.json` ends the whole conversion |
 | F-024 | open | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
 
@@ -336,7 +336,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-020: The Speed dropdown has no effect on any engine
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. The chosen rate reaches Convert,
+  Listen and the voice test, and the dropdown is greyed out for engines
+  that ignore it.
 - **Found:** 2026-12-27, by reading the code.
 - **What:** `src/gui_unified.py` saves the Speed choice to the user config
   but never hands it to synthesis. The `InprocessRequest` built for Convert
@@ -363,7 +365,7 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-022: `docs/CLI.md` both documents `--speed` and calls it deferred
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`; the section is gone.
 - **Found:** 2026-12-27.
 - **What:** the option tables describe a working `--speed`, while the
   "Deferred features" section says it is not wired because

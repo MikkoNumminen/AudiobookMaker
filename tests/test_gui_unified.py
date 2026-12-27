@@ -452,6 +452,58 @@ class TestChunkCharsVisibility:
         )
 
 
+def _select_engine(app, engine_id: str, engine_cls) -> None:
+    """Pick an engine the way a click does, whatever ran before."""
+    if engine_id not in _REGISTRY:
+        _REGISTRY[engine_id] = engine_cls
+    app._populate_engine_list()
+    display = next(d for d, e in app._engine_display_to_id.items() if e == engine_id)
+    app._engine_cb.set(display)
+    app._refresh_voice_list()
+    app.update_idletasks()
+
+
+class TestSpeedReachesSynthesis:
+    """The dropdown used to be saved to the config and never used."""
+
+    @pytest.fixture
+    def edge(self, app):
+        from src.tts_edge import EdgeTTSEngine
+
+        _select_engine(app, "edge", EdgeTTSEngine)
+        app._set_speed_label("Nopea (+25%)" if app._ui_lang == "fi" else "Fast (+25%)")
+        yield app
+        app._set_speed_label("Normaali" if app._ui_lang == "fi" else "Normal")
+
+    def test_convert_passes_the_rate(self, edge, tmp_path):
+        with patch("src.gui_unified.threading.Thread") as thread:
+            edge._start_inprocess_engine("edge", text_override="hei",
+                                         output_path_override=str(tmp_path / "o.mp3"))
+        assert thread.call_args.kwargs["args"][0].rate == "+25%"
+
+    def test_voice_test_passes_the_rate(self, edge):
+        with patch("src.gui_unified.threading.Thread") as thread:
+            edge._on_test_voice()
+        edge._testing_voice = False
+        edge._test_btn.configure(state="normal")
+        with patch("src.tts_edge.EdgeTTSEngine.synthesize", autospec=True) as synth, \
+             patch.object(edge, "_safe_play_sample"), patch.object(edge, "after"):
+            edge._test_voice_worker(*thread.call_args.kwargs["args"])
+        assert synth.call_args.kwargs["rate"] == "+25%"
+
+    def test_greyed_out_for_an_engine_that_ignores_it(self, edge):
+        """And the choice survives: a disabled combobox drops set() calls."""
+        from src.tts_piper import PiperTTSEngine
+
+        assert edge._speed_cb.cget("state") == "readonly"
+        _select_engine(edge, "piper", PiperTTSEngine)
+        assert edge._speed_cb.cget("state") == "disabled"
+        normal = "Normaali" if edge._ui_lang == "fi" else "Normal"
+        edge._set_speed_label(normal)
+        assert edge._speed_cb.get() == normal
+        assert edge._speed_cb.cget("state") == "disabled"
+
+
 class TestProgressBarVisibilityLifecycle:
     """The conversion progress bar is a run-state indicator — it has no
     meaning when nothing is converting. Hidden by default, grid'd in on

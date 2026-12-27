@@ -866,13 +866,6 @@ which path to take via `engine.uses_subprocess` and dispatches accordingly.
 The `preview` subcommand does not support subprocess engines — use `sample`
 instead for a quick Chatterbox listen.
 
-### Deferred features
-
-`--speed` (per-engine speed override) is deferred from v1. The underlying
-`TTSEngine.synthesize()` contract does not accept a speed parameter. Wiring
-it requires a base-class change (business logic outside the CLI layer) and
-will be added once the engine interface grows a `speed` argument.
-
 ### Existing scripts
 
 The scripts under `scripts/` that predate the CLI remain in place. They are
