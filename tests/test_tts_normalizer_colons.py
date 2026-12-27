@@ -89,7 +89,7 @@ def test_finnish_clock_time_is_not_a_ratio():
 # Finnish case clitics on letters and acronyms
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("src", ["README:en", "M:n", "O:n", "ID:llä"])
+@pytest.mark.parametrize("src", ["README:en", "M:n", "O:n", "JSON:n"])
 def test_finnish_clitic_colon_becomes_a_boundary(src):
     """Finnish glues an ending to a non-word token through a colon.
 
@@ -114,18 +114,39 @@ def test_finnish_clitic_does_not_touch_a_url():
     assert "https-" not in out
 
 
-def test_acronym_expanded_to_words_keeps_a_raw_ending():
-    """A known limitation, pinned so it is explicit rather than a surprise.
+@pytest.mark.parametrize("src,expected", [
+    ("EU:n", "ee uun"),
+    ("EU:hun", "ee uuhun"),
+    ("YK:n", "yy koon"),
+    ("USA:ssa", "uu äs aassa"),
+    ("ID:llä", "ii deellä"),
+    ("DVD:t", "dee vee deet"),
+    # These letter names end in a consonant and take a vowel first.
+    ("PDF:n", "pee dee äffän"),
+    ("PDF:ää", "pee dee äffää"),
+    ("PDF:iä", "pee dee äffiä"),
+    ("SMS:llä", "äs äm ässällä"),
+    ("StGB:n", "äs tee gee been"),
+    # Said as words.
+    ("NATO:n", "Naton"),
+    ("UNESCO:lle", "Unescolle"),
+])
+def test_an_ending_joins_the_way_the_acronym_is_said(src, expected):
+    """"Euroopan unioni-n" is not a word. The written ending already fits the
+    letter-by-letter reading, so that is the reading it gets."""
+    out = normalize_text(f"tässä {src} mukaan", "fi")
+    assert f"tässä {expected} mukaan" in out
 
-    When an acronym expands to a full Finnish phrase, the case ending
-    cannot simply be appended and stay grammatical — `EU:n` should be
-    "Euroopan unionin", not "Euroopan unioni-n". Inflecting an arbitrary
-    expansion is real morphology and is not attempted. The hyphen is
-    still an improvement on the colon, which the engine read as a pause.
-    """
-    out = normalize_text("EU:n jäsen", "fi")
-    assert ":" not in out
-    assert "Euroopan unioni-n" in out
+
+@pytest.mark.parametrize("src", ["EU", "YK"])
+def test_an_acronym_without_an_ending_is_still_written_out(src):
+    out = normalize_text(f"tämä on {src} nyt", "fi")
+    assert "Euroopan unioni" in out or "Yhdistyneet kansakunnat" in out
+
+
+def test_an_ending_that_cannot_be_joined_keeps_the_hyphen():
+    out = normalize_text("useita EU:ita täällä", "fi")
+    assert ":" not in out and "-ita" in out
 
 
 # ---------------------------------------------------------------------------

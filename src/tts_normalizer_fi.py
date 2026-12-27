@@ -539,6 +539,53 @@ def _fi_spell_letters(token: str) -> str:
     return " ".join(_FI_LETTER_NAMES.get(ch.upper(), ch) for ch in token)
 
 
+# Letters whose names end in a consonant take a vowel before an ending
+# ("PDF:n" is said "pee dee äffän"), so they inflect from the long name.
+_FI_LONG_LETTER_NAMES: dict[str, str] = {
+    "F": "äffä", "L": "ällä", "M": "ämmä", "N": "ännä", "R": "ärrä",
+    "S": "ässä", "X": "äksä",
+}
+
+# At least two letters, first and last upper-case ("EU", "StGB"), then the
+# colon and a short ending. `M:n` and `README:en` are left to Pass Y.
+_FI_INFLECTED_ACRONYM_RE = re.compile(r"\b([A-Z][A-Za-z]*[A-Z]):([a-zäö]{1,7})\b")
+
+
+def _inflect_acronyms(text: str) -> str:
+    """Join a colon ending to a spoken acronym (``EU:n`` -> ``ee uun``).
+
+    The writer picks the ending to fit the way the acronym is SAID, letter by
+    letter (``EU:hun`` = "ee uuhun", ``USA:ssa`` = "uu äs aassa"). So the
+    ending attaches to the last letter's name and never to a written-out form:
+    "Euroopan unioni" plus "n" is not a Finnish word. Acronyms read as words
+    take the ending directly (``NATO:n`` -> ``Naton``).
+
+    Runs before :func:`_expand_acronyms`. What it cannot join is left for the
+    later passes.
+    """
+    lookup = _fi_acronym_lookup()
+
+    def _sub(m: re.Match[str]) -> str:
+        token, ending = m.groups()
+        value = lookup.get(token)
+        if value is not None and value.upper() == token:
+            return value + ending  # said as a word, e.g. "Nato"
+        if value is None and (
+            not _FI_ACRONYM_FALLBACK_RE.fullmatch(token)
+            or token in _FI_NONACRONYM_WORDS
+        ):
+            return m.group(0)
+        last = token[-1]
+        name = _FI_LONG_LETTER_NAMES.get(last) or _FI_LETTER_NAMES[last]
+        if ending[0] in "aeiouyäö":
+            if last not in _FI_LONG_LETTER_NAMES or ending[0] not in "äi":
+                return m.group(0)
+            name = name[:-1]  # "PDF:ää" -> "äffää", "PDF:iä" -> "äffiä"
+        return f"{_fi_spell_letters(token[:-1])} {name}{ending}"
+
+    return _FI_INFLECTED_ACRONYM_RE.sub(_sub, text)
+
+
 def _expand_acronym_fallback(text: str) -> str:
     """Spell unknown 2-5 letter ALL-CAPS tokens as Finnish letter names.
 
@@ -1084,16 +1131,15 @@ def _expand_ratios(text: str, w) -> str:
 
 # Pass Y — case endings attached to a letter or acronym with a colon.
 #
-# Finnish glues an ending to a non-word token through a colon: `USA:ssa`,
-# `EU:n`, `README:en`, `ID:llä`, `M:n`. Pass V handles the digit form; this
-# is the letter form, and without it the colon reached the synth wedged
-# inside the token.
+# Finnish glues an ending to a non-word token through a colon: `README:en`,
+# `M:n`. Pass V handles the digit form and `_inflect_acronyms` the spelled
+# acronyms (`EU:n`); this takes what they left, and without it the colon
+# reached the synth wedged inside the token.
 #
 # The colon becomes a hyphen rather than vanishing. Deleting it fuses the
 # ending onto the stem ("READMEen"), while a hyphen is the boundary marker
 # the loanword pass already uses to steer pronunciation, and the engine
-# reads both halves. Runs AFTER acronym expansion so `ID:llä` has already
-# become `ii dee:llä` and comes out `ii dee-llä`.
+# reads both halves. Runs AFTER acronym expansion.
 #
 # Requires a lowercase letter after the colon, which keeps `http://` and
 # `Note: something` out of scope.
@@ -1384,8 +1430,10 @@ def normalize_finnish_text(
     # don't bleed into Roman numeral detection; before Pass M so unit expansion
     # doesn't consume context the ordinal classifier needs.
     text = _expand_roman_numerals(text)
-    # Pass N — acronym expansion (known whitelist, exact-case) followed
-    # by the letter-by-letter fallback for unknown all-caps tokens.
+    # Pass N — acronym expansion: first those with a case ending (`EU:n`),
+    # then the known whitelist (exact-case), then the letter-by-letter
+    # fallback for unknown all-caps tokens.
+    text = _inflect_acronyms(text)
     text = _expand_acronyms(text)
     text = _expand_acronym_fallback(text)
 
