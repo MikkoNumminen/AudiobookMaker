@@ -415,6 +415,10 @@ class TestEdgeTTSPipeline:
                 os.unlink(out)
 
     def test_swedish_synthesis(self) -> None:
+        """Swedish is not offered in the app, so an outage of the online
+        voice must not block a commit; anything else that fails still does."""
+        from edge_tts.exceptions import NoAudioReceived
+
         from src.tts_engine import TTSConfig, text_to_speech
 
         out = os.path.join(tempfile.gettempdir(), "test_edge_sv.mp3")
@@ -429,6 +433,8 @@ class TestEdgeTTSPipeline:
             )
             assert os.path.isfile(out)
             assert os.path.getsize(out) > 1000
+        except NoAudioReceived:
+            pytest.skip("the online service returned no audio for Swedish")
         finally:
             if os.path.exists(out):
                 os.unlink(out)
