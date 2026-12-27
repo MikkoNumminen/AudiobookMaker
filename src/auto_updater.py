@@ -168,31 +168,21 @@ def _fetch_sidecar_sha256(
     return match.group(1).lower()
 
 
-# Characters that would break the Windows relaunch batch script if present
-# in a substituted path. `"` ends a quoted string, `%` starts a variable
+# Characters that could break the Windows relaunch batch script in one of its
+# own temp-folder paths. `"` ends a quoted string, `%` starts a variable
 # expansion, `^` is the cmd.exe escape character, `&` chains commands, and
-# CR/LF terminate a line. Today all substituted paths come from
-# Path.home() / tempfile.gettempdir() / sys.executable so this is a defense
-# in depth — but we want to fail loud if that assumption ever slips.
+# CR/LF terminate a line. The paths reach the script through its environment,
+# so this is defense in depth. The install folder is NOT held to it: the user
+# picks that name, and refusing "Books & Audio" meant such an install could
+# never update.
 _BAT_UNSAFE_CHARS = ('"', '%', '^', '&', '\r', '\n')
-
-# Characters that would break the PowerShell splash script if present in a
-# substituted path. `"` closes a double-quoted string (letting a path
-# smuggle in PowerShell code), `` ` `` is the PowerShell escape character,
-# `$` starts variable interpolation, and CR/LF terminate statements. Same
-# defense-in-depth model as _BAT_UNSAFE_CHARS above.
-_PS_UNSAFE_CHARS = ('"', '`', '$', '\r', '\n')
 
 
 def _assert_bat_safe_path(path: Path, label: str) -> None:
     """Raise ValueError if *path* contains characters that break a .bat script.
 
-    The relaunch batch script built in :func:`apply_update` substitutes
-    several paths via f-strings into ``set "VAR=..."`` lines and quoted
-    command invocations. If any substituted path contains a batch
-    metacharacter the script is malformed and the silent update flow
-    silently corrupts (or worse, executes the wrong command). Paths we
-    control today are safe, but this assertion makes the invariant loud.
+    For the temp-folder paths :func:`apply_update` hands to its relaunch
+    script. They are safe today; this makes a change to that loud.
     """
     s = str(path)
     for ch in _BAT_UNSAFE_CHARS:
@@ -200,23 +190,6 @@ def _assert_bat_safe_path(path: Path, label: str) -> None:
             raise ValueError(
                 f"{label} contains batch-unsafe character {ch!r}: {s!r}. "
                 "Refusing to build relaunch .bat — would be malformed."
-            )
-
-
-def _assert_ps_safe_path(path: Path, label: str) -> None:
-    """Raise ValueError if *path* contains characters that break a PowerShell script.
-
-    The splash script built in :func:`apply_update` interpolates the icon
-    path into a ``[System.Drawing.Image]::FromFile("...")`` call. An
-    unescaped ``"`` or ``$`` would turn that literal into a code-execution
-    sink. Same fail-loud posture as :func:`_assert_bat_safe_path`.
-    """
-    s = str(path)
-    for ch in _PS_UNSAFE_CHARS:
-        if ch in s:
-            raise ValueError(
-                f"{label} contains PowerShell-unsafe character {ch!r}: {s!r}. "
-                "Refusing to build splash .ps1 — would be malformed."
             )
 
 
@@ -909,13 +882,6 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         # Fallback: try alongside the exe (legacy onefile layouts).
         icon_png = Path(current_install_dir) / "assets" / "icon.png"
 
-    # Guard the PowerShell interpolation below — a `"`, `` ` ``, or `$` in
-    # the icon path would let the path smuggle PowerShell code into the
-    # splash script. Today icon_png is always under sys.executable's parent
-    # (so this can't happen) but we fail loud the moment that assumption
-    # slips.
-    _assert_ps_safe_path(icon_png, "icon_png")
-
     splash_ps1.write_text(
         'Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n'
         '$form = New-Object System.Windows.Forms.Form\n'
@@ -928,7 +894,8 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '$form.TopMost = $true\n'
         '$form.ControlBox = $false\n'
         'try {\n'
-        f'  $img = [System.Drawing.Image]::FromFile("{icon_png}")\n'
+        # From the environment, so no folder name can be read as code.
+        '  $img = [System.Drawing.Image]::FromFile($env:ABM_ICON)\n'
         '  $pic = New-Object System.Windows.Forms.PictureBox\n'
         '  $pic.Image = $img\n'
         '  $pic.SizeMode = "Zoom"\n'
@@ -940,16 +907,10 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '$timer.Add_Tick({ $form.Close() })\n'
         '$timer.Start()\n'
         '$form.ShowDialog() | Out-Null\n',
-        # With a BOM: Windows PowerShell 5.1 reads a BOM-less script in the
-        # ANSI codepage and would garble a non-ASCII icon path.
-        encoding="utf-8-sig",
+        encoding="ascii",
     )
 
-    # Guard the f-string substitutions below — any batch metacharacter in
-    # one of these paths would silently corrupt the relaunch script.
     _assert_bat_safe_path(installer_path, "installer_path")
-    _assert_bat_safe_path(Path(app_exe), "app_exe")
-    _assert_bat_safe_path(Path(current_install_dir), "current_install_dir")
     _assert_bat_safe_path(log_file, "log_file")
     _assert_bat_safe_path(splash_ps1, "splash_ps1")
     _assert_bat_safe_path(UPDATE_RESULT, "update_result")
@@ -979,6 +940,7 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         "ABM_SPLASH": str(splash_ps1),
         "ABM_RESULT": str(UPDATE_RESULT),
         "ABM_APPEXE_NAME": app_exe_name,
+        "ABM_ICON": str(icon_png),
     }
 
     lines = [

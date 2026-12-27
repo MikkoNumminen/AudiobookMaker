@@ -15,7 +15,6 @@ import pytest
 from src.auto_updater import (
     UpdateInfo,
     _assert_bat_safe_path,
-    _assert_ps_safe_path,
     _extract_sha256,
     check_for_update,
     clear_pending_marker,
@@ -26,6 +25,10 @@ from src.auto_updater import (
     _write_pending_marker,
     prune_old_installers,
 )
+
+
+# The tests below replace sys.executable with a fake app path.
+PYTHON = sys.executable
 
 
 class TestPruneOldInstallers:
@@ -1288,66 +1291,6 @@ class TestAssertBatSafePath:
             )
 
 
-class TestAssertPsSafePath:
-    """_assert_ps_safe_path refuses paths that would corrupt the splash .ps1."""
-
-    def test_safe_windows_path_does_not_raise(self) -> None:
-        from pathlib import Path
-        _assert_ps_safe_path(
-            Path("C:/Program Files/AudiobookMaker/_internal/assets/icon.png"),
-            "icon_png",
-        )
-
-    def test_safe_path_with_spaces_does_not_raise(self) -> None:
-        from pathlib import Path
-        # Spaces are fine — the .ps1 wraps the path in double-quotes.
-        _assert_ps_safe_path(
-            Path("C:/Users/Alice Smith/AppData/Local/AudiobookMaker/assets/icon.png"),
-            "icon_png",
-        )
-
-    def test_double_quote_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path('C:/evil"path/icon.png'), "icon_png"
-            )
-
-    def test_backtick_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path("C:/weird`path/icon.png"), "icon_png"
-            )
-
-    def test_dollar_raises(self) -> None:
-        """`$` starts PowerShell variable interpolation — must be rejected."""
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path("C:/$env:TEMP/icon.png"), "icon_png"
-            )
-
-    def test_newline_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path("C:/a\nb/icon.png"), "icon_png"
-            )
-
-    def test_error_message_includes_label(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="icon_png"):
-            _assert_ps_safe_path(
-                Path('C:/bad"path.png'), "icon_png"
-            )
-
-
 # ---------------------------------------------------------------------------
 # apply_update: orphan-file cleanup when Popen fails
 # ---------------------------------------------------------------------------
@@ -1378,7 +1321,6 @@ class TestApplyUpdatePopenCleanup:
         fake_installer = tmp_path / "installer.exe"
         fake_installer.write_bytes(b"fake")
 
-        # Icon path must exist and pass _assert_ps_safe_path.
         icon_dir = tmp_path / "app" / "_internal" / "assets"
         icon_dir.mkdir(parents=True)
         (icon_dir / "icon.png").write_bytes(b"\x89PNG")
@@ -1514,14 +1456,20 @@ class TestApplyUpdateClosesOrphans:
 @pytest.mark.skipif(
     sys.platform != "win32", reason="runs the relaunch .bat through cmd.exe"
 )
-class TestRelaunchBatNonAsciiInstallDir:
+class TestRelaunchBatInstallDirNames:
     """Field report: an app installed under "Äänikirjat" relaunched from a
     new "├ä├ñnikirjat" folder after an auto-update. The .bat carried the path
     as UTF-8 and cmd.exe decoded it in the OEM codepage, so the silent install
     went to the garbled folder. This runs the generated .bat's own variable
-    setup in a real cmd.exe and checks the path still resolves."""
+    setup in a real cmd.exe and checks the path still resolves.
 
-    def test_install_dir_reaches_cmd_intact(self, tmp_path, monkeypatch):
+    An install folder with a batch or PowerShell special character used to be
+    refused outright, so such an app could never update."""
+
+    @pytest.mark.parametrize("folder", [
+        "Äänikirjat", "Books & Audio", "100% ^books^", "%TEMP%", "$home `x` (1)!",
+    ])
+    def test_install_dir_reaches_cmd_intact(self, tmp_path, monkeypatch, folder):
         import subprocess
         from unittest.mock import patch
         from src import auto_updater
@@ -1530,7 +1478,7 @@ class TestRelaunchBatNonAsciiInstallDir:
         monkeypatch.setattr("src.auto_updater.UPDATE_RESULT", tmp_path / "result.json")
         fake_installer = tmp_path / "installer.exe"
         fake_installer.write_bytes(b"fake")
-        app_dir = tmp_path / "Äänikirjat" / "AudiobookMaker"
+        app_dir = tmp_path / folder / "AudiobookMaker"
         (app_dir / "_internal" / "assets").mkdir(parents=True)
         (app_dir / "_internal" / "assets" / "icon.png").write_bytes(b"\x89PNG")
         app_exe = app_dir / "AudiobookMaker.exe"
@@ -1560,6 +1508,9 @@ class TestRelaunchBatNonAsciiInstallDir:
         # Keep the script's variable setup (everything before the first blank
         # line), then check the variables the installer and relaunch use.
         setup = bat.split("\r\n\r\n")[0]
+        # The real installer call, with an "installer" that notes its /DIR.
+        install_line = next(ln for ln in bat.split("\r\n") if "/VERYSILENT" in ln)
+        args_seen = tmp_path / "args.txt"
         probe = tmp_path / "probe.bat"
         found = tmp_path / "found.txt"
         probe.write_bytes(
@@ -1567,6 +1518,13 @@ class TestRelaunchBatNonAsciiInstallDir:
                 setup + "\r\n"
                 f'if exist "%APPDIR%\\AudiobookMaker.exe" if exist "%APPEXE%" '
                 f'echo ok>"{found}"\r\n'
+                + install_line.replace(
+                    '"%INSTALLER%"',
+                    f'"{PYTHON}" -I -c "import sys;'
+                    f"open(r'{args_seen}','w',encoding='utf-8')"
+                    f'.write(sys.argv[-1])"',
+                )
+                + "\r\n"
             ).encode("ascii")
         )
         # CREATE_NO_WINDOW like the real launch: a fresh console starts in the
@@ -1578,7 +1536,12 @@ class TestRelaunchBatNonAsciiInstallDir:
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        assert found.exists(), "cmd.exe could not resolve the non-ASCII install dir"
+        assert found.exists(), f"cmd.exe could not resolve {folder!r}"
+        assert args_seen.read_text(encoding="utf-8") == f"/DIR={app_dir}"
+        assert popen_kwargs["env"]["ABM_ICON"] == str(
+            app_dir / "_internal" / "assets" / "icon.png"
+        )
+        assert folder not in (tmp_path / "audiobookmaker_splash.ps1").read_text("ascii")
 
 
 class TestInstallConsistency:
