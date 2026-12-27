@@ -42,7 +42,8 @@ Failures come in two kinds, and they are handled differently:
 * Most failures (an unexpected model layout, a Python error, running out of
   VRAM) leave CUDA usable. The fast path is switched off for the rest of the
   run, the random state is put back, and the chunk is generated again with
-  the library's own loop.
+  the library's own loop. If that loop fails with the same error, the text is
+  at fault and the fast path stays on for the next chunk.
 * A CUDA error *during* graph capture leaves torch's CUDA random generator
   convinced a capture is still running; every later ``torch.multinomial`` in
   that process then fails ("Offset increment outside graph capture"), and
@@ -631,16 +632,32 @@ def install(engine, log: Callable[[str], None] = print) -> bool:
             try:
                 return fast_inference(t3, decoder, **kwargs)
             except Exception as exc:
-                state["enabled"] = False
                 _after_failure(torch, decoder, exc, log)
-                # The failed attempt may have drawn samples; rewind so the
-                # library loop draws what it would have drawn on its own.
-                torch.set_rng_state(cpu_rng)
-                torch.cuda.set_rng_state(cuda_rng)
-                log(
-                    f"[warn] fast decode failed ({type(exc).__name__}: {exc}); "
-                    f"using the standard decoder for the rest of this run"
-                )
+                failure, reason = type(exc), f"{type(exc).__name__}: {exc}"
+            # Outside the except block on purpose: inside it the traceback
+            # keeps the failed attempt's tensors, and their VRAM, alive while
+            # the library loop runs.
+            #
+            # The failed attempt may have drawn samples; rewind so the
+            # library loop draws what it would have drawn on its own.
+            torch.set_rng_state(cpu_rng)
+            torch.cuda.set_rng_state(cuda_rng)
+            state["enabled"] = False
+            try:
+                result = original(**kwargs)
+            except failure:
+                # The library loop fails the same way, so the input is at
+                # fault and not the fast path. The caller retries or skips
+                # this chunk; the ones after it keep the fast decoder, which
+                # allocates its released cache again on next use. Running out
+                # of VRAM says nothing about the input, so that stays off.
+                state["enabled"] = failure.__name__ != "OutOfMemoryError"
+                raise
+            log(
+                f"[warn] fast decode failed ({reason}); "
+                f"using the standard decoder for the rest of this run"
+            )
+            return result
         return original(**kwargs)
 
     inference.fast_decode_state = state

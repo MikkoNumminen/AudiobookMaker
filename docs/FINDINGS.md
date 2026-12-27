@@ -44,7 +44,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
 | F-012 | fixed | runner logging | The adapter load line reports base weights as missing |
 | F-013 | fixed | cleanup | Removing an old install runs its uninstaller, which shares the current install's AppId |
-| F-014 | open | fast decode | One input-caused error turns fast decode off for the rest of the run |
+| F-014 | fixed | fast decode | One input-caused error turns fast decode off for the rest of the run |
 | F-015 | open | output | Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up |
 | F-016 | open | update | The update that heals a garbled install folder shows one "Windows cannot find" box |
 | F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
@@ -244,7 +244,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-014: One input-caused error turns fast decode off for the rest of the run
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. When the library loop fails with the
+  same error, the text is at fault and the fast path stays on. No buffers had
+  to be kept: a released decoder allocates its cache again on next use.
 - **Found:** 2026-12-13.
 - **What:** the wrapper in `src/chatterbox_fast_decode.install` sets
   `state["enabled"] = False` and releases the decoder on any exception,
