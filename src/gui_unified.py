@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -54,6 +55,7 @@ from src.pdf_parser import parse_pdf, BookMetadata, Chapter, ParsedBook
 from src.epub_parser import parse_epub
 from src.synthesis_orchestrator import (
     InprocessRequest,
+    chapters_output_dir,
     default_output_dir,
     next_available_numbered_path,
     parse_book,
@@ -89,6 +91,16 @@ logger = logging.getLogger(__name__)
 # already surfaced by the raw-line logging at the top of the loop;
 # `setup_total` and `chapter_start` carry counts the chunk events restate.
 # Anything NOT listed here and not handled is logged as unexpected.
+def _output_size_bytes(path: str) -> int:
+    """Size of a finished MP3, or of all MP3s in a per-chapter folder."""
+    target = Path(path)
+    try:
+        files = target.glob("*.mp3") if target.is_dir() else [target]
+        return sum(f.stat().st_size for f in files)
+    except OSError:
+        return 0
+
+
 _IGNORED_EVENT_KINDS = frozenset({
     "log", "signal", "setup_total", "chapter_start",
 })
@@ -219,6 +231,7 @@ _STRINGS = {
         "clear": "Tyhjennä",
         "voice_desc_label": "Äänityyli:",
         "output_mode_label": "Tuloste:",
+        "per_chapter_unsupported": "Tämä moottori tekee yhden MP3-tiedoston. Luvuittain jako toimii vain Edge-TTS:llä.",
         "output_single": "Yksi MP3",
         "output_chapters": "Yksi MP3 per luku",
         "save_label": "Tallenna:",
@@ -374,6 +387,7 @@ _STRINGS = {
         "clear": "Clear",
         "voice_desc_label": "Voice style:",
         "output_mode_label": "Output:",
+        "per_chapter_unsupported": "This engine makes one MP3. One MP3 per chapter works only with Edge-TTS.",
         "output_single": "Single MP3",
         "output_chapters": "One MP3 per chapter",
         "save_label": "Save to:",
@@ -1080,9 +1094,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         ratio = ev.total_done / ev.total_chunks
         pct = int(round(ratio * 100))
 
-        # ETA: prefer the event's own eta_s if present; else derive from
-        # elapsed-so-far and remaining chunks.
-        eta_s = getattr(ev, "eta_s", None)
+        # ETA: prefer the event's own eta_s if present (0.0 is the field's
+        # default, not an estimate); else derive from elapsed-so-far and
+        # remaining chunks.
+        eta_s = getattr(ev, "eta_s", None) or None
         started = getattr(self, "_synth_started_at", None)
         if eta_s is None and started is not None and ratio > 0:
             elapsed = (datetime.now() - started).total_seconds()
@@ -1132,10 +1147,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         size_mb = 0.0
         if output_path:
-            try:
-                size_mb = Path(output_path).stat().st_size / 1024 / 1024
-            except OSError:
-                pass
+            size_mb = _output_size_bytes(output_path) / 1024 / 1024
 
         self._set_status_strip(
             "done", name=name, wall_human=wall_human, size_mb=size_mb,
@@ -2253,18 +2265,16 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             return
         out_dir = Path(chosen)
         out_dir.mkdir(parents=True, exist_ok=True)
-        mode = OUTPUT_MODES[self._ui_lang].get(self._output_mode_cb.get(), "single")
-        if mode == "single":
-            # Auto-increment: texttospeech_1.mp3, texttospeech_2.mp3, ...
-            n = 1
-            while True:
-                candidate = out_dir / f"texttospeech_{n}.mp3"
-                if not candidate.exists():
-                    break
-                n += 1
-            path = str(candidate)
-        else:
-            path = str(out_dir)
+        # Auto-increment: texttospeech_1.mp3, texttospeech_2.mp3, ...
+        # One MP3 per chapter plans the same name; the run turns it into a
+        # folder (see _start_inprocess_engine).
+        n = 1
+        while True:
+            candidate = out_dir / f"texttospeech_{n}.mp3"
+            if not candidate.exists():
+                break
+            n += 1
+        path = str(candidate)
         self._output_path = path
         # User explicitly chose this folder — pin the name in the entry.
         # (Auto-increment on next run is still applied via _bump_output_path.)
@@ -3110,6 +3120,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """The Speed choice as an edge-tts rate string ("+0%", "-25%")."""
         return SPEED_OPTIONS[self._ui_lang].get(self._speed_cb.get(), "+0%")
 
+    def _current_output_mode(self) -> str:
+        """"single" or "chapters", from the Output dropdown."""
+        return OUTPUT_MODES[self._ui_lang].get(
+            self._output_mode_cb.get(), "single"
+        )
+
     def _set_speed_label(self, label: str) -> None:
         """Select a Speed entry. CTkComboBox.set() does nothing while the
         widget is disabled, which it is for engines that ignore speed."""
@@ -3129,9 +3145,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         cfg.reference_audio = self._ref_audio_var.get()
         cfg.voice_description = self._voice_desc_var.get()
         cfg.input_mode = self._input_mode
-        cfg.output_mode = OUTPUT_MODES[self._ui_lang].get(
-            self._output_mode_cb.get(), "single"
-        )
+        cfg.output_mode = self._current_output_mode()
         cfg.log_panel_visible = self._log_visible
         cfg.ui_language = self._ui_lang
         app_config.save(cfg)
@@ -3358,6 +3372,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Enter running state.
         self._set_running_state()
 
+        # After _set_running_state, which clears the log.
+        if (self._current_output_mode() == "chapters"
+                and not engine.supports_per_chapter):
+            self._append_log_warning(self._s("per_chapter_unsupported"))
+
         if engine.uses_subprocess:
             self._start_chatterbox_subprocess()
         else:
@@ -3388,6 +3407,15 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         output path without mutating the host's state.
         """
         output_path = output_path_override or self._output_path
+        engine = self._current_engine()
+        # A sample (text_override) is always one file.
+        per_chapter = (
+            text_override is None
+            and self._current_output_mode() == "chapters"
+            and engine is not None and engine.supports_per_chapter
+        )
+        if per_chapter:
+            output_path = chapters_output_dir(output_path)
         self._append_log(f"Engine: {engine_id}")
         self._append_log(f"Output: {output_path}")
         # Capture input on the main thread (thread-safe).
@@ -3420,6 +3448,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             reference_audio=ref_audio,
             voice_description=voice_desc,
             rate=self._current_rate(),
+            output_mode="per-chapter" if per_chapter else "single",
         )
 
         threading.Thread(
@@ -3513,14 +3542,24 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
             elif ev.kind == "chunk":
                 if ev.total_chunks > 0:
+                    # A one-MP3-per-chapter run counts from zero in every
+                    # chapter; show the share of the whole book instead.
+                    # Such events carry chapter_total but no chunk_total.
+                    progress = f"{ev.total_done}/{ev.total_chunks}"
+                    if ev.chapter_total > 1 and not ev.chunk_total:
+                        progress = f"{ev.chapter_idx + 1}/{ev.chapter_total}"
+                        ev = replace(
+                            ev,
+                            total_done=ev.chapter_idx * 100
+                            + round(100 * ev.total_done / ev.total_chunks),
+                            total_chunks=ev.chapter_total * 100,
+                        )
                     # First real progress — leave the loading animation for a
                     # true percentage bar.
                     self._progress_to_determinate()
                     pct = ev.total_done / ev.total_chunks
                     self._progress_bar.set(pct)
-                    self._status_label_val.configure(
-                        text=f"{ev.total_done}/{ev.total_chunks}"
-                    )
+                    self._status_label_val.configure(text=progress)
                     self._update_synthesizing_strip(ev)
                     self._record_job_progress(ev.total_done, ev.total_chunks)
 
@@ -3534,9 +3573,16 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 # progress-bar purposes. Chatterbox's final "assembling
                 # MP3" phase doesn't produce chunk events, so the bar
                 # would otherwise stay stuck at the last chunk count.
-                self._progress_to_determinate()
-                self._progress_bar.set(1.0)
-                self._chatterbox_last_mp3 = ev.output_path
+                # Only Chatterbox needs its file moved afterwards.
+                if self._chatterbox_runner is not None:
+                    self._progress_to_determinate()
+                    self._progress_bar.set(1.0)
+                    self._chatterbox_last_mp3 = ev.output_path
+                elif (self._last_playable_path is None
+                      or Path(self._last_playable_path).parent
+                      != Path(ev.output_path).parent):
+                    # First MP3 of a one-per-chapter run: what Listen plays.
+                    self._last_playable_path = ev.output_path
 
             elif ev.kind == "done":
                 self._progress_to_determinate()
@@ -3568,12 +3614,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     self._sample_output_path = None
                 else:
                     self._status_label_val.configure(text=self._s("done"))
-                    if ev.output_path:
-                        self._output_path = ev.output_path
-                    if self._output_path:
-                        self._log_success_summary(self._output_path)
-                        self._last_playable_path = self._output_path
-                    self._update_done_strip(self._output_path)
+                    if ev.output_path and Path(ev.output_path).is_dir():
+                        # One MP3 per chapter: _output_path stays the planned
+                        # .mp3 name, and _last_playable_path is chapter 1.
+                        self._log_success_summary(ev.output_path)
+                        self._update_done_strip(ev.output_path)
+                    else:
+                        if ev.output_path:
+                            self._output_path = ev.output_path
+                        if self._output_path:
+                            self._log_success_summary(self._output_path)
+                            self._last_playable_path = self._output_path
+                        self._update_done_strip(self._output_path)
                 self._log_skipped_chunks()
                 # Finished for real: nothing left to continue.
                 self._record_job_finished("done")
@@ -3730,12 +3782,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
     # ------------------------------------------------------------------
 
     def _open_output_folder(self) -> None:
-        if not self._output_path:
-            return
-        folder = Path(self._output_path)
-        if folder.is_file():
-            folder = folder.parent
-        if not folder.exists():
+        # The newest finished file first: a one-MP3-per-chapter run puts its
+        # files in a folder of their own.
+        folder = next(
+            (Path(p).parent for p in (self._last_playable_path, self._output_path)
+             if p and Path(p).is_file()),
+            None,
+        )
+        if folder is None:
             return
         if sys.platform == "win32":
             os.startfile(folder)  # type: ignore[attr-defined]
@@ -3852,14 +3906,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
     def _log_success_summary(self, saved_path: str, elapsed_s: Optional[float] = None) -> None:
         """Write a friendly final summary line to the log after a job finishes."""
         size_note = ""
-        try:
-            size_kb = Path(saved_path).stat().st_size / 1024
-            if size_kb > 1024:
-                size_note = f" ({size_kb / 1024:.1f} MB)"
-            else:
-                size_note = f" ({size_kb:.0f} KB)"
-        except OSError:
-            pass
+        size_kb = _output_size_bytes(saved_path) / 1024
+        if size_kb > 1024:
+            size_note = f" ({size_kb / 1024:.1f} MB)"
+        elif size_kb > 0:
+            size_note = f" ({size_kb:.0f} KB)"
 
         time_note = ""
         if elapsed_s is not None and elapsed_s > 0:

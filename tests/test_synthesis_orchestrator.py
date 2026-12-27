@@ -10,11 +10,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from typing import Optional
+from unittest.mock import patch
 
 import pytest
 
 from src.launcher_bridge import ProgressEvent
 from src.synthesis_orchestrator import (
+    chapters_output_dir,
     ChatterboxBuildError,
     ChatterboxRequest,
     InprocessRequest,
@@ -1132,3 +1134,63 @@ def test_build_chatterbox_cleanup_is_idempotent_and_forgiving(
     # cleanup() must not raise.
     plan.cleanup()
     assert plan.cleanup_files == []
+
+
+class TestChaptersOutputDir:
+    def test_named_after_the_planned_mp3(self, tmp_path):
+        assert chapters_output_dir(str(tmp_path / "book.mp3")) == str(tmp_path / "book_chapters")
+
+    def test_an_empty_folder_is_reused(self, tmp_path):
+        (tmp_path / "book_chapters").mkdir()
+        assert chapters_output_dir(str(tmp_path / "book.mp3")) == str(tmp_path / "book_chapters")
+
+    def test_two_runs_never_share_a_folder(self, tmp_path):
+        for name in ("book_chapters", "book_chapters_2"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "01_x.mp3").write_bytes(b"x")
+        assert chapters_output_dir(str(tmp_path / "book.mp3")) == str(tmp_path / "book_chapters_3")
+
+
+class TestPerChapterRun:
+    """One MP3 per chapter, through the real Edge engine with its online
+    call stubbed."""
+
+    def _run(self, tmp_path, contents):
+        from src.pdf_parser import BookMetadata, Chapter, ParsedBook
+
+        book = ParsedBook(
+            metadata=BookMetadata(),
+            chapters=[Chapter(title=f"Luku {i + 1}", content=c, index=i,
+                              page_start=1, page_end=1)
+                      for i, c in enumerate(contents)],
+        )
+        events: list = []
+        with patch("src.synthesis_orchestrator.parse_book", return_value=book), \
+             patch("src.tts_edge._edge_text_to_speech", side_effect=self._speak):
+            run_inprocess_synthesis(InprocessRequest(
+                engine_id="edge", language="fi", input_mode="pdf",
+                pdf_path="book.pdf", output_path=str(tmp_path / "out"),
+                output_mode="per-chapter", voice_id="fi-FI-NooraNeural",
+            ), events.append)
+        return events
+
+    @staticmethod
+    def _speak(text, output_path, config, progress_cb):
+        from src.tts_engine import NothingToSpeakError
+        from src.tts_normalizer import normalize_text
+
+        if not normalize_text(text, config.language).strip():
+            raise NothingToSpeakError("Text produced no chunks after splitting.")
+        Path(output_path).write_bytes(b"mp3")
+
+    def test_a_chapter_with_nothing_to_read_is_skipped(self, tmp_path):
+        events = self._run(tmp_path, [
+            "* * *", "Eka luku.", "ISBN 978-951-0-39487-3", "Toka luku."])
+        assert [e.kind for e in events if e.kind in ("done", "error")] == ["done"]
+        assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+            "02_Luku 2.mp3", "04_Luku 4.mp3"]
+        assert "2 chapters" in events[-1].raw_line
+        assert sum("Skipped chapter" in e.raw_line for e in events) == 2
+
+    def test_a_book_with_nothing_to_read_is_an_error(self, tmp_path):
+        assert self._run(tmp_path, ["* * *", "---"])[-1].kind == "error"

@@ -163,6 +163,10 @@ VOICES: dict[str, dict[str, str]] = {
 # ---------------------------------------------------------------------------
 
 
+class NothingToSpeakError(ValueError):
+    """The text is empty, or nothing of it is left after normalization."""
+
+
 @dataclass
 class TTSConfig:
     """Configuration for a TTS conversion job."""
@@ -332,7 +336,7 @@ def text_to_speech(
         RuntimeError: If synthesis or audio combination fails.
     """
     if not text.strip():
-        raise ValueError("Cannot synthesize empty text.")
+        raise NothingToSpeakError("Cannot synthesize empty text.")
 
     if config is None:
         config = TTSConfig()
@@ -349,7 +353,7 @@ def text_to_speech(
     chunks = split_text_into_chunks(text)
 
     if not chunks:
-        raise ValueError("Text produced no chunks after splitting.")
+        raise NothingToSpeakError("Text produced no chunks after splitting.")
 
     tmp_dir = tempfile.mkdtemp(prefix="abm_tts_")
     try:

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src.launcher_bridge import ProgressEvent
 from src.tts_base import (
     EngineStatus,
     TTSEngine,
@@ -502,6 +503,84 @@ class TestSpeedReachesSynthesis:
         edge._set_speed_label(normal)
         assert edge._speed_cb.get() == normal
         assert edge._speed_cb.cget("state") == "disabled"
+
+
+class TestOneMp3PerChapter:
+    """The Output dropdown used to change nothing but the saved path."""
+
+    CHAPTERS = ("Yksi MP3 per luku", "One MP3 per chapter")
+
+    @pytest.fixture
+    def per_chapter(self, app):
+        from src.tts_edge import EdgeTTSEngine
+
+        _select_engine(app, "edge", EdgeTTSEngine)
+        app._output_mode_cb.set(self.CHAPTERS[app._ui_lang == "en"])
+        app._last_playable_path = None
+        yield app
+        app._output_mode_cb.set("Yksi MP3" if app._ui_lang == "fi" else "Single MP3")
+        app._last_playable_path = None
+
+    def _request(self, app, **kwargs):
+        with patch("src.gui_unified.threading.Thread") as thread:
+            app._start_inprocess_engine("edge", **kwargs)
+        return thread.call_args.kwargs["args"][0]
+
+    def test_convert_asks_for_chapters_in_a_folder(self, per_chapter, tmp_path):
+        per_chapter._output_path = str(tmp_path / "book.mp3")
+        request = self._request(per_chapter)
+        assert request.output_mode == "per-chapter"
+        assert request.output_path == str(tmp_path / "book_chapters")
+
+    def test_a_sample_is_still_one_file(self, per_chapter, tmp_path):
+        sample = str(tmp_path / "book_sample.mp3")
+        request = self._request(per_chapter, text_override="hei",
+                                output_path_override=sample)
+        assert (request.output_mode, request.output_path) == ("single", sample)
+
+    def test_picking_a_folder_still_plans_a_file(self, per_chapter, tmp_path):
+        with patch("src.gui_unified.filedialog.askdirectory",
+                   return_value=str(tmp_path)):
+            per_chapter._browse_output()
+        assert per_chapter._output_path == str(tmp_path / "texttospeech_1.mp3")
+
+    def test_an_engine_that_cannot_makes_one_file(self, per_chapter, tmp_path):
+        from src.tts_piper import PiperTTSEngine
+
+        _select_engine(per_chapter, "piper", PiperTTSEngine)
+        per_chapter._output_path = str(tmp_path / "book.mp3")
+        assert self._request(per_chapter).output_mode == "single"
+
+    def test_the_whole_run_from_events(self, per_chapter, tmp_path):
+        """Progress covers the book, and Listen and Open folder find the MP3s."""
+        folder = tmp_path / "book"
+        folder.mkdir()
+        app = per_chapter
+        app._output_path = str(tmp_path / "book.mp3")
+        app._chatterbox_runner = None
+        app._set_running_state()
+        app._event_queue.put(ProgressEvent(
+            kind="chunk", total_done=1, total_chunks=2, chapter_idx=1, chapter_total=2))
+        app._pump_events()
+        assert app._progress_bar.get() == pytest.approx(0.75)
+        assert app._status_label_val.cget("text") == "2/2"
+
+        for n, name in enumerate(("01_Eka.mp3", "02_Toka.mp3")):
+            (folder / name).write_bytes(b"x" * 2048)
+            app._event_queue.put(ProgressEvent(
+                kind="chapter_done", output_path=str(folder / name),
+                chapter_idx=n, chapter_total=2))
+        app._event_queue.put(ProgressEvent(kind="done", output_path=str(folder)))
+        app._pump_events()
+
+        assert app._synth_running is False
+        assert app._last_playable_path == str(folder / "01_Eka.mp3")
+        assert app._output_path == str(tmp_path / "book.mp3")
+        assert not Path(app._output_path).exists(), "no chapter is copied there"
+        with patch("src.gui_unified.sys.platform", "win32"), \
+             patch("src.gui_unified.os.startfile", create=True) as opened:
+            app._open_output_folder()
+        opened.assert_called_once_with(folder)
 
 
 class TestProgressBarVisibilityLifecycle:

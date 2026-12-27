@@ -161,6 +161,23 @@ def suggest_output_path(
         n += 1
 
 
+def chapters_output_dir(output_path: str) -> str:
+    """Folder for a one-MP3-per-chapter run planned as ``output_path``.
+
+    ``<dir>/book.mp3`` becomes ``<dir>/book_chapters``, or
+    ``<dir>/book_chapters_2`` and so on when that folder already has something
+    in it, so two runs never mix. Plain ``<dir>/book`` is the Chatterbox
+    runner's own folder, where it writes chapter files with the same names.
+    """
+    planned = Path(output_path)
+    base = planned.with_name(f"{planned.stem}_chapters")
+    folder, n = base, 2
+    while folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        folder = base.with_name(f"{base.name}_{n}")
+        n += 1
+    return str(folder)
+
+
 _TRAILING_NUMBER_RE = re.compile(r"^(.*?)_(\d+)$")
 
 
@@ -311,11 +328,14 @@ def run_inprocess_synthesis(
             else:
                 chapters = [("Track 1", text)]
 
+            from src.tts_engine import NothingToSpeakError
+
             chapter_total = len(chapters)
+            saved = 0
             for idx, (title, content) in enumerate(chapters):
                 safe_title = "".join(
                     c if c.isalnum() or c in " -_" else "_" for c in title
-                )
+                )[:80].strip()  # a long heading must not overrun MAX_PATH
                 out_path = out_dir / f"{idx + 1:02d}_{safe_title}.mp3"
 
                 on_event(ProgressEvent(
@@ -338,16 +358,29 @@ def run_inprocess_synthesis(
                         chapter_total=_chapter_total,
                     ))
 
-                engine.synthesize(
-                    text=content,
-                    output_path=str(out_path),
-                    voice_id=voice_id,
-                    language=request.language,
-                    progress_cb=progress_cb,
-                    reference_audio=request.reference_audio,
-                    voice_description=request.voice_description,
-                    rate=request.rate,
-                )
+                # A chapter that is only "* * *" or an ISBN has nothing to
+                # read. It must not end the book for the chapters after it.
+                try:
+                    if not any(c.isalnum() for c in content):
+                        raise NothingToSpeakError(content)
+                    engine.synthesize(
+                        text=content,
+                        output_path=str(out_path),
+                        voice_id=voice_id,
+                        language=request.language,
+                        progress_cb=progress_cb,
+                        reference_audio=request.reference_audio,
+                        voice_description=request.voice_description,
+                        rate=request.rate,
+                    )
+                except NothingToSpeakError:
+                    on_event(ProgressEvent(
+                        kind="log",
+                        raw_line=f"Skipped chapter {idx + 1}: nothing to read "
+                                 f"aloud in it ({title})",
+                    ))
+                    continue
+                saved += 1
 
                 on_event(ProgressEvent(
                     kind="chapter_done",
@@ -357,10 +390,12 @@ def run_inprocess_synthesis(
                     chapter_total=chapter_total,
                 ))
 
+            if not saved:
+                raise ValueError("No text to synthesize.")
             on_event(ProgressEvent(
                 kind="done",
                 output_path=str(out_dir),
-                raw_line=f"Saved: {out_dir} ({chapter_total} chapters)",
+                raw_line=f"Saved: {out_dir} ({saved} chapters)",
             ))
 
         else:

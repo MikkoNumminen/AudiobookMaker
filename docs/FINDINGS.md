@@ -54,7 +54,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-021 | open | GUI | The Chatterbox time estimate predates fast decode and is far too long |
 | F-022 | fixed | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
 | F-023 | open | runner | A failed write of `.progress.json` ends the whole conversion |
-| F-024 | open | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
+| F-024 | fixed | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
 
 ## Entries
 
@@ -387,7 +387,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-024: "One MP3 per chapter" in the GUI does not make one MP3 per chapter
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. The files go in a folder named
+  after the planned MP3, progress covers the whole book, and an engine that
+  can only make one file says so in the log.
 - **Found:** 2026-12-27, while fixing F-020.
 - **What:** the Output dropdown is saved to the config and used by the
   folder picker, but the `InprocessRequest` built for Convert has no
