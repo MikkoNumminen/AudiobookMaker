@@ -9,8 +9,10 @@ auto-updates, or stale icons.
 This module:
   - Detects old installs in known locations
   - Detects orphan .lnk shortcuts that point to deleted exes
-  - Provides safe cleanup (uninstaller-first, then directory removal)
-  - Never touches the currently running install
+  - Removes old copies by deleting their files, never by running their
+    uninstaller (see remove_old_install)
+  - Never touches the currently running install, nor the one the installer
+    has on record
 
 Designed to be called on app startup so the user is offered a one-click
 cleanup dialog whenever stale stuff is found.
@@ -22,7 +24,6 @@ import os
 import shutil
 import string
 import struct
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,6 @@ class OldInstall:
 
     path: Path                # Install directory (contains AudiobookMaker.exe)
     exe_path: Path            # Full path to AudiobookMaker.exe
-    has_uninstaller: bool     # Whether unins000.exe is present
     size_mb: float            # Approximate size on disk (MB)
 
 
@@ -111,8 +111,34 @@ def _dir_size_mb(directory: Path) -> float:
     return total / BYTES_PER_MB
 
 
+# Where Inno Setup records the installed copy: AppId in installer/setup.iss
+# plus "_is1". A test keeps the two in step.
+_UNINSTALL_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+    r"\{A3F2C1D4-8B7E-4F6A-9C2D-1E5B3A7F0D8C}_is1"
+)
+
+
+def _recorded_install_dir() -> Optional[Path]:
+    """Folder the installer last installed into, or None when not known."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _UNINSTALL_KEY) as key:
+            value, _kind = winreg.QueryValueEx(key, "Inno Setup: App Path")
+        return Path(value).resolve() if value else None
+    except OSError:
+        return None
+
+
 def find_old_installs(current_exe: Optional[Path] = None) -> list[OldInstall]:
     """Return all AudiobookMaker installs that are NOT the currently running one.
+
+    The copy the installer has on record is left out too. It is the one
+    installed last, so when it is not the running copy, the person started a
+    leftover old copy, and that one must not delete the newer app.
 
     Args:
         current_exe: Path to the running AudiobookMaker.exe. Detected from
@@ -126,6 +152,8 @@ def find_old_installs(current_exe: Optional[Path] = None) -> list[OldInstall]:
     except OSError:
         current_dir = None
 
+    recorded_dir = _recorded_install_dir()
+
     found: list[OldInstall] = []
     seen: set[Path] = set()
 
@@ -137,7 +165,7 @@ def find_old_installs(current_exe: Optional[Path] = None) -> list[OldInstall]:
         if real in seen:
             continue
         seen.add(real)
-        if current_dir and real == current_dir:
+        if real in (current_dir, recorded_dir):
             continue
         if not _is_audiobook_install(real):
             continue
@@ -146,7 +174,6 @@ def find_old_installs(current_exe: Optional[Path] = None) -> list[OldInstall]:
         found.append(OldInstall(
             path=real,
             exe_path=exe,
-            has_uninstaller=(real / "unins000.exe").is_file(),
             size_mb=_dir_size_mb(real),
         ))
 
@@ -416,10 +443,18 @@ def _remove_program_files(directory: Path) -> None:
 
 def remove_old_install(
     install: OldInstall,
-    timeout: int = 60,
     rescue_to: Optional[Path] = None,
 ) -> tuple[bool, str]:
-    """Remove an old install. Tries the uninstaller first, falls back to rmtree.
+    """Remove an old install by deleting its files.
+
+    Its uninstaller (unins000.exe) is never run. Every copy is installed
+    under the same Inno AppId, so they share one uninstall record and one
+    Start-menu folder: an old copy's uninstaller deletes the registry key and
+    the shortcut of the install that is in use now.
+
+    The .exe goes first. When it cannot be deleted (the old copy is running,
+    or the folder needs administrator rights) nothing else is touched, so a
+    working copy is never left half deleted.
 
     Before deleting, any *.mp3 the user generated (either at the install
     root or inside the legacy `audiobooks\\` subfolder) is moved to
@@ -432,27 +467,15 @@ def remove_old_install(
 
     Returns (success, message). Never raises.
     """
+    try:
+        install.exe_path.unlink(missing_ok=True)
+    except OSError as exc:
+        return (False, f"Left in place, in use or protected: {exc}")
+
     rescued = _rescue_user_mp3s(install.path, rescue_to)
     rescue_note = f" (rescued {rescued} MP3)" if rescued else ""
-    keep_work = _holds_conversion_work(install.path)
 
-    if install.has_uninstaller:
-        uninstaller = install.path / "unins000.exe"
-        try:
-            subprocess.run(
-                [str(uninstaller), "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"],
-                timeout=timeout,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-            # Inno Setup may leave the directory behind even after success.
-            if install.path.exists() and not keep_work:
-                shutil.rmtree(install.path, ignore_errors=True)
-            return (True, f"Uninstalled via {uninstaller.name}{rescue_note}")
-        except (subprocess.TimeoutExpired, OSError):
-            # Fall through to rmtree
-            pass
-
-    if keep_work:
+    if _holds_conversion_work(install.path):
         _remove_program_files(install.path)
         return (True, f"Program files removed; conversion files kept{rescue_note}")
 

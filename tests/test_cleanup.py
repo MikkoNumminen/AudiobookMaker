@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import struct
 import subprocess
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src import cleanup
 from src.cleanup import (
     OldInstall,
     OrphanShortcut,
@@ -77,24 +79,6 @@ class TestFindOldInstalls:
         assert stale.resolve() in paths
         assert running.resolve() not in paths
 
-    def test_finds_uninstaller(self, tmp_path: Path) -> None:
-        stale = self._make_install(tmp_path, "Stale")
-        (stale / "unins000.exe").write_bytes(b"fake")
-
-        with patch("src.cleanup._candidate_install_dirs", autospec=True,
-                   return_value=[stale]):
-            results = find_old_installs(current_exe=tmp_path / "OtherApp" / "x.exe")
-
-        assert len(results) == 1
-        assert results[0].has_uninstaller is True
-
-    def test_no_uninstaller(self, tmp_path: Path) -> None:
-        stale = self._make_install(tmp_path, "Stale")
-        with patch("src.cleanup._candidate_install_dirs", autospec=True,
-                   return_value=[stale]):
-            results = find_old_installs(current_exe=tmp_path / "OtherApp" / "x.exe")
-        assert results[0].has_uninstaller is False
-
     def test_reports_size(self, tmp_path: Path) -> None:
         stale = self._make_install(tmp_path, "Stale")
         with patch("src.cleanup._candidate_install_dirs", autospec=True,
@@ -116,6 +100,50 @@ class TestFindOldInstalls:
                    return_value=[stale, stale]):
             results = find_old_installs(current_exe=tmp_path / "x.exe")
         assert len(results) == 1
+
+
+class TestTheRecordedInstallIsNotOld:
+    """Every copy shares one Inno AppId, and the installer records the copy it
+    installed last. Starting a leftover old copy must not delete that one."""
+
+    def _make_install(self, root: Path, name: str) -> Path:
+        d = root / name
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        return d
+
+    def test_the_recorded_copy_is_left_out(self, tmp_path: Path) -> None:
+        running = self._make_install(tmp_path, "LeftoverOldCopy")
+        newest = self._make_install(tmp_path, "Newest")
+        third = self._make_install(tmp_path, "Third")
+        with patch("src.cleanup._candidate_install_dirs", autospec=True,
+                   return_value=[running, newest, third]), \
+             patch("src.cleanup._recorded_install_dir", autospec=True,
+                   return_value=newest.resolve()):
+            found = find_old_installs(current_exe=running / "AudiobookMaker.exe")
+        assert [f.path for f in found] == [third.resolve()]
+
+    def test_the_key_matches_the_installer(self) -> None:
+        setup = (Path(__file__).resolve().parent.parent / "installer" / "setup.iss")
+        app_id = re.search(r"^AppId=\{(\{[0-9A-F-]+\})",
+                           setup.read_text(encoding="utf-8"), re.M).group(1)
+        assert cleanup._UNINSTALL_KEY.endswith(f"\\Uninstall\\{app_id}_is1")
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
+    def test_reads_the_folder_from_the_registry(self, tmp_path, monkeypatch) -> None:
+        import winreg
+
+        key = r"Software\AudiobookMakerTests\recorded_install"
+        monkeypatch.setattr(cleanup, "_UNINSTALL_KEY", key)
+        assert cleanup._recorded_install_dir() is None
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
+                winreg.SetValueEx(handle, "Inno Setup: App Path", 0,
+                                  winreg.REG_SZ, str(tmp_path))
+            assert cleanup._recorded_install_dir() == tmp_path.resolve()
+        finally:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\AudiobookMakerTests")
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +382,7 @@ class TestRemoveOldInstall:
 
         install = OldInstall(
             path=d, exe_path=d / "AudiobookMaker.exe",
-            has_uninstaller=False, size_mb=1.0,
+            size_mb=1.0,
         )
         ok, _msg = remove_old_install(install)
         assert ok is True
@@ -364,12 +392,42 @@ class TestRemoveOldInstall:
         d = tmp_path / "Gone"
         install = OldInstall(
             path=d, exe_path=d / "AudiobookMaker.exe",
-            has_uninstaller=False, size_mb=0.0,
+            size_mb=0.0,
         )
         # Should not raise; rmtree on missing path is fine
         ok, _msg = remove_old_install(install)
         # Removing a non-existent dir is "successful" (idempotent)
         assert ok is True
+
+    def test_the_old_uninstaller_is_never_run(self, tmp_path: Path) -> None:
+        """It would delete the registry key and shortcut of the copy in use."""
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "unins000.exe").write_bytes(b"x")
+        install = OldInstall(
+            path=d, exe_path=d / "AudiobookMaker.exe", size_mb=1.0,
+        )
+        with patch("subprocess.Popen", side_effect=AssertionError("ran something")):
+            ok, _msg = remove_old_install(install)
+        assert ok is True
+        assert not d.exists()
+
+    def test_a_copy_whose_exe_is_locked_is_left_whole(self, tmp_path: Path) -> None:
+        """A running or protected copy must not end up half deleted."""
+        d = tmp_path / "Running"
+        (d / "_internal").mkdir(parents=True)
+        (d / "_internal" / "x.bin").write_bytes(b"x")
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "book.mp3").write_bytes(b"m")
+        install = OldInstall(
+            path=d, exe_path=d / "AudiobookMaker.exe", size_mb=1.0,
+        )
+        with patch.object(Path, "unlink", side_effect=PermissionError("in use")):
+            ok, msg = remove_old_install(install, rescue_to=tmp_path / "rescued")
+        assert ok is False and "in use" in msg
+        assert (d / "_internal" / "x.bin").is_file()
+        assert (d / "book.mp3").is_file()
 
 
 class TestRemoveOrphanShortcut:
@@ -397,7 +455,7 @@ class TestMp3Rescue:
         (path / "_internal").mkdir(exist_ok=True)
         return OldInstall(
             path=path, exe_path=path / "AudiobookMaker.exe",
-            has_uninstaller=False, size_mb=0.1,
+            size_mb=0.1,
         )
 
     def test_rescues_root_level_mp3(self, tmp_path: Path) -> None:
@@ -467,7 +525,7 @@ class TestRemoveOldInstallKeepsConversionWork:
         (d / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").write_bytes(b"w")
         (d / "notes.txt").write_text("mine", encoding="utf-8")
         return OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+                          size_mb=1.0)
 
     def test_only_program_files_go(self, tmp_path: Path) -> None:
         inst = self._install_with_work(tmp_path)
@@ -487,7 +545,7 @@ class TestRemoveOldInstallKeepsConversionWork:
         (d / "Books" / "Report" / ".chunks").mkdir(parents=True)
         (d / "Books" / "Report" / "01_Text.mp3").write_bytes(b"m")
         inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+                          size_mb=1.0)
 
         ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
 
@@ -501,7 +559,7 @@ class TestRemoveOldInstallKeepsConversionWork:
         (d / "AudiobookMaker.exe").write_bytes(b"x")
         (d / "private").mkdir()
         inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+                          size_mb=1.0)
         import src.cleanup as cleanup_mod
 
         real_walk = os.walk
@@ -523,7 +581,7 @@ class TestRemoveOldInstallKeepsConversionWork:
         (d / "_internal").mkdir(parents=True)
         (d / "AudiobookMaker.exe").write_bytes(b"x")
         inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+                          size_mb=1.0)
 
         ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
 

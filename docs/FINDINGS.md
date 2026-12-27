@@ -43,7 +43,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-010 | fixed | runner logging | Runner INFO lines, including "adapter applied", are never shown |
 | F-011 | fixed | resource lock | Synthesis scripts do not take the one-heavy-ML-process lock |
 | F-012 | fixed | runner logging | The adapter load line reports base weights as missing |
-| F-013 | open | cleanup | Removing an old install runs its uninstaller, which shares the current install's AppId |
+| F-013 | fixed | cleanup | Removing an old install runs its uninstaller, which shares the current install's AppId |
 | F-014 | open | fast decode | One input-caused error turns fast decode off for the rest of the run |
 | F-015 | open | output | Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up |
 | F-016 | open | update | The update that heals a garbled install folder shows one "Windows cannot find" box |
@@ -225,7 +225,10 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-013: Removing an old install runs its uninstaller, which shares the current install's AppId
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. Cleanup never runs another
+  copy's uninstaller, and it leaves alone the copy the installer has on
+  record. Confirmed first with a throwaway installer: running the old copy's
+  uninstaller removed the new copy's registry key and Start-menu shortcut.
 - **Found:** 2026-12-13, while fixing the garbled-folder update loop.
 - **What:** `src/cleanup.remove_old_install` runs the old copy's
   `unins000.exe /VERYSILENT`. Every copy is installed under the same Inno
