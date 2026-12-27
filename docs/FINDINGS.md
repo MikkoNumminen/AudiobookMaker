@@ -50,6 +50,11 @@ Status values: `open`, `fixed`, `dropped`.
 | F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
 | F-018 | open | resume | Continue neither restores nor checks the saved reference audio |
 | F-019 | open | resume | The automatic retry does not check that its job is still the one to run |
+| F-020 | open | GUI | The Speed dropdown has no effect on any engine |
+| F-021 | open | GUI | The Chatterbox time estimate predates fast decode and is far too long |
+| F-022 | open | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
+| F-023 | open | runner | A failed write of `.progress.json` ends the whole conversion |
+| F-024 | open | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
 
 ## Entries
 
@@ -325,3 +330,65 @@ Status values: `open`, `fixed`, `dropped`.
   does not cover this, because the callback is not a runner event.
 - **Fix idea:** capture the failed job's identity when scheduling, and
   drop the retry if another run has started or the saved job changed.
+
+### F-020: The Speed dropdown has no effect on any engine
+
+- **Status:** open.
+- **Found:** 2026-12-27, by reading the code.
+- **What:** `src/gui_unified.py` saves the Speed choice to the user config
+  but never hands it to synthesis. The `InprocessRequest` built for Convert
+  has no `rate`, and neither do the two direct `engine.synthesize` calls
+  (voice test and Listen), so Edge-TTS always runs at `+0%`. The other
+  engines ignore speed by design. The CLI does pass it, and it reads the
+  GUI's saved value as its default, so the same setting changes the speed
+  of a CLI run but not of a GUI run.
+- **Fix idea:** read the rate on the main thread and pass it in all three
+  places, and disable the dropdown for engines that ignore it.
+
+### F-021: The Chatterbox time estimate predates fast decode and is far too long
+
+- **Status:** open.
+- **Found:** 2026-10-25, logged 2026-12-27.
+- **What:** `_ENGINE_RTF["chatterbox_grandmom"]` in
+  `src/duration_estimate.py` is still 0.85, measured before fast decode
+  shipped in 3.24.3. With fast decode on, the estimate shown before a run
+  is roughly three times too long. The live estimate during a run is
+  measured and not affected.
+- **Fix idea:** measure again and raise the constant. Fast decode can be
+  unavailable on some machines, so the last measured speed on the same
+  machine would be a better source than one constant.
+
+### F-022: `docs/CLI.md` both documents `--speed` and calls it deferred
+
+- **Status:** open.
+- **Found:** 2026-12-27.
+- **What:** the option tables describe a working `--speed`, while the
+  "Deferred features" section says it is not wired because
+  `TTSEngine.synthesize()` takes no speed parameter. It takes `rate`, and
+  the CLI passes it.
+- **Fix idea:** delete the "Deferred features" section.
+
+### F-023: A failed write of `.progress.json` ends the whole conversion
+
+- **Status:** open.
+- **Found:** 2026-06-24, logged 2026-12-27 after checking it still holds.
+- **What:** `_write_progress` in `scripts/generate_chatterbox_audiobook.py`
+  replaces the file without catching `OSError`, and its callers do not
+  catch it either. If another program holds the file open on Windows, the
+  run dies after a finished chapter. Resuming does not read this file
+  (the chunk cache decides what is reused), so nothing is lost, but the
+  run stops for a file it does not need.
+- **Fix idea:** catch `OSError`, print a `[warn]` line, and go on.
+
+### F-024: "One MP3 per chapter" in the GUI does not make one MP3 per chapter
+
+- **Status:** open.
+- **Found:** 2026-12-27, while fixing F-020.
+- **What:** the Output dropdown is saved to the config and used by the
+  folder picker, but the `InprocessRequest` built for Convert has no
+  `output_mode`, so Edge-TTS always writes one file. If the person also
+  picks an output folder in this mode, the output path is the folder
+  itself, and the run tries to write one MP3 to that path. The CLI's
+  `--output-mode per-chapter` works.
+- **Fix idea:** pass the mode, give the run a folder in this mode, and say
+  so when the chosen engine can only make one file.
