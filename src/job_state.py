@@ -21,6 +21,7 @@ the entire cache, which is the failure this module exists to prevent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -61,6 +62,9 @@ class JobState:
     language: str = ""
     voice_pack_path: Optional[str] = None
     reference_audio: Optional[str] = None
+    # Its content: the runner's chunk cache is keyed on the recording, not on
+    # its path, so a file replaced in place starts the book over.
+    reference_sha256: str = ""
     chunk_chars: int = 300
     engine_id: str = ""
 
@@ -71,6 +75,9 @@ class JobState:
     out_dir: Optional[str] = None
 
     # --- lifecycle -------------------------------------------------------
+    # Tells this run's job from one started later, e.g. in the pause before
+    # an automatic retry. Empty in files written by older versions.
+    job_id: str = ""
     status: str = "running"
     auto_retries: int = 0
     total_done: int = 0
@@ -102,6 +109,16 @@ class JobState:
         if self.total_chunks <= 0:
             return 0.0
         return max(0.0, min(1.0, self.total_done / self.total_chunks))
+
+
+def file_sha256(path: Optional[str]) -> str:
+    """Hex digest of a file, or "" when there is none or it cannot be read."""
+    if not path:
+        return ""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 def _now() -> str:

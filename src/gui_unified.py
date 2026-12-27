@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
+import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -262,6 +263,8 @@ _STRINGS = {
         "resume_nothing_reused": "Aiemmasta ajosta ei löytynyt käytettäviä valmiita osia, joten muunnos alkaa alusta.",
         "resume_settings_changed": "Osan pituus on eri kuin keskeytyneessä muunnoksessa ({saved} merkkiä). Jatkaminen käyttäisi vanhoja osia väärille sanoille. Palauta arvoksi {saved} tai aloita alusta.",
         "resume_voice_changed": "Ääni on eri kuin keskeytyneessä muunnoksessa. Jatkaminen vaihtaisi kertojan kesken kirjan. Valitse alkuperäinen ääni tai aloita alusta.",
+        "resume_reference_missing": "Keskeytyneen muunnoksen referenssiääntä ei löydy: {path}. Palauta tiedosto, niin muunnos voi jatkua samalla äänellä, tai aloita alusta.",
+        "resume_reference_changed": "Referenssiäänen tiedosto on muuttunut keskeytyneen muunnoksen jälkeen: {path}. Jatkaminen vaihtaisi äänen kesken kirjan. Palauta alkuperäinen tiedosto tai aloita alusta.",
         "resume_source_missing": "Alkuperäistä tiedostoa ei löydy enää: {path}",
         "resume_language_changed": "Kieli on eri kuin keskeytyneessä muunnoksessa ({saved}). Jatkaminen sekoittaisi kaksi ääntä. Vaihda kieleksi {saved} tai aloita alusta.",
         "loading_engine": "Ladataan moottoria\u2026 (ensimm\u00e4inen kerta lataa mallit, voi kest\u00e4\u00e4 minuutteja)",
@@ -421,6 +424,8 @@ _STRINGS = {
         "resume_nothing_reused": "No finished parts of the earlier run could be reused, so the conversion starts from the beginning.",
         "resume_settings_changed": "The part length differs from the unfinished conversion ({saved} characters). Continuing would reuse old parts for different words. Set it back to {saved} or start over.",
         "resume_voice_changed": "The voice differs from the unfinished conversion. Continuing would change narrator partway through the book. Pick the original voice or start over.",
+        "resume_reference_missing": "The reference audio of the unfinished conversion is missing: {path}. Put the file back to continue in the same voice, or start over.",
+        "resume_reference_changed": "The reference audio file has changed since the unfinished conversion: {path}. Continuing would change the voice partway through the book. Put the original file back or start over.",
         "resume_source_missing": "The original file is no longer there: {path}",
         "resume_language_changed": "The language differs from the unfinished conversion ({saved}). Continuing would mix two voices. Switch back to {saved} or start over.",
         "loading_engine": "Loading engine\u2026 (first run downloads models, can take a few minutes)",
@@ -655,6 +660,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # ProgressEvents of chunks the current Chatterbox run gave up on.
         self._skipped_chunks: list = []
         self._log_visible = True
+        # True from Continue until the runner says how much it could reuse.
+        self._resuming = False
+        self._pending_auto_retries = 0
+        self._job_state: Any = None
         self._pending_update: Optional[UpdateInfo] = None
         # The release being downloaded or installed, and its own event queue
         # (see UpdateMixin for why it does not share _event_queue).
@@ -3552,7 +3561,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 #
                 # A Continue run says which way it went: "continue" must not
                 # be the last word when nothing could be reused.
-                resuming, self._resuming = getattr(self, "_resuming", False), False
+                resuming, self._resuming = self._resuming, False
                 if ev.total_chunks > 0 and ev.total_done > 0:
                     self._progress_to_determinate()
                     self._progress_bar.set(ev.total_done / ev.total_chunks)
@@ -4035,13 +4044,17 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             language=self._current_language() or "",
             engine_id=self._current_engine_id() or "",
             reference_audio=self._ref_audio_var.get() or None,
+            reference_sha256=job_state.file_sha256(self._ref_audio_var.get()),
+            job_id=uuid.uuid4().hex,
             out_dir=str(getattr(plan, "out_dir", "") or "") or None,
             output_path_hint=self._output_path or None,
             status="running",
             # Carried over so an automatic retry is not mistaken for a first
-            # attempt, which would let the app retry forever.
-            auto_retries=getattr(self, "_pending_auto_retries", 0),
+            # attempt, which would let the app retry forever. A conversion the
+            # user starts from Convert gets a budget of its own.
+            auto_retries=self._pending_auto_retries if self._resuming else 0,
         )
+        self._pending_auto_retries = state.auto_retries
         self._job_state = state
         job_state.save(state)
         self._resume_cache_valid = False  # a new job exists on disk
@@ -4141,6 +4154,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """
         from src import job_state
 
+        # Everything below rewrites the settings a running conversion uses.
+        if self._synth_running:
+            return
+
         # load(), not load_resumable(): a job whose source file has since been
         # moved or deleted still needs to produce an explanation rather than a
         # button that does nothing when clicked.
@@ -4226,12 +4243,32 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 current_pack = str(pack.root) if pack is not None else None
             except Exception:
                 current_pack = None
-        if (state.voice_pack_path or None) != (current_pack or None):
+        engine_changed = (
+            state.engine_id and state.engine_id != self._current_engine_id()
+        )
+        if engine_changed or (state.voice_pack_path or None) != (current_pack or None):
             messagebox.showerror(
                 self._s("error"),
                 self._s("resume_voice_changed"),
             )
             return
+
+        # The reference recording is the voice, so it is restored rather than
+        # compared: the user may have cleared or replaced the field since.
+        if state.reference_audio:
+            current_sha = job_state.file_sha256(state.reference_audio)
+            problem = None
+            if not current_sha:
+                problem = "resume_reference_missing"
+            elif state.reference_sha256 and current_sha != state.reference_sha256:
+                problem = "resume_reference_changed"
+            if problem:
+                messagebox.showerror(
+                    self._s("error"),
+                    self._s(problem).format(path=state.reference_audio),
+                )
+                return
+        self._ref_audio_var.set(state.reference_audio or "")
 
         # Restore the output path into the widget the unified app actually
         # uses. An earlier version set `_out_var`, which only exists on the
@@ -4266,11 +4303,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """
         from src import job_state
 
-        state = getattr(self, "_job_state", None) or job_state.load()
+        # Only a job this run recorded. A crashed sample has none, and falling
+        # back to the saved file would start a whole book nobody asked for.
+        state = self._job_state
         if state is None:
             return False
         state.status = "failed"
-        state.auto_retries = getattr(self, "_pending_auto_retries", state.auto_retries)
         job_state.save(state)
 
         if not state.may_auto_retry():
@@ -4297,8 +4335,24 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._status_label_val.configure(text=message)
         # Off the event-pump call stack: this starts a new subprocess, which
         # must not happen inside the pump still unwinding the previous one.
-        self.after(1500, self._on_continue_click)
+        self.after(1500, lambda: self._auto_retry(state.job_id))
         return True
+
+    def _auto_retry(self, job_id: str) -> None:
+        """Run the scheduled retry, unless the user did something else first.
+
+        The app is idle during the pause, so by now another conversion or an
+        update may be running, or another job may have taken the saved slot.
+        """
+        from src import job_state
+
+        saved = job_state.load()
+        if (self._synth_running or self._updating is not None
+                or saved is None or saved.job_id != job_id):
+            logger.info("Automatic retry dropped: something else was started")
+            self._refresh_resume_affordance(reload=True)
+            return
+        self._on_continue_click()
 
     def _handle_runner_exit(self, ev) -> None:
         """Turn a runner subprocess death into a visible failure.

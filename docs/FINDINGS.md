@@ -48,8 +48,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-015 | open | output | Chunk caches under old random `tmpXXXXXXXX` folders are never cleaned up |
 | F-016 | open | update | The update that heals a garbled install folder shows one "Windows cannot find" box |
 | F-017 | open | output | After the heal, a fresh Convert does not find caches left in the garbled folder |
-| F-018 | open | resume | Continue neither restores nor checks the saved reference audio |
-| F-019 | open | resume | The automatic retry does not check that its job is still the one to run |
+| F-018 | fixed | resume | Continue neither restores nor checks the saved reference audio |
+| F-019 | fixed | resume | The automatic retry does not check that its job is still the one to run |
 | F-020 | fixed | GUI | The Speed dropdown has no effect on any engine |
 | F-021 | open | GUI | The Chatterbox time estimate predates fast decode and is far too long |
 | F-022 | fixed | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
@@ -308,7 +308,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-018: Continue neither restores nor checks the saved reference audio
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. Continue puts the saved reference
+  back and refuses, with a reason, when that file is gone or its content
+  changed. It also refuses when another engine is selected.
 - **Found:** 2026-12-13, in review (predates the resume fix).
 - **What:** the saved job keeps the reference-audio choice, but
   `_on_continue_click` in `src/gui_unified.py` restores and checks only
@@ -323,7 +325,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-019: The automatic retry does not check that its job is still the one to run
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. The scheduled retry is dropped when
+  another conversion, an update or another job has taken its place, and a
+  conversion started from Convert no longer inherits a spent retry.
 - **Found:** 2026-12-13, in review (predates the resume fix).
 - **What:** after a failed run the GUI goes idle and schedules the
   automatic retry about 1.5 s later. The callback loads whatever job is
