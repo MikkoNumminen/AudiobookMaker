@@ -55,9 +55,9 @@ def test_wall_time_piper_fast():
 
 
 def test_wall_time_chatterbox_cuda():
-    # RTF 0.85: 60 s audio -> ~70.6 s wall
+    # RTF 1.7: 60 s audio -> ~35 s wall
     wall = estimate_wall_time(60.0, "chatterbox_grandmom", "cuda")
-    assert wall == pytest.approx(60.0 / 0.85)
+    assert wall == pytest.approx(60.0 / 1.7)
 
 
 def test_wall_time_chatterbox_cpu_is_much_larger():
@@ -130,9 +130,9 @@ def test_estimate_job_keys():
 
 
 def test_estimate_job_internally_consistent():
-    # wall_seconds ~= audio_seconds / RTF  (RTF 0.85 for chatterbox_grandmom)
+    # wall_seconds ~= audio_seconds / RTF  (RTF 1.7 for chatterbox_grandmom)
     result = estimate_job(10_000, "chatterbox_grandmom", "en", "cuda")
-    assert result["wall_seconds"] == pytest.approx(result["audio_seconds"] / 0.85)
+    assert result["wall_seconds"] == pytest.approx(result["audio_seconds"] / 1.7)
 
 
 def test_estimate_job_human_strings_are_strings():
@@ -146,9 +146,9 @@ def test_estimate_job_human_strings_are_strings():
 def test_novel_scale_sanity():
     # 800k chars, English, chatterbox on cuda
     # Audio: 800_000 / 22.5 = ~35_555 s = ~9.88 h -> about 10 h
-    # Wall: audio / 0.85 = ~41_830 s = ~11.6 h -> about 12 h
+    # Wall: audio / 1.7 = ~20_900 s = ~5.8 h -> about 6 h
     result = estimate_job(800_000, "chatterbox_grandmom", "en", "cuda")
     audio_h = result["audio_seconds"] / 3600.0
     wall_h = result["wall_seconds"] / 3600.0
     assert 9.0 < audio_h < 11.0, f"audio ~{audio_h:.2f} h, expected ~10 h"
-    assert 11.0 < wall_h < 13.0, f"wall ~{wall_h:.2f} h, expected ~12 h"
+    assert 5.0 < wall_h < 7.0, f"wall ~{wall_h:.2f} h, expected ~6 h"

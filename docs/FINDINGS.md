@@ -51,7 +51,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-018 | fixed | resume | Continue neither restores nor checks the saved reference audio |
 | F-019 | fixed | resume | The automatic retry does not check that its job is still the one to run |
 | F-020 | fixed | GUI | The Speed dropdown has no effect on any engine |
-| F-021 | open | GUI | The Chatterbox time estimate predates fast decode and is far too long |
+| F-021 | fixed | GUI | The Chatterbox time estimate predates fast decode and is far too long |
 | F-022 | fixed | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
 | F-023 | fixed | runner | A failed write of `.progress.json` ends the whole conversion |
 | F-024 | fixed | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
@@ -358,7 +358,10 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-021: The Chatterbox time estimate predates fast decode and is far too long
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. Measured again with fast decode on and
+  the constant raised from 0.85 to 1.7. Still one number for every machine:
+  without fast decode, or on a slower card, the estimate before a run is too
+  short until the live one takes over.
 - **Found:** 2026-10-25, logged 2026-12-27.
 - **What:** `_ENGINE_RTF["chatterbox_grandmom"]` in
   `src/duration_estimate.py` is still 0.85, measured before fast decode
