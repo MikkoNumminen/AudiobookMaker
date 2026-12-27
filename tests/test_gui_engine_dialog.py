@@ -312,8 +312,14 @@ class TestSynthRunningBlocksInstall:
         installer = MagicMock()
         installer.check_prerequisites.return_value = ["stop here"]
 
+        # An app update ends the process, so it blocks an install too.
+        host._refuse_while_updating.return_value = True
+        dialog._on_install(installer)
+        installer.check_prerequisites.assert_not_called()
+
+        host._refuse_while_updating.return_value = False
         with patch("src.gui_engine_dialog.messagebox.showerror"):
             dialog._on_install(installer)
 
-        # Got past the synth guard to the prereq check.
+        # Got past both guards to the prereq check.
         installer.check_prerequisites.assert_called_once()

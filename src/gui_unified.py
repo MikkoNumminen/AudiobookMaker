@@ -303,6 +303,9 @@ _STRINGS = {
         "update_installing": "Asennetaan päivitys...",
         "update_failed": "Päivitys epäonnistui.",
         "update_error_detail": "Päivitys epäonnistui: {error}",
+        "update_busy_title": "Päivitys",
+        "update_busy": "Päivitys sulkee sovelluksen. Odota, että käynnissä oleva muunnos tai moottorin asennus valmistuu, ja päivitä sitten.",
+        "update_running_wait": "Sovellusta päivitetään, ja se käynnistyy pian uudelleen. Jatka päivityksen jälkeen.",
         "listen": "Esikuuntele",
         "play": "Esikuuntele",
         "stop": "Pys\u00e4yt\u00e4",
@@ -459,6 +462,9 @@ _STRINGS = {
         "update_installing": "Installing update...",
         "update_failed": "Update failed.",
         "update_error_detail": "Update failed: {error}",
+        "update_busy_title": "Update",
+        "update_busy": "Updating closes the app. Wait for the running conversion or engine install to finish, and then update.",
+        "update_running_wait": "The app is updating and will restart soon. Carry on after the update.",
         "listen": "Preview",
         "play": "Preview",
         "stop": "Stop",
@@ -650,6 +656,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._skipped_chunks: list = []
         self._log_visible = True
         self._pending_update: Optional[UpdateInfo] = None
+        # The release being downloaded or installed, and its own event queue
+        # (see UpdateMixin for why it does not share _event_queue).
+        self._updating: Optional[UpdateInfo] = None
+        self._update_events: "queue.Queue[ProgressEvent]" = queue.Queue()
         # True if the user explicitly chose the output path via Vaihda…
         # Auto-paths get bumped to the next free number before each run
         # so repeated Muunna presses never overwrite the previous MP3.
@@ -2292,6 +2302,16 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """Legacy entry-point. Routes to the in-place settings view."""
         self._show_settings_view()
 
+    def _refuse_while_updating(self) -> bool:
+        """Say no to new work once an update has started: installing it ends
+        this process, whatever is running by then."""
+        if self._updating is None:
+            return False
+        messagebox.showinfo(
+            self._s("update_busy_title"), self._s("update_running_wait")
+        )
+        return True
+
     def _engine_install_in_progress(self) -> bool:
         """True while the engine manager is running an install/repair thread.
 
@@ -3171,6 +3191,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if self._synth_running:
             return
 
+        if self._refuse_while_updating():
+            return
+
         # Refuse before any PDF parsing if an engine install/repair is running
         # (same corruption risk as Convert; fail fast before the parse).
         if self._engine_install_in_progress():
@@ -3268,6 +3291,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
     def _on_convert_click(self) -> None:
         if self._synth_running:
+            return
+        if self._refuse_while_updating():
             return
 
         # Reset the sample-run flag — a full Muunna press is never a sample.

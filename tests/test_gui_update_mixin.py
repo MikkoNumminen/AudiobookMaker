@@ -50,14 +50,20 @@ class _FakeHost(UpdateMixin):
 
     def __init__(self) -> None:
         self._update_queue: queue.Queue[UpdateInfo] = queue.Queue()
-        self._event_queue: queue.Queue[ProgressEvent] = queue.Queue()
+        self._update_events: queue.Queue[ProgressEvent] = queue.Queue()
         self._pending_update: UpdateInfo | None = None
+        self._updating: UpdateInfo | None = None
+        self._synth_running = False
+        self._installing_engine = False
         self._update_label = _FakeWidget()
         self._update_btn = _FakeWidget()
         self._update_banner = _FakeWidget()
         self._update_progress = _FakeWidget()
         self._progress_bar = _FakeWidget()
         self._after_calls: list[tuple[int, Any]] = []
+
+    def _engine_install_in_progress(self) -> bool:
+        return self._installing_engine
 
     def _s(self, key: str) -> str:
         return key
@@ -119,7 +125,7 @@ class TestDownloadFailureClearsPending:
         host._pending_update = _make_update_info()
 
         # Worker surfaced a failure.
-        host._event_queue.put(
+        host._update_events.put(
             ProgressEvent(kind="update_failed", raw_line="Download failed: 404")
         )
 
@@ -143,7 +149,7 @@ class TestDownloadFailureClearsPending:
         # "Update now" button until the next periodic check.
         host = _FakeHost()
         host._pending_update = _make_update_info()
-        host._event_queue.put(
+        host._update_events.put(
             ProgressEvent(kind="update_failed", raw_line="boom")
         )
         with patch.dict(
@@ -164,9 +170,9 @@ class TestDownloadFailureClearsPending:
             "src.gui_update_mixin.download_update",
             side_effect=RuntimeError("sha mismatch"),
         ), caplog.at_level(logging.ERROR, logger="src.gui_update_mixin"):
-            host._download_update_worker()  # must not raise
+            host._download_update_worker(_make_update_info())  # must not raise
 
-        ev = host._event_queue.get_nowait()
+        ev = host._update_events.get_nowait()
         assert ev.kind == "update_failed"
         assert any(
             "Update download/verify failed" in rec.message
@@ -211,8 +217,8 @@ class TestUpdateDoneWiring:
 
     def test_update_done_schedules_recovery_wrapper(self) -> None:
         host = _FakeHost()
-        host._pending_update = _make_update_info()  # latest_version == "3.0.0"
-        host._event_queue.put(
+        host._updating = _make_update_info()  # latest_version == "3.0.0"
+        host._update_events.put(
             ProgressEvent(kind="update_done", raw_line=r"C:\tmp\setup.exe")
         )
 
@@ -279,7 +285,7 @@ class TestBannerProgress:
         host._pending_update = _make_update_info()
         host._begin_update_progress()
         for done in (10, 30, 70):
-            host._event_queue.put(
+            host._update_events.put(
                 ProgressEvent(kind="chunk", total_done=done, total_chunks=100)
             )
         host._pump_update_download()
@@ -292,7 +298,7 @@ class TestBannerProgress:
         host = _FakeHost()
         host._pending_update = _make_update_info()
         host._begin_update_progress()
-        host._event_queue.put(
+        host._update_events.put(
             ProgressEvent(kind="update_failed", raw_line="boom")
         )
         with patch.dict(
@@ -301,3 +307,60 @@ class TestBannerProgress:
             host._pump_update_download()
         assert {"stop": True} in host._update_progress.calls
         assert {"grid_remove": True} in host._update_progress.calls
+
+
+class TestUpdateAndOtherWorkNeverOverlap:
+    """Installing ends the process, so an update may not start under a running
+    conversion, nor swallow or lose events to one."""
+
+    def _click(self, host: _FakeHost) -> tuple[MagicMock, MagicMock]:
+        with patch("src.gui_update_mixin.threading.Thread") as thread, \
+             patch("tkinter.messagebox.showinfo") as info:
+            host._on_update_click()
+        return thread, info
+
+    def test_refused_while_converting_or_installing_an_engine(self) -> None:
+        for flag in ("_synth_running", "_installing_engine"):
+            host = _FakeHost()
+            host._pending_update = _make_update_info()
+            setattr(host, flag, True)
+            thread, info = self._click(host)
+            thread.assert_not_called()
+            info.assert_called_once_with("update_busy_title", "update_busy")
+            assert host._updating is None
+            assert host._pending_update is not None, "the offer must survive"
+
+    def test_a_second_click_does_not_start_a_second_download(self) -> None:
+        host = _FakeHost()
+        host._pending_update = _make_update_info()
+        self._click(host)[0].assert_called_once()
+        self._click(host)[0].assert_not_called()
+
+    def test_a_newer_release_found_mid_download_changes_nothing(self) -> None:
+        host = _FakeHost()
+        clicked = host._pending_update = _make_update_info()
+        thread, _ = self._click(host)
+        newer = _make_update_info()
+        newer.latest_version = "9.9.9"
+        host._pending_update = newer
+
+        assert thread.call_args.kwargs["args"] == (clicked,)
+        host._update_events.put(ProgressEvent(kind="update_done", raw_line="s.exe"))
+        with patch("src.gui_update_mixin.apply_update") as apply:
+            host._pump_update_download()
+            host._after_calls[-1][1]()
+        assert apply.call_args.args[1] == "3.0.0"
+
+    def test_a_failure_allows_new_work_again(self) -> None:
+        host = _FakeHost()
+        host._updating = _make_update_info()
+        host._update_events.put(ProgressEvent(kind="update_failed", raw_line="x"))
+        with patch("tkinter.messagebox.showerror"):
+            host._pump_update_download()
+        assert host._updating is None
+
+        host._updating = _make_update_info()
+        with patch("src.gui_update_mixin.apply_update", side_effect=RuntimeError), \
+             patch("tkinter.messagebox.showerror"):
+            host._apply_update_and_recover("s.exe", "3.0.0")
+        assert host._updating is None

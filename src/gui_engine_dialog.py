@@ -353,6 +353,10 @@ class EngineManagerDialog(ctk.CTkToplevel):
             )
             return
 
+        # An app update ends the process and would cut the install short.
+        if host is not None and host._refuse_while_updating():
+            return
+
         # Check prerequisites (localized to the current UI language).
         issues = installer.check_prerequisites(self._ui_lang)
         if issues:

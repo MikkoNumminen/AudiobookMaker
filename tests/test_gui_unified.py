@@ -505,6 +505,20 @@ class TestSpeedReachesSynthesis:
         assert edge._speed_cb.cget("state") == "disabled"
 
 
+class TestNoNewWorkDuringAnUpdate:
+    @pytest.mark.parametrize("click", ["_on_convert_click", "_on_sample_click"])
+    def test_refused(self, app, click):
+        app._updating = object()
+        try:
+            with patch("src.gui_unified.messagebox.showinfo") as info, \
+                 patch.object(app, "_set_running_state") as start:
+                getattr(app, click)()
+        finally:
+            app._updating = None
+        info.assert_called_once()
+        start.assert_not_called()
+
+
 class TestOneMp3PerChapter:
     """The Output dropdown used to change nothing but the saved path."""
 
