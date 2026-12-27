@@ -53,7 +53,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-020 | fixed | GUI | The Speed dropdown has no effect on any engine |
 | F-021 | open | GUI | The Chatterbox time estimate predates fast decode and is far too long |
 | F-022 | fixed | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
-| F-023 | open | runner | A failed write of `.progress.json` ends the whole conversion |
+| F-023 | fixed | runner | A failed write of `.progress.json` ends the whole conversion |
 | F-024 | fixed | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
 
 ## Entries
@@ -381,7 +381,9 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-023: A failed write of `.progress.json` ends the whole conversion
 
-- **Status:** open.
+- **Status:** fixed on branch `fix/open-findings`. The failure is a warning now. Chunk
+  WAVs are also written to a temporary name first, so a run killed mid-write
+  cannot leave half a chunk behind.
 - **Found:** 2026-06-24, logged 2026-12-27 after checking it still holds.
 - **What:** `_write_progress` in `scripts/generate_chatterbox_audiobook.py`
   replaces the file without catching `OSError`, and its callers do not

@@ -2517,16 +2517,23 @@ def _save_chunk_wav(path: Path, wav, sr: int) -> None:
 
     A cached chunk may be a hard link into an earlier run's folder (see
     _adopt_chunks_from_temp_named_runs). Saving over it in place would write
-    through the link and change that folder too, so the old name is removed
-    first and the audio lands in a file of its own.
+    through the link and change that folder too, so the audio is written to a
+    file of its own that then takes the name. That also means a run killed
+    mid-write leaves the old chunk or none, never half of one.
     """
     import torchaudio as ta
 
-    try:
-        Path(path).unlink()
-    except FileNotFoundError:
-        pass
-    ta.save(str(path), wav, sr)
+    tmp = Path(path).with_suffix(".tmp.wav")  # swept as an orphan if left behind
+    ta.save(str(tmp), wav, sr)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # On Windows a scanner or indexer can hold a new file for a moment.
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
 
 
 # Output folders made by app versions that handed the runner a randomly named
@@ -2706,10 +2713,15 @@ def _forget_skipped_chunks(path: Path, chunks_dir: Path) -> tuple[int, list]:
 
 
 def _write_progress(progress_path: Path, state: dict) -> None:
+    """Save the run summary. Nothing reads it back, so a failure (a full disk,
+    an antivirus holding the file) is a warning and never ends the run."""
     tmp = progress_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False),
-                   encoding="utf-8")
-    tmp.replace(progress_path)
+    try:
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(progress_path)
+    except OSError as exc:
+        print(f"[warn] could not write {progress_path.name}: {exc}", flush=True)
 
 
 class _StopRequested(Exception):

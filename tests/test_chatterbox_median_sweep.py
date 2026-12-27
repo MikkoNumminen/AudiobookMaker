@@ -235,9 +235,12 @@ def sweep_env(tmp_path, monkeypatch):
         sys.modules, "torchaudio",
         type(sys)("torchaudio"),
     )
-    sys.modules["torchaudio"].save = (
-        lambda path, wav, sr: saved.__setitem__(str(path), wav.shape[1] / sr)
-    )
+
+    def save(path, wav, sr):
+        Path(path).write_bytes(b"stub")
+        saved[str(path)] = wav.shape[1] / sr
+
+    sys.modules["torchaudio"].save = save
     monkeypatch.setattr(gca, "_clear_chatterbox_state", lambda e: None)
     return chunks_dir, texts, saved, keys
 
