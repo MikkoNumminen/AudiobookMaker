@@ -241,6 +241,33 @@ def _block_network(request):
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _keep_the_real_engine_out_of_reach(tmp_path_factory):
+    """No test may change the Chatterbox environment of this machine.
+
+    ``ChatterboxInstaller()`` without a folder means the installed one, and
+    installing, repairing or removing starts by marking or deleting files in
+    it. Deleting any folder outside the temp directory fails the test.
+    """
+    from src import engine_installer
+
+    real_rmtree = shutil.rmtree
+    temp = Path(tempfile.gettempdir()).resolve()
+
+    def guarded_rmtree(path, *args, **kwargs):
+        target = Path(os.fsdecode(path)).resolve()
+        if not target.is_relative_to(temp) and target.name != "__pycache__":
+            raise AssertionError(f"a test tried to delete {target}")
+        return real_rmtree(path, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(shutil, "rmtree", guarded_rmtree)
+        mp.setattr(engine_installer, "DEFAULT_VENV_PATH",
+                   tmp_path_factory.mktemp("engine") / ".venv-chatterbox")
+        mp.setattr(engine_installer, "_checkout_venv", lambda: None)
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolate_ml_subprocess_lock():
     """Give the one-heavy-ML-process lock a test-only default name.
 

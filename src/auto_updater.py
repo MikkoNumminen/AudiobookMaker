@@ -93,9 +93,14 @@ class UpdateInfo:
 # ---------------------------------------------------------------------------
 
 
+def _version_key(version_str: str) -> tuple[tuple[int, ...], bool]:
+    """Sorts 4.0.0-rc1 after 3.9.9 and before the final 4.0.0."""
+    return _parse_version(version_str), "-" not in version_str
+
+
 def _parse_version(version_str: str) -> tuple[int, ...]:
-    """Parse a version string like '2.1.0' into a comparable tuple."""
-    cleaned = version_str.lstrip("vV").strip()
+    """Parse '2.1.0' (or 'v2.1.0-rc1') into a comparable tuple."""
+    cleaned = version_str.strip().lstrip("vV").split("-")[0]
     parts: list[int] = []
     for part in cleaned.split("."):
         try:
@@ -407,7 +412,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
             logger.debug("Skipping prerelease %r", latest_version)
             return _no_update(current_version)
 
-        if _parse_version(latest_version) <= _parse_version(current_version):
+        if _version_key(latest_version) <= _version_key(current_version):
             return _no_update(current_version)
 
         asset = _find_exe_asset(release_data.get("assets", []))
@@ -753,7 +758,7 @@ def is_post_update_launch(current_version: str) -> bool:
     expected = marker.get("expected_version", "")
     if not expected:
         return False
-    return _parse_version(current_version) >= _parse_version(expected)
+    return _version_key(current_version) >= _version_key(expected)
 
 
 def verify_pending_update(current_version: str) -> dict | None:
@@ -778,7 +783,7 @@ def verify_pending_update(current_version: str) -> dict | None:
     installer_failed = bool(result) and result.get("exit_code") != 0
 
     expected = marker.get("expected_version", "")
-    version_ok = bool(expected) and _parse_version(current_version) >= _parse_version(expected)
+    version_ok = bool(expected) and _version_key(current_version) >= _version_key(expected)
     if version_ok and not installer_failed:
         # Update succeeded.
         clear_pending_marker()

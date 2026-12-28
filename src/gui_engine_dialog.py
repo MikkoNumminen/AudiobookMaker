@@ -247,9 +247,9 @@ class EngineManagerView(ctk.CTkFrame):
 
         gpu = detect_gpu()
         if gpu.has_nvidia:
-            vram_gb = gpu.vram_mb / 1024
+            memory = f"  ({gpu.vram_mb / 1024:.1f} GB VRAM)" if gpu.vram_mb else ""
             self._gpu_label.configure(
-                text=f"  {self._s('gpu')}: {gpu.gpu_name}  ({vram_gb:.1f} GB VRAM)",
+                text=f"  {self._s('gpu')}: {gpu.gpu_name}{memory}",
                 text_color="green",
             )
         else:

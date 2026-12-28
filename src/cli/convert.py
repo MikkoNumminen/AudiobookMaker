@@ -526,7 +526,8 @@ def _run_inner(
             )
             if not ok:
                 print(
-                    f"Error: insufficient disk space at {output_path}. "
+                    f"Error: insufficient disk space for {output_path} "
+                    "or for the working files in the temporary folder. "
                     f"Free: {free_mb:.0f} MB, required (estimate): {need_mb:.0f} MB. "
                     "Free up space or pass --output to a drive with more free space.",
                     file=sys.stderr,
