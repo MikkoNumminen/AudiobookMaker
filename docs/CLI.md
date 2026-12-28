@@ -16,10 +16,11 @@ without a window.
 
 ## Quick start
 
-Install from the repo, verify it works, and convert your first book in three
-commands.
+From a clone of the repo: install, verify that it works, and convert your first
+book.
 
 ```bash
+pip install -r requirements.txt
 pip install -e .
 audiobookmaker-cli doctor
 audiobookmaker-cli convert book.pdf
@@ -46,20 +47,26 @@ Clone the repo and install in editable mode:
 ```bash
 git clone https://github.com/MikkoNumminen/AudiobookMaker
 cd AudiobookMaker
+pip install -r requirements.txt
 pip install -e .
 ```
 
+The first line installs the packages the app needs, the second one the command.
 The `audiobookmaker-cli` console script (and the back-compat `audiobookmaker`
 alias) is registered by `pyproject.toml`. After installation both are on your
 PATH so you can run them from any directory.
 
 ### Standalone binary
 
-A standalone Windows binary (`audiobookmaker-cli.exe`) is planned as a future
-release artifact — a self-contained zip with ffmpeg bundled so nothing else
-needs to be installed. It is not available yet. Watch the
-[releases page](https://github.com/MikkoNumminen/AudiobookMaker/releases) for
-the first `AudiobookMaker-CLI-*.zip` asset.
+Every release has a Windows zip that needs neither Python nor ffmpeg:
+`AudiobookMaker-CLI-<version>-windows-x64.zip` on the
+[releases page](https://github.com/MikkoNumminen/AudiobookMaker/releases).
+Unpack it into a folder of its own and add that folder to your PATH.
+
+The program in it is called `audiobookmaker.exe`, so write `audiobookmaker`
+where this page says `audiobookmaker-cli`. The installed app's program has the
+same name on Windows. If both folders are on the PATH, the one that comes first
+is started.
 
 ---
 
@@ -79,7 +86,7 @@ printed when synthesis finishes.
 Override any setting for a single run without changing your saved config:
 
 ```bash
-audiobookmaker-cli convert book.epub --engine piper --language fi --voice fi_FI-aho-medium
+audiobookmaker-cli convert book.epub --engine piper --language fi --voice fi_FI-harri-medium
 ```
 
 Chatterbox supports both Finnish (Isoäiti) and English (Grandmom). The voice
@@ -789,12 +796,13 @@ Event kinds:
 |------|------|
 | `log` | Informational message |
 | `chunk` | One synthesis chunk completed |
+| `chunk_skipped` | The engine could not speak a chunk, so its text is missing from the MP3; `text` has the start of it |
 | `chapter_start` | A chapter is starting |
 | `chapter_done` | A chapter finished |
 | `full_done` | All chapters merged into the final MP3 |
 | `done` | Synthesis complete; `output_path` is set |
 | `skipped` | `--overwrite skip` short-circuited the run because `output_path` already existed; no synthesis happened, `output_path` is set to the existing file |
-| `error` | A recoverable error; `raw_line` has the message |
+| `error` | The run failed; `raw_line` has the message. The exit code is 4 |
 | `exit` | Subprocess exited; `returncode` is set |
 
 The `done` event carries the final output path:
@@ -827,16 +835,6 @@ The following capabilities exist in the repo but are not part of the
 from audio sources. They run directly as `python scripts/voice_pack_*.py`
 and are documented separately. They are not wrapped under the
 `audiobookmaker-cli` entry point.
-
-**Standalone binary.** A PyInstaller-frozen `audiobookmaker-cli.exe` for users
-who do not have Python is in progress. The spec file
-`audiobookmaker_cli.spec` is a parallel task and has not shipped in a
-release yet.
-
-**Auto-doc generator.** The `<!-- BEGIN_GENERATED_REFERENCE -->` block in
-the Subcommand reference section above will be filled by
-`scripts/render_cli_help.py` once that script lands. Until then the
-section contains only the hand-written index table.
 
 ---
 

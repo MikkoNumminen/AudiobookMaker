@@ -307,7 +307,9 @@ one-take run, so rerunning an old output folder with `--takes` renders
 everything again instead of reusing unchecked chunks.
 
 ```bash
-.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py \n  --text-file story.txt --out .local/audiobooks/story \n  --voice-pack .local/voice_packs/<pack> --takes 3
+.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py \
+  --text-file story.txt --out .local/audiobooks/story \
+  --voice-pack .local/voice_packs/<pack> --takes 3
 ```
 
 ## What still needs a human

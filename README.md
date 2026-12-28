@@ -118,8 +118,9 @@ Requires Python ≥ 3.10, PyTorch ≥ 2.5 with CUDA ≥ 12.0, NVIDIA GPU with ~8
 - **Automatic chapter detection.**
 - **Context-aware sentence splitter** handling Finnish and English abbreviations, initials, decimals, and domain names.
 - **Finnish text normalizer** with 24 normalization passes covering `-ismi` / `-tio` stems, abbreviations, ordinals, numbers inflected to fit their noun (`5 minuutin` → "viiden minuutin"), dates, clock times, Latin phrases, Roman numerals, compound-word seam splitting, colon-suffixed numerals (`20:een`), colon ratios (`1:5` → "yksi viiteen"), case clitics on acronyms (`README:en`), space-separated thousands (`3 755 242`), version numbers (`3.20.0`), maths symbols, and acronym handling. 480+ unit tests for this module alone. The reason this is here at all is that Finnish TTS pronunciation gets weird in predictable ways, and the normalizer is what makes the difference between "robotic" and "audiobook-grade".
-- **Preview button** — auditions an engine + voice on short text before committing to a full conversion. Use it. A 6-hour conversion in the wrong voice is no fun.
-- **Make sample** — synthesizes only the first ~30 seconds and saves it next to where the full run would land, so you can A/B engines or voices in under a minute.
+- **Test voice** speaks a short sentence in the chosen engine and voice. Use it before a full conversion. A 6-hour conversion in the wrong voice is no fun.
+- **Make sample** synthesizes only the first ~30 seconds and saves it next to where the full run would land, so you can A/B engines or voices in under a minute.
+- **Preview** plays the last finished MP3.
 - **Import voice pack** — point the GUI at a voice pack folder produced by the dev-only voice-cloning pipeline and the cloned voice appears in the Voice dropdown.
 - **Voice design text field** for natural-language voice direction (VoxCPM2 only).
 - **Session memory** — remembers last-used engine, voice, language, speed, reference audio, and voice description between runs (`~/.audiobookmaker/config.json`).
@@ -168,7 +169,7 @@ If you don't trust an unsigned installer (a reasonable default), build it yourse
 3. Choose TTS engine from the dropdown. **Edge-TTS** is the default and the right answer unless you have a specific reason otherwise.
 4. Pick **Language** (Finnish / English).
 5. Pick a **Voice**.
-6. Click **Preview** to hear a short clip. If you don't like it, change it now, not after a 6-hour conversion.
+6. Click **Test voice** to hear the voice, or **Make sample** to hear the start of your book. If you don't like it, change it now, not after a 6-hour conversion.
 7. (Chatterbox / VoxCPM2 only) Optionally **Import voice pack** if you have one from the dev-only voice-cloning pipeline, or provide a reference audio clip (VoxCPM2 zero-shot), and/or a voice description like `warm baritone elderly male` (VoxCPM2).
 8. Adjust speech rate if needed.
 9. Click **Convert**. Progress bar updates as it runs.

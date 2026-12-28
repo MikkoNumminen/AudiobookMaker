@@ -169,11 +169,16 @@ Edge-TTS and Piper ignore this flag. See
 [english_grandmom.md](english_grandmom.md) for context on when this
 helps and when it doesn't.
 
-**Pipe text or files in.** A `-` in place of the input means "read
-stdin." Binary inputs (`pdf`/`epub`/`docx`) need `--input-format`:
+**Text from the web.** Save it to a file and convert the file:
 ```powershell
+curl.exe -s -o poem.txt https://example.com/poem.txt
+audiobookmaker-cli convert poem.txt
+```
+A `-` in place of the input means "read stdin", and `--input-format` says
+what comes in. Do not pipe text to it in Windows PowerShell, which turns
+every ä and ö into a question mark. In cmd it works:
+```bat
 type mybook.txt | audiobookmaker-cli convert - --input-format txt
-curl -s https://example.com/poem.txt | audiobookmaker-cli preview -
 ```
 
 **Watch the run.** Standard verbosity / log-level controls at the root:
@@ -187,7 +192,8 @@ audiobookmaker-cli --log-level debug convert ...    # explicit
 `-q` for `--quiet`, `-j` for `--json`:
 ```powershell
 audiobookmaker-cli c mybook.pdf -q
-audiobookmaker-cli c mybook.pdf -j | jq -r 'select(.kind=="done") | .output_path'
+$done = audiobookmaker-cli c mybook.pdf -j | ConvertFrom-Json | Where-Object kind -eq done
+$done.output_path
 ```
 
 ---

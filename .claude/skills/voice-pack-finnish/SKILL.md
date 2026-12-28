@@ -341,6 +341,7 @@ Package the ref clip directly. No training, no dataset export.
   --tier few_shot \
   --tier-reason "source under ~10 min per speaker — few-shot only" \
   --total-source-minutes <N> \
+  --sample .local/voice_runs/refs/SPEAKER_00.wav \
   --reference .local/voice_runs/refs/SPEAKER_00.wav
 ```
 

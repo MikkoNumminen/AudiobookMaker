@@ -185,9 +185,9 @@ Three action buttons sit next to the dropdowns:
   a sentence boundary) of the input to `<book>_sample.mp3` next to the
   planned full-run target. For Chatterbox the sample is renamed out
   of the runner's nested folder by `_finalize_chatterbox_output_if_needed`.
-- **Preview** — plays the most recent finished MP3 from the session via
-  the OS player. Falls back to a quick text-only synthesis when no MP3
-  exists yet.
+- **Preview** plays the most recent finished MP3 from the session. It is greyed
+  out until there is one. **Test voice**, next to the Voice menu, speaks a
+  short sentence.
 
 Engine-bar callbacks (`_on_language_changed`, `_on_engine_changed`)
 are wired AFTER `_apply_loaded_config()` runs, so loading saved
