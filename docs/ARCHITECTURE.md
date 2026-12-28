@@ -464,7 +464,7 @@ src/
   synthesis_orchestrator.py  # input → output routing (parse + dispatch)
   engine_registry.py         # single import point for in-tree engines
   auto_updater.py            # GitHub polling, download, apply_update()
-  cleanup.py                 # old-install detection + MP3 rescue
+  cleanup.py                 # old-install + broken-shortcut removal
   single_instance.py         # mutex against multiple app copies
   launcher_bridge.py         # ChatterboxRunner + ProgressEvent
   engine_installer.py        # in-app Chatterbox installer

@@ -9,13 +9,14 @@ auto-updates, or stale icons.
 This module:
   - Detects old installs in known locations
   - Detects orphan .lnk shortcuts that point to deleted exes
-  - Removes old copies by deleting their files, never by running their
-    uninstaller (see remove_old_install)
-  - Never touches the currently running install, nor the one the installer
-    has on record
+  - Removes old copies by deleting their program files, never by running
+    their uninstaller, and never touches the user's own files beside them
+    (see remove_old_install)
+  - Never touches the currently running install, the one the installer has on
+    record, or a copy this Windows account did not install
 
-Designed to be called on app startup so the user is offered a one-click
-cleanup dialog whenever stale stuff is found.
+Runs on every start of the installed app, without asking. That is why it may
+only ever delete files that are certainly ours.
 """
 
 from __future__ import annotations
@@ -96,6 +97,66 @@ def _is_audiobook_install(directory: Path) -> bool:
     return (directory / "_internal").is_dir() or (directory / "ffmpeg.exe").is_file()
 
 
+def _installed_by_this_account(directory: Path) -> bool:
+    """True when our installer put this copy here for the current account.
+
+    Only such a copy may be removed without asking. Anything else is someone
+    else's: another Windows account's install (its record is in that
+    account's registry, so it looks unrecorded from here), a copy made by
+    hand, or the unpacked command-line build, whose audiobookmaker.exe
+    Windows does not tell apart from AudiobookMaker.exe. When in doubt, False.
+    """
+    uninstaller = directory / "unins000.exe"
+    if sys.platform != "win32" or not uninstaller.is_file():
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD)]
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+    SE_FILE_OBJECT, OWNER, TOKEN_QUERY, TOKEN_USER = 1, 1, 0x0008, 1
+    owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    if advapi32.GetNamedSecurityInfoW(
+        str(uninstaller), SE_FILE_OBJECT, OWNER, ctypes.byref(owner),
+        None, None, None, ctypes.byref(descriptor),
+    ):
+        return False
+    token = wintypes.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)
+        ):
+            return False
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, TOKEN_USER, None, 0, ctypes.byref(size))
+        user = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(
+            token, TOKEN_USER, user, size, ctypes.byref(size)
+        ):
+            return False
+        # TOKEN_USER starts with the pointer to the account's SID.
+        return bool(advapi32.EqualSid(owner, ctypes.c_void_p.from_buffer(user)))
+    finally:
+        if token:
+            kernel32.CloseHandle(token)
+        kernel32.LocalFree(descriptor)
+
+
 def _dir_size_mb(directory: Path) -> float:
     """Approximate size of a directory in MB. Best-effort, ignores errors."""
     total = 0
@@ -134,7 +195,7 @@ def _recorded_install_dir() -> Optional[Path]:
 
 
 def find_old_installs(current_exe: Optional[Path] = None) -> list[OldInstall]:
-    """Return all AudiobookMaker installs that are NOT the currently running one.
+    """Return this account's AudiobookMaker installs that are NOT the running one.
 
     The copy the installer has on record is left out too. It is the one
     installed last, so when it is not the running copy, the person started a
@@ -168,6 +229,8 @@ def find_old_installs(current_exe: Optional[Path] = None) -> list[OldInstall]:
         if real in (current_dir, recorded_dir):
             continue
         if not _is_audiobook_install(real):
+            continue
+        if not _installed_by_this_account(real):
             continue
 
         exe = real / "AudiobookMaker.exe"
@@ -342,6 +405,11 @@ def find_orphan_shortcuts() -> list[OrphanShortcut]:
             target = _read_shortcut_target(lnk)
             if target is None:
                 continue
+            # Only a shortcut to the program itself can be a leftover of ours,
+            # and a missing drive is unplugged, not proof of a deleted app.
+            if (os.path.basename(target).lower() != "audiobookmaker.exe"
+                    or not os.path.exists(os.path.splitdrive(target)[0] + os.sep)):
+                continue
             if not os.path.isfile(target):
                 orphans.append(OrphanShortcut(
                     shortcut_path=lnk,
@@ -356,96 +424,13 @@ def find_orphan_shortcuts() -> list[OrphanShortcut]:
 # ---------------------------------------------------------------------------
 
 
-def _rescue_user_mp3s(install_dir: Path, rescue_to: Optional[Path]) -> int:
-    """Move user MP3s out of an install dir before it's removed.
-
-    Covers both output-folder layouts we have shipped:
-      * v3.3+ — MP3s at the install root (e.g. AudiobookMaker\\book.mp3)
-      * v3.2 and earlier — MP3s under `audiobooks\\` inside the install
-
-    Returns the number of files rescued. Never raises. If *rescue_to* is
-    None, falls back to %USERPROFILE%\\Documents\\AudiobookMaker\\rescued
-    so the user never loses generated audio.
-    """
-    if rescue_to is None:
-        docs = Path(os.environ.get("USERPROFILE", ".")) / "Documents"
-        rescue_to = docs / "AudiobookMaker" / "rescued"
-
-    rescued = 0
-    sources: list[Path] = []
-    # Root MP3s (new layout)
-    sources.extend(p for p in install_dir.glob("*.mp3") if p.is_file())
-    # Legacy audiobooks/ subfolder — take *.mp3 recursively
-    legacy = install_dir / "audiobooks"
-    if legacy.is_dir():
-        sources.extend(p for p in legacy.rglob("*.mp3") if p.is_file())
-
-    if not sources:
-        return 0
-
-    try:
-        rescue_to.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return 0
-
-    for src in sources:
-        # Avoid overwriting: prefix with install dir name if a clash.
-        dest = rescue_to / src.name
-        if dest.exists():
-            dest = rescue_to / f"{install_dir.name}__{src.name}"
-        try:
-            shutil.move(str(src), str(dest))
-            rescued += 1
-        except OSError:
-            pass
-    return rescued
+# Everything our installers have ever put directly in the install folder. Any
+# other file there belongs to the user.
+_PROGRAM_FILES = ("AudiobookMaker.exe", "ffmpeg.exe", "unins000.exe", "unins000.dat")
 
 
-def _holds_conversion_work(directory: Path) -> bool:
-    """True when a folder holds conversion output, a cache or progress.
-
-    The default output folder of a frozen install is the install folder, so
-    an old install can hold whole books' chunk caches (``<run>/.chunks``) and
-    MP3s next to its program files, at any depth if the person picked a
-    subfolder. Those are what Continue resumes from. The bundled program
-    folder ``_internal`` is not searched. A folder that cannot be searched
-    counts as holding work: when in doubt, keep.
-    """
-    work_suffixes = {".mp3", ".wav", ".m4b", ".m4a"}
-
-    def onerror(_exc: OSError) -> None:
-        raise _exc
-
-    try:
-        for root, dirs, files in os.walk(directory, onerror=onerror):
-            if Path(root) == directory:
-                dirs[:] = [d for d in dirs if d.lower() != "_internal"]
-            # Case-blind, like the Windows file system.
-            if (".chunks" in {d.lower() for d in dirs}
-                    or ".progress.json" in {f.lower() for f in files}):
-                return True
-            if any(Path(f).suffix.lower() in work_suffixes for f in files):
-                return True
-    except OSError:
-        return True
-    return False
-
-
-def _remove_program_files(directory: Path) -> None:
-    """Delete only what the installer puts in an install folder."""
-    for name in ("AudiobookMaker.exe", "unins000.exe", "unins000.dat"):
-        try:
-            (directory / name).unlink()
-        except OSError:
-            pass
-    shutil.rmtree(directory / "_internal", ignore_errors=True)
-
-
-def remove_old_install(
-    install: OldInstall,
-    rescue_to: Optional[Path] = None,
-) -> tuple[bool, str]:
-    """Remove an old install by deleting its files.
+def remove_old_install(install: OldInstall) -> tuple[bool, str]:
+    """Remove an old install's program files, and nothing else.
 
     Its uninstaller (unins000.exe) is never run. Every copy is installed
     under the same Inno AppId, so they share one uninstall record and one
@@ -456,14 +441,10 @@ def remove_old_install(
     or the folder needs administrator rights) nothing else is touched, so a
     working copy is never left half deleted.
 
-    Before deleting, any *.mp3 the user generated (either at the install
-    root or inside the legacy `audiobooks\\` subfolder) is moved to
-    *rescue_to* (default: ~/Documents/AudiobookMaker/rescued) so the
-    user never loses audiobooks they made with an earlier version.
-
-    A folder that holds conversion work (see _holds_conversion_work) loses
-    only its program files: deleting the whole tree would take the caches a
-    half-finished book resumes from, and anything else the user kept there.
+    The install folder is also the default output folder, so people keep
+    finished books, half-finished ones and their own documents in it. This
+    runs without asking, so all of that stays exactly where it is, and the
+    folder itself goes only when nothing is left in it.
 
     Returns (success, message). Never raises.
     """
@@ -472,22 +453,19 @@ def remove_old_install(
     except OSError as exc:
         return (False, f"Left in place, in use or protected: {exc}")
 
-    rescued = _rescue_user_mp3s(install.path, rescue_to)
-    rescue_note = f" (rescued {rescued} MP3)" if rescued else ""
-
-    if _holds_conversion_work(install.path):
-        _remove_program_files(install.path)
-        return (True, f"Program files removed; conversion files kept{rescue_note}")
-
+    for name in _PROGRAM_FILES:
+        try:
+            (install.path / name).unlink()
+        except OSError:
+            pass
+    shutil.rmtree(install.path / "_internal", ignore_errors=True)
     try:
-        shutil.rmtree(install.path, ignore_errors=False)
-        return (True, f"Directory removed{rescue_note}")
-    except OSError as exc:
-        # Best-effort second pass with ignore_errors
-        shutil.rmtree(install.path, ignore_errors=True)
-        if install.path.exists():
-            return (False, f"Could not fully remove: {exc}{rescue_note}")
-        return (True, f"Directory removed (some files locked){rescue_note}")
+        install.path.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return (True, "Program files removed; other files kept")
+    return (True, "Directory removed")
 
 
 def remove_orphan_shortcut(shortcut: OrphanShortcut) -> tuple[bool, str]:

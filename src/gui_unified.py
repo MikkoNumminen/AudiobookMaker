@@ -2516,13 +2516,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 if not old and not orphans:
                     return
 
-                # Rescue user MP3s from any old install into the currently
-                # running install's output folder (the new v3.3+ default:
-                # {app} root). Users never lose audiobooks to cleanup.
-                rescue_dir = self._default_output_dir()
                 removed = 0
                 for inst in old:
-                    ok, msg = remove_old_install(inst, rescue_to=rescue_dir)
+                    ok, msg = remove_old_install(inst)
                     if ok:
                         removed += 1
                         self.after(0, lambda p=inst.path, m=msg:
