@@ -134,7 +134,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
             "'skip': exit 0 immediately if the finished audiobook exists; nothing is "
             "synthesized. Useful in batch loops. "
             "'fresh': make every chunk again instead of reusing cached ones; "
-            "overwrite the output file."
+            "overwrite the output file. With one MP3 per chapter, a run that was "
+            "cut off goes on after its last finished chapter, unless 'fresh' is "
+            "given."
         ),
     )
     add_synthesis_output_mode_flag(p)
@@ -243,7 +245,9 @@ def _is_finished(output_path: str, output_mode: str, input_path: str) -> bool:
     if not target.is_dir():
         return False
     try:
-        from src.synthesis_orchestrator import parse_book
+        from src.synthesis_orchestrator import UNFINISHED_FILE, parse_book
+        if (target / UNFINISHED_FILE).exists():
+            return False
         chapters = parse_book(input_path, ocr=False).chapters
     except Exception:
         return False
@@ -610,6 +614,7 @@ def _run_inner(
             ref_audio=ref_audio,
             voice_description=voice_description,
             rate=rate,
+            fresh=(overwrite == "fresh"),
             sample_text=sample_text,
             json_mode=json_mode,
             quiet=quiet,
@@ -628,6 +633,7 @@ def _run_inprocess(
     ref_audio: Optional[str],
     voice_description: Optional[str],
     rate: Optional[str],
+    fresh: bool = False,
     sample_text: Optional[str],
     json_mode: bool,
     quiet: bool,
@@ -662,6 +668,7 @@ def _run_inprocess(
             voice_description=voice_description,
             rate=rate,
             output_mode=output_mode,
+            fresh=fresh,
         )
 
     result_code = EXIT_OK

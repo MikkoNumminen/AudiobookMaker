@@ -59,6 +59,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-026 | open | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
 | F-027 | open | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
 | F-028 | open | voice packs | Adapters trained with the old loss should be trained again |
+| F-029 | open | OCR | After Cancel, another scanned book waits for the abandoned reading |
 
 ## Entries
 
@@ -478,3 +479,16 @@ Status values: `open`, `fixed`, `dropped`.
   with the old one by transcript and by ear, and then decide whether LoRA
   packs still need the 120-character chunk limit. Needs the GPU for about an
   hour per pack.
+
+### F-029: After Cancel, another scanned book waits for the abandoned reading
+
+- **Status:** open, low priority.
+- **Found:** 2026-12-29, in the second review of the whole code base.
+- **What:** Cancel gives up waiting for text recognition at once, but the
+  reading itself goes on in the background, because the library cannot be
+  stopped and runs one job at a time in a process. The same book converted
+  again uses that result. A different scanned book waits until the first one
+  has been read to the end.
+- **Fix idea:** run text recognition in a process of its own that Cancel can
+  end. The installed app has no Python to start for that, so it would need a
+  hidden start option of its own program.

@@ -17,7 +17,6 @@ import pytest
 from src.launcher_bridge import ProgressEvent
 from src.pdf_parser import BookMetadata, Chapter, ParsedBook
 from src.synthesis_orchestrator import (
-    chapters_output_dir,
     ChatterboxBuildError,
     ChatterboxRequest,
     InprocessRequest,
@@ -1190,21 +1189,6 @@ def test_build_chatterbox_cleanup_is_idempotent_and_forgiving(
     # cleanup() must not raise.
     plan.cleanup()
     assert plan.cleanup_files == []
-
-
-class TestChaptersOutputDir:
-    def test_named_after_the_planned_mp3(self, tmp_path):
-        assert chapters_output_dir(str(tmp_path / "book.mp3")) == str(tmp_path / "book_chapters")
-
-    def test_an_empty_folder_is_reused(self, tmp_path):
-        (tmp_path / "book_chapters").mkdir()
-        assert chapters_output_dir(str(tmp_path / "book.mp3")) == str(tmp_path / "book_chapters")
-
-    def test_two_runs_never_share_a_folder(self, tmp_path):
-        for name in ("book_chapters", "book_chapters_2"):
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "01_x.mp3").write_bytes(b"x")
-        assert chapters_output_dir(str(tmp_path / "book.mp3")) == str(tmp_path / "book_chapters_3")
 
 
 class TestPerChapterRun:

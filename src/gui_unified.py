@@ -63,11 +63,11 @@ from src.pdf_parser import (
 from src.epub_parser import parse_epub
 from src.synthesis_orchestrator import (
     InprocessRequest,
-    chapters_output_dir,
     can_write_to,
     default_output_dir,
     needs_ocr,
     next_available_numbered_path,
+    read_opening,
     reserve_output_path,
     parse_book,
     run_inprocess_synthesis,
@@ -3082,10 +3082,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         tmp_path: Optional[str] = None
         try:
             if text is None:
-                text = parse_book(
-                    book_path,
-                    ocr_language=tesseract_lang_for(options["language"]),
-                ).full_text
+                if needs_ocr(book_path):
+                    self.after(0, lambda: self._status_label_val.configure(
+                        text=self._s("ocr_reading")))
+                text = read_opening(
+                    book_path, tesseract_lang_for(options["language"]))
+                self.after(0, lambda: self._status_label_val.configure(
+                    text=self._s("listening")))
             text = text.strip()[:1000]
             if not text:
                 raise ValueError(self._s("listen_no_text"))
@@ -3640,10 +3643,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             and self._current_output_mode() == "chapters"
             and engine is not None and engine.supports_per_chapter
         )
-        if per_chapter:
-            output_path = chapters_output_dir(output_path)
         self._append_log(f"Engine: {engine_id}")
-        self._append_log(f"Output: {output_path}")
+        if not per_chapter:  # the folder is picked when the book is read
+            self._append_log(f"Output: {output_path}")
         # Capture input on the main thread (thread-safe).
         if text_override is not None:
             input_mode = "text"
@@ -3666,13 +3668,42 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             **self._voice_options(),
             rate=self._current_rate(),
             output_mode="per-chapter" if per_chapter else "single",
+            pick_folder=per_chapter,
         )
+        cancelled = self._cancel_flag.is_set
 
-        threading.Thread(
-            target=run_inprocess_synthesis,
-            args=(request, self._event_queue.put, self._cancel_flag.is_set),
-            daemon=True, name=f"tts-{engine_id}",
-        ).start()
+        def speak(ready: InprocessRequest) -> None:
+            threading.Thread(
+                target=run_inprocess_synthesis,
+                args=(ready, self._event_queue.put, cancelled),
+                daemon=True, name=f"tts-{engine_id}",
+            ).start()
+
+        if input_mode != "pdf":
+            speak(request)
+            return
+        # Reading a book with scanned pages takes minutes, and Cancel must not
+        # wait for the last page.
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["scanned"] = needs_ocr(pdf_path)
+                result["book"] = parse_book(
+                    pdf_path, ocr_language=tesseract_lang_for(request.language))
+            except Exception as exc:
+                logger.exception("Convert: could not read the book")
+                result["error"] = str(exc)
+
+        def done() -> None:
+            if "error" in result:
+                self._fail(result["error"])
+            else:
+                self._status_label_val.configure(text=self._s("converting"))
+                speak(replace(request, book=result["book"]))
+
+        self._run_off_thread(work, done, self._finish_cancelled,
+                             lambda: self._show_reading(result))
 
     # Note: _relay_chatterbox_events lives ONLY on SynthMixin. An earlier copy
     # here shadowed it but lacked the try/except crash guard, so a poll_event

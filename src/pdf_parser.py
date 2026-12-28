@@ -776,6 +776,11 @@ def _hide_ocr_console_windows() -> None:
 _OCR_LOCK = threading.Lock()
 
 
+def ocr_is_running() -> bool:
+    """True while pages are being read, also after the user has cancelled."""
+    return _OCR_LOCK.locked()
+
+
 def _run_ocr_fallback(
     source_path: str,
     ocr_language: str,
@@ -865,6 +870,7 @@ def parse_pdf(
     ocr_language: str = "",
     ocr_cache_dir: Path | None = None,
     ocr: bool = True,
+    ocr_max_pages: int | None = None,
 ) -> ParsedBook:
     """Parse a PDF file into a ParsedBook.
 
@@ -882,6 +888,8 @@ def parse_pdf(
             by source-content hash. When None, the OS temp dir is used.
         ocr: False never runs OCR, which can take minutes. For estimates and
             anything on the UI thread.
+        ocr_max_pages: OCR only this many pages from the start. The others are
+            listed as unread.
 
     Returns:
         ParsedBook with metadata and chapters.
@@ -907,8 +915,9 @@ def parse_pdf(
     doc.close()
 
     if ocr and (unread or not pages):
+        # A partial result has another name in the cache (see _ocr_pages).
         ocr_pdf = _run_ocr_fallback(
-            file_path, ocr_language, ocr_cache_dir, unread)
+            file_path, ocr_language, ocr_cache_dir, unread[:ocr_max_pages])
         if ocr_pdf is not None:
             with fitz.open(str(ocr_pdf)) as ocr_doc:
                 pages, unread = _extract_pages(ocr_doc)

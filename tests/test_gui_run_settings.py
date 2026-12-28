@@ -251,8 +251,8 @@ def test_a_preview_reads_any_kind_of_book_off_the_ui_thread(app, tmp_path):
     engine = SimpleNamespace(display_name="E", synthesize=MagicMock())
     app._listening = True
     with patch.object(app, "after"), patch("src.gui_unified._audio_player"), \
-            patch("src.gui_unified.parse_book",
-                  return_value=SimpleNamespace(full_text="Luku yksi.")) as parse:
+            patch("src.gui_unified.read_opening",
+                  return_value="Luku yksi.") as parse:
         app._listen_worker(
             None, "book.epub", engine, Voice("v", "V", "fi"), "+0%",
             {"language": "fi", "reference_audio": None, "voice_description": None})

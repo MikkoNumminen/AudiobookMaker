@@ -275,7 +275,7 @@ Convert a book file (PDF, EPUB, TXT, or DOCX) to an MP3 audiobook.
 | `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
 | `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
 | `--dry-run` | Print what would happen without synthesizing. |
-| `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks. 'skip': exit 0 immediately if the finished audiobook exists; nothing is synthesized. Useful in batch loops. 'fresh': make every chunk again instead of reusing cached ones; overwrite the output file. |
+| `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks. 'skip': exit 0 immediately if the finished audiobook exists; nothing is synthesized. Useful in batch loops. 'fresh': make every chunk again instead of reusing cached ones; overwrite the output file. With one MP3 per chapter, a run that was cut off goes on after its last finished chapter, unless 'fresh' is given. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
 | `--json` | Emit one ProgressEvent per line (NDJSON); see docs/CLI.md for the event schema. |
 | `--quiet` | Suppress progress; print only the final output path (or directory in per-chapter mode). |

@@ -84,3 +84,30 @@ def test_sample_of_a_scan_is_read_off_the_ui_thread(app):
     start.assert_called_once_with("Recognised text.")
     assert seen[0][0] is False and seen[0][1] in ("fin", "eng")
     assert app._synth_running  # so nothing else can start meanwhile
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_edge_and_piper_read_the_scan_off_the_ui_thread_too(app, cancel):
+    release, book = threading.Event(), SimpleNamespace(full_text="Text.")
+
+    def parse(path, *, ocr_language=""):
+        release.wait(10)
+        return book
+
+    app._set_running_state()
+    with patch("src.gui_unified.needs_ocr", return_value=True), \
+            patch("src.gui_unified.parse_book", side_effect=parse), \
+            patch("src.gui_unified.run_inprocess_synthesis") as speak:
+        app._start_inprocess_engine("edge")
+        shown = app._s("ocr_reading")
+        _wait(app, lambda: app._status_label_val.cget("text") == shown)
+        speak.assert_not_called()
+        if cancel:
+            app._request_cancel()
+            _wait(app, lambda: not app._synth_running)
+            release.set()
+            speak.assert_not_called()
+        else:
+            release.set()
+            _wait(app, lambda: speak.called)
+            assert speak.call_args.args[0].book is book

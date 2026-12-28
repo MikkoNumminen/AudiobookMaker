@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import os
 import re
 import shutil
@@ -33,6 +34,7 @@ from typing import Callable, Optional
 
 from src.docx_parser import parse_docx
 from src.epub_parser import parse_epub
+from src.file_moves import discard, part_path
 from src.launcher_bridge import (
     ChatterboxRunner,
     ProgressEvent,
@@ -42,6 +44,7 @@ from src.ocr_path import is_ocr_available, tesseract_lang_for
 from src.pdf_parser import (
     BookMetadata,
     Chapter,
+    EmptyPDFError,
     ParsedBook,
     parse_pdf,
     scanned_pages,
@@ -70,6 +73,7 @@ def parse_book(
     ocr_language: str = "",
     ocr_cache_dir: Path | None = None,
     ocr: bool = True,
+    ocr_max_pages: int | None = None,
 ) -> ParsedBook:
     """Route a book-shaped file to the right parser by extension.
 
@@ -86,7 +90,7 @@ def parse_book(
     ``src.ocr_path.tesseract_lang_for(cfg.language)`` to derive it from
     the TTS book language at the boundary. EPUB / TXT ignore it.
     ``ocr=False`` skips OCR, which can take minutes: use it for estimates and
-    on the UI thread.
+    on the UI thread. ``ocr_max_pages`` limits it to the first scanned pages.
     """
     ext = Path(file_path).suffix.lower()
     if ext == ".pdf":
@@ -95,6 +99,7 @@ def parse_book(
             ocr_language=ocr_language,
             ocr_cache_dir=ocr_cache_dir,
             ocr=ocr,
+            ocr_max_pages=ocr_max_pages,
         )
     if ext == ".epub":
         return parse_epub(file_path)
@@ -124,7 +129,21 @@ def parse_book(
         ocr_language=ocr_language,
         ocr_cache_dir=ocr_cache_dir,
         ocr=ocr,
+        ocr_max_pages=ocr_max_pages,
     )
+
+
+def read_opening(file_path: str, ocr_language: str = "") -> str:
+    """The text a preview needs. Of a scanned book only the first pages are
+    read: the whole of it takes minutes, for a few spoken sentences."""
+    try:
+        text = parse_book(file_path, ocr=False).full_text
+    except EmptyPDFError:
+        text = ""
+    if len(text.strip()) < 200 and needs_ocr(file_path):
+        text = parse_book(file_path, ocr_language=ocr_language,
+                          ocr_max_pages=5).full_text
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -205,21 +224,73 @@ def can_write_to(folder: str | Path) -> bool:
     return True
 
 
-def chapters_output_dir(output_path: str) -> str:
-    """Folder for a one-MP3-per-chapter run planned as ``output_path``.
+# Kept in a folder of chapter MP3s until the last one is made: what the folder
+# is of, and which files are finished.
+UNFINISHED_FILE = ".abm_unfinished.json"
+
+
+def _read_unfinished(folder: Path) -> dict:
+    try:
+        record = json.loads((folder / UNFINISHED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _write_unfinished(folder: Path, digest: str, made: list[str]) -> None:
+    path = folder / UNFINISHED_FILE
+    part = part_path(path)
+    try:
+        part.write_text(json.dumps({"digest": digest, "made": made}),
+                        encoding="utf-8")
+        os.replace(part, path)
+    except OSError:
+        discard(part)  # the next try then makes the chapters again
+
+
+def _name_lock(path: str | Path):
+    """A lock on an output name, so that two windows never pick the same."""
+    from src.process_lock import single_ml_subprocess_lock
+
+    key = os.path.normcase(os.path.abspath(path)).encode("utf-8")
+    return single_ml_subprocess_lock(
+        "abm_out_" + hashlib.sha256(key).hexdigest()[:20])
+
+
+def open_chapters_dir(output_path: str, digest: str):
+    """Pick the folder for a one-MP3-per-chapter run planned as *output_path*.
 
     ``<dir>/book.mp3`` becomes ``<dir>/book_chapters``, or
     ``<dir>/book_chapters_2`` and so on when that folder already has something
-    in it, so two runs never mix. Plain ``<dir>/book`` is the Chatterbox
-    runner's own folder, where it writes chapter files with the same names.
+    in it, so two runs never mix. The folder of an unfinished run with the
+    same *digest* (text, voice and speed) comes first: that run goes on there.
+    Plain ``<dir>/book`` is the Chatterbox runner's own folder, where it writes
+    chapter files with the same names.
+
+    Returns ``(folder, lock)``; release the lock after the run.
     """
+    from src.process_lock import LockHeld
+
     planned = Path(output_path)
     base = planned.with_name(f"{planned.stem}_chapters")
-    folder, n = base, 2
-    while folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
-        folder = base.with_name(f"{base.name}_{n}")
-        n += 1
-    return str(folder)
+    unfinished, free = [], []
+    for n in itertools.count(1):
+        folder = base if n == 1 else base.with_name(f"{base.name}_{n}")
+        if not folder.exists():
+            free.append(folder)
+            if len(free) >= 100:
+                break
+        elif folder.is_dir():
+            if _read_unfinished(folder).get("digest") == digest:
+                unfinished.append(folder)
+            elif all(p.name == UNFINISHED_FILE for p in folder.iterdir()):
+                free.append(folder)
+    for folder in unfinished + free:
+        try:
+            return folder, _name_lock(folder).acquire()
+        except LockHeld:
+            pass
+    return free[0], None  # the temp folder cannot be written to
 
 
 # The names suggest_output_path makes for pasted text. Any other number at the
@@ -245,17 +316,14 @@ def reserve_output_path(output_path: str):
     without the lock two windows would pick the same name and the later one
     would replace the other's audiobook. Release the lock after the run.
     """
-    from src.process_lock import LockHeld, single_ml_subprocess_lock
+    from src.process_lock import LockHeld
 
     free = (p for p in _numbered_names(output_path) if not Path(p).exists())
     first = None
     for path in itertools.islice(free, 100):
         first = first or path
-        key = os.path.normcase(os.path.abspath(path)).encode("utf-8")
-        lock = single_ml_subprocess_lock(
-            "abm_out_" + hashlib.sha256(key).hexdigest()[:20])
         try:
-            return path, lock.acquire()
+            return path, _name_lock(path).acquire()
         except LockHeld:
             pass
     return first, None  # the temp folder cannot be written to
@@ -300,6 +368,13 @@ class InprocessRequest:
     'per-chapter' — one MP3 per chapter; ``output_path`` is the
     directory that receives ``01_<chapter>.mp3``, ``02_...``, etc.
     """
+    pick_folder: bool = False
+    """Per chapter only: ``output_path`` is the planned MP3, and the folder is
+    chosen next to it (see open_chapters_dir)."""
+    fresh: bool = False
+    """Per chapter only: make every chapter again."""
+    book: Optional[ParsedBook] = None
+    """The book of ``pdf_path`` when the caller has read it already."""
     rate: Optional[str] = None
     """Speed adjustment in edge-tts notation (e.g. '-25%', '+0%', '+25%',
     '+50%'). None means use the engine default."""
@@ -347,6 +422,7 @@ def run_inprocess_synthesis(
         if is_cancelled():
             raise SynthesisCancelled
 
+    folder_lock = None
     try:
         engine = get_engine(request.engine_id)
         if engine is None:
@@ -357,7 +433,7 @@ def run_inprocess_synthesis(
         if request.input_mode == "pdf":
             if request.pdf_path is None:
                 raise ValueError("pdf input_mode requires pdf_path.")
-            book = parse_book(
+            book = request.book or parse_book(
                 request.pdf_path,
                 ocr_language=tesseract_lang_for(request.language),
             )
@@ -389,13 +465,6 @@ def run_inprocess_synthesis(
         if request.output_mode == "per-chapter":
             # Per-chapter path: synthesize each chapter as its own MP3.
             # output_path is treated as a directory.
-            out_dir = (
-                Path(request.output_path)
-                if request.output_path
-                else default_output_dir() / "chapters"
-            )
-            out_dir.mkdir(parents=True, exist_ok=True)
-
             # Build chapter list: use the parsed book's chapters when
             # available; fall back to a single synthetic chapter so the
             # per-chapter path works for plain-text input_mode too.
@@ -407,15 +476,30 @@ def run_inprocess_synthesis(
 
             from src.tts_engine import NothingToSpeakError
 
+            digest = _chapters_digest(request, voice_id, chapters)
+            planned = request.output_path or str(default_output_dir() / "chapters")
+            if request.pick_folder:
+                out_dir, folder_lock = open_chapters_dir(planned, digest)
+                on_event(ProgressEvent(kind="log", raw_line=f"Output: {out_dir}"))
+            else:
+                out_dir = Path(planned)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            before = {} if request.fresh else _read_unfinished(out_dir)
+            made = [str(name) for name in before.get("made") or []
+                    if before.get("digest") == digest]
+            _write_unfinished(out_dir, digest, made)
+
             chapter_total = len(chapters)
             # As many digits as the last number has, or players sort 100
             # before 11.
             width = max(2, len(str(chapter_total)))
+            # Windows stops at 259 characters: number, "_", title, ".mp3".
+            room = 259 - len(os.path.abspath(out_dir)) - 1 - width - 1 - 4
             saved = 0
             for idx, (title, content) in enumerate(chapters):
                 safe_title = "".join(
                     c if c.isalnum() or c in " -_" else "_" for c in title
-                )[:80].strip()  # a long heading must not overrun MAX_PATH
+                )[:max(8, min(80, room))].strip()
                 out_path = out_dir / f"{idx + 1:0{width}d}_{safe_title}.mp3"
 
                 on_event(ProgressEvent(
@@ -424,6 +508,17 @@ def run_inprocess_synthesis(
                     chapter_idx=idx,
                     chapter_total=chapter_total,
                 ))
+
+                if out_path.name in made and out_path.is_file():
+                    saved += 1
+                    on_event(ProgressEvent(
+                        kind="chapter_done",
+                        output_path=str(out_path),
+                        raw_line=f"Chapter {idx + 1} was made earlier: {out_path}",
+                        chapter_idx=idx,
+                        chapter_total=chapter_total,
+                    ))
+                    continue
 
                 def progress_cb(
                     current: int, total: int, msg: str = "",
@@ -462,6 +557,8 @@ def run_inprocess_synthesis(
                     ))
                     continue
                 saved += 1
+                made.append(out_path.name)
+                _write_unfinished(out_dir, digest, made)
 
                 on_event(ProgressEvent(
                     kind="chapter_done",
@@ -471,6 +568,7 @@ def run_inprocess_synthesis(
                     chapter_total=chapter_total,
                 ))
 
+            discard(out_dir / UNFINISHED_FILE)
             if not saved:
                 raise ValueError("No text to synthesize.")
             on_event(ProgressEvent(
@@ -518,6 +616,23 @@ def run_inprocess_synthesis(
         on_event(ProgressEvent(kind="cancelled", raw_line="Cancelled."))
     except Exception as exc:
         on_event(ProgressEvent(kind="error", raw_line=str(exc)))
+    finally:
+        if folder_lock is not None:
+            folder_lock.release()
+
+
+def _chapters_digest(
+    request: InprocessRequest, voice_id: str, chapters: list[tuple[str, str]],
+) -> str:
+    """What makes two runs the same audiobook. The version belongs to it: an
+    update can read the same text in another way."""
+    from src.auto_updater import APP_VERSION
+    from src.job_state import file_sha256
+
+    return hashlib.sha256(json.dumps([
+        APP_VERSION, request.engine_id, voice_id, request.language, request.rate,
+        file_sha256(request.reference_audio), request.voice_description, chapters,
+    ]).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------

@@ -544,7 +544,8 @@ class TestOneMp3PerChapter:
         per_chapter._output_path = str(tmp_path / "book.mp3")
         request = self._request(per_chapter)
         assert request.output_mode == "per-chapter"
-        assert request.output_path == str(tmp_path / "book_chapters")
+        assert request.output_path == str(tmp_path / "book.mp3")
+        assert request.pick_folder is True  # next to it, when the book is read
 
     def test_a_sample_is_still_one_file(self, per_chapter, tmp_path):
         sample = str(tmp_path / "book_sample.mp3")

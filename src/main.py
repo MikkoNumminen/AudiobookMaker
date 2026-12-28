@@ -1,6 +1,7 @@
 """Entry point for AudiobookMaker."""
 
 import atexit
+import os
 import sys
 import threading
 
@@ -86,6 +87,15 @@ def main() -> None:
 
     from src.gui_unified import run
     run()
+
+    # The window is closed. Python would now wait until text recognition has
+    # read every page that is left of a scanned book, for minutes, as a process
+    # nobody can see.
+    from src.pdf_parser import ocr_is_running
+    if ocr_is_running():
+        release()
+        logging.shutdown()
+        os._exit(0)
 
 
 if __name__ == "__main__":
