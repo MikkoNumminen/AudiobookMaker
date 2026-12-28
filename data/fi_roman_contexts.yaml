@@ -12,8 +12,9 @@
 #   ordinal_before    — section keywords, in lower case. When immediately
 #                        before a Roman numeral, it reads as an ordinal in the
 #                        keyword's case (`luvussa IV` -> `neljännessä`).
-#   ordinal_after     — the beginnings of century/chapter keywords, in lower
-#                        case, so every inflected form counts
+#   ordinal_after     — the stems of century/chapter keywords, in lower case,
+#                        both strong and weak (vuosisata, vuosisada). A word
+#                        counts when it is a stem plus a case ending
 #                        (`XIX vuosisadan` -> `yhdeksännentoista vuosisadan`).
 #
 # The blacklist, names and titles are compared exactly as written.
@@ -106,6 +107,8 @@ regnal_names:
 - Charles
 - Johannes
 - Aadolf
+- Joosef
+- Josef
 
 titles:
 - paavi
@@ -135,14 +138,42 @@ ordinal_before:
 - näytöksessä
 
 ordinal_after:
-- vuosisa
+- vuosisata
+- vuosisada
 - luku
 - luvu
 - kappale
-- maailmanso
+- kappalee
+- maailmansota
+- maailmansoda
 - osa
-- näytö
+- näytös
+- näytökse
 - painos
-- kerro
-- kauden
+- painokse
+- kerros
+- kerrokse
 - kausi
+- kaude
+- kaute
+- armeijakunta
+- armeijakunna
+- divisioona
+- pataljoona
+- rykmentti
+- rykmenti
+- prikaati
+- komppania
+- luokka
+- luoka
+- vaihe
+- vaihee
+- puoluekokous
+- puoluekokoukse
+- palkinto
+- palkinno
+- aste
+- astee
+- valtiopäivät
+- tasavalta
+- tasavalla

@@ -163,8 +163,8 @@ _SEC_DOT_MOM = rf"(?P<sec>\d+)\.(?P<mom>\d+)\s*§{_CLITIC}"
 # abbreviation alternation, which is constant after import; building them at
 # module level keeps that cost off the per-chunk path.
 
-_STATUTE_NUM_YEAR_RE = re.compile(r"\b(\d{1,4})/((?:19|20)\d{2})\b")
-_STATUTE_YEAR_NUM_RE = re.compile(r"\b((?:19|20)\d{2})/(\d{1,4})\b")
+_STATUTE_NUM_YEAR_RE = re.compile(r"\b(\d{1,4})/((?:17|18|19|20)\d{2})\b")
+_STATUTE_YEAR_NUM_RE = re.compile(r"\b((?:17|18|19|20)\d{2})/(\d{1,4})\b")
 
 # Court decision citations. Finlex prints these with a colon after the court
 # ("KKO:2010:23"); textbooks tend to use a space ("KKO 2010:23"). Both forms
@@ -228,6 +228,8 @@ _LAW_WORD_RE = re.compile(
     r"(?:laki|lain|kaari|kaaren|sopimus|sopimuksen|asetus|asetuksen)$",
     re.IGNORECASE,
 )
+_LAW_BEFORE_RE = re.compile(
+    r"(?:lain|kaaren|sopimuksen|asetuksen|direktiivin)\s+$", re.IGNORECASE)
 _ARTICLE_RE = re.compile(rf"\b(?P<art>\d+)\s*{_ART}")
 _PAGE_RANGE_RE = re.compile(r"\bs\.\s*(\d+)\s*[-–]\s*(\d+)")
 _DEDUP_RE = re.compile(
@@ -283,7 +285,7 @@ def expand_legal_citations(text: str) -> str:
     if not text:
         return text
 
-    # 1. Statute numbers NNN/YYYY -> "NNN kautta YYYY" (years 1900-2099). Done
+    # 1. Statute numbers NNN/YYYY -> "NNN kautta YYYY" (years 1700-2099). Done
     #    first so the slash is gone before any number pass sees it, and before
     #    the abbreviation passes (which may sit right in front: "LsL 417/2007").
     text = _STATUTE_NUM_YEAR_RE.sub(r"\1 kautta \2", text)
@@ -401,10 +403,15 @@ def expand_legal_citations(text: str) -> str:
         ),
         text,
     )
-    text = _ARTICLE_RE.sub(
-        lambda m: f"artikla {m.group('art')}",
-        text,
-    )
+
+    def _article(m: re.Match[str]) -> str:
+        # "Sopimuksessa on 5 artiklaa" counts them.
+        if m.group(0).endswith("artiklaa") and not _LAW_BEFORE_RE.search(
+                text[max(0, m.start() - 40):m.start()]):
+            return m.group(0)
+        return f"artikla {m.group('art')}"
+
+    text = _ARTICLE_RE.sub(_article, text)
 
     # 15. Page ranges: "s. 56-77" / "s. 56–77" -> "sivut 56-77" (plural form;
     #    the existing normalizer otherwise emits singular "sivu" and the range

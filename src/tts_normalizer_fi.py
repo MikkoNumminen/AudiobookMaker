@@ -26,6 +26,9 @@ from src.tts_normalizer_fi_forms import (
     expand_ordinals,
     expand_phone_numbers,
     expand_units,
+    is_label,
+    number,
+    numbering_before,
     ordinal,
     ordinal_case,
 )
@@ -104,10 +107,12 @@ _FI_CITE_ITEM = (
     r"(?:(?:ks|vrt|esim|mm)\.\s+)?"
     rf"{_FI_AUTHOR}(?:(?:,\s*|\s+(?:ja|sekä|and|&)\s+|\s+){_FI_AUTHOR})*"
     r"(?:,?\s+(?:et\s+al\.?|ym\.|toim\.|\(toim\.\)))?"
-    r",?\s+\d{4}(?!\d)[a-z]?(?:[-–/]\d{2,4}(?!\d))?"
+    # A year of printing. "(Nokia 3310)" and "(Kekkonen 1956–1982)" are read.
+    r",?\s+(?:1[5-9]|20)\d{2}(?!\d)[a-z]?(?:/\d{2,4}(?!\d))?(?!\s*[-–]\s*\d{4})"
     # Each page starts with a separator and takes whole numbers. With all of
     # that optional, a list of ten years took hours to refuse.
-    r"(?:\s*(?:[,:]\s*(?:(?:ss?|pp?)\.\s*)?|\s(?:ss?|pp?)\.\s*)"
+    # "sivut" is what the legal pass has made of "s. 12–14".
+    r"(?:\s*(?:[,:]\s*(?:(?:ss?|pp?)\.\s*|sivut?\s+)?|\s(?:(?:ss?|pp?)\.\s*|sivut?\s+))"
     r"\d+(?!\d)(?:\s*[-–]\s*\d+(?!\d))?)*"
 )
 _FI_CITE_RE = re.compile(rf"{_FI_CITE_ITEM}(?:\s*;\s*{_FI_CITE_ITEM})*\.?")
@@ -115,8 +120,20 @@ _FI_CITE_RE = re.compile(rf"{_FI_CITE_ITEM}(?:\s*;\s*{_FI_CITE_ITEM})*\.?")
 _FI_PUBLISHER_RE = re.compile(
     r"[A-ZÅÄÖ][^:]{1,60}:\s*[A-ZÅÄÖ][^:]{1,120},\s*\d{4}(?:\s*[-–\[]\s*\d{4}\]?)?")
 _FI_PLACE_OR_TIME_RE = re.compile(
-    r"^(?:Vuo\w*|Syn\w*|Kuol\w*|Noin|\w+(?:ssa|ssä|lla|llä|sta|stä|lta|ltä|kuu\w*))\b"
+    r"^(?:Vuo\w*|Syn\w*|Kuol\w*|Noin|Kevät|Kesä|Syksy|Talvi|Joulu|Agenda"
+    r"|[A-ZÅÄÖ]{2,}|\w+(?:ssa|ssä|lla|llä|sta|stä|lta|ltä|kuu\w*))\b"
 )
+# "(Helsinki 1952)" has the shape of an author and a year.
+_FI_PLACE_AND_YEAR_RE = re.compile(
+    r"(?:Helsinki|Tampere|Turku|Oulu|Lahti|Viipuri|Suomi|Ruotsi|Norja|Tanska"
+    r"|Viro|Venäjä|Neuvostoliitto|Saksa|Ranska|Italia|Espanja|Englanti|Japani"
+    r"|Kiina|Yhdysvallat|Tukholma|Oslo|Kööpenhamina|Tallinna|Tartto|Riika"
+    r"|Moskova|Pietari|Berliini|München|Pariisi|Versailles|Lontoo|Rooma"
+    r"|Ateena|Wien|Praha|Budapest|Varsova|Jalta|Potsdam|Geneve|Bryssel"
+    r"|Amsterdam|Antwerpen|Barcelona|Madrid|Torino|Tokio|Soul|Peking|Sydney"
+    r"|Melbourne|Montreal|Atlanta|Calgary|Nagano|Sotši|Rio de Janeiro"
+    r"|Los Angeles|New York|Salt Lake City|Mexico|México|Lillehammer"
+    r"|Sarajevo|Innsbruck|Grenoble|Sapporo)\s+\d{4}")
 
 
 def _drop_citations(text: str) -> str:
@@ -125,7 +142,9 @@ def _drop_citations(text: str) -> str:
         inner = m.group(1).strip()
         if _FI_PUBLISHER_RE.fullmatch(inner):
             return ""
-        if _FI_CITE_RE.fullmatch(inner) and not _FI_PLACE_OR_TIME_RE.match(inner):
+        if _FI_CITE_RE.fullmatch(inner) and not (
+                _FI_PLACE_OR_TIME_RE.match(inner)
+                or _FI_PLACE_AND_YEAR_RE.fullmatch(inner)):
             return ""
         return m.group(0)
 
@@ -145,12 +164,17 @@ _FI_ELLIPSIS_RE = re.compile(r"(?<!\S)\.{3,}(?!\S)")
 
 # Pass J2 — TOC dot-leader drop.
 # Matches 4+ consecutive dots followed by optional whitespace and a digit.
-_FI_TOC_DOT_LEADER_RE = re.compile(r"\s*\.{4,}\s*\d+\b")
+# "Hän odotti.... 5 minuuttia" goes on with a small letter.
+_FI_TOC_DOT_LEADER_RE = re.compile(r"\s*\.{4,}\s*\d+\b(?!\s+[a-zäöå])")
 
 # Pass J3 — ISBN strip.
-# Matches ISBN-13 with or without prefix, with/without hyphens/spaces.
+# Thirteen digits from 978 or 979, or a number after the word ISBN. A shorter
+# number is an amount: "9 785 000 henkeä".
 _FI_ISBN_RE = re.compile(
-    r"\b(?:ISBN[\s:-]*)?97[89][- ]?\d{1,5}[- ]?\d{1,7}[- ]?\d{1,7}[- ]?\d\b",
+    # After a sentence end the number's own full stop goes too.
+    r"(?P<end>(?<=[.!?])[ \t]+)?"
+    r"(?:\b(?:ISBN(?:-1[03])?[\s:]*)?97[89](?:[- ]?\d){10}(?!\d)"
+    r"|\bISBN(?:-1[03])?[\s:]*(?:\d[- ]?){9}[\dX](?![\dX]))(?(end)\.?)",
     re.IGNORECASE,
 )
 
@@ -187,9 +211,10 @@ def _fi_abbrev_re() -> re.Pattern[str]:
     keys = sorted(_fi_abbrev_map(), key=len, reverse=True)
     if not keys:
         return re.compile(r"(?!x)x")
-    # Not after a colon: "EU:n." ends in a case ending, not in "noin".
+    # Not after a colon: "EU:n." ends in a case ending, not in "noin". Nor
+    # after a hyphen: "MS-DOS." is no "dosentti".
     return re.compile(
-        r"(?<![\w:])(" + "|".join(re.escape(k) for k in keys) + r")",
+        r"(?<![\w:-])(" + "|".join(re.escape(k) for k in keys) + r")",
         re.IGNORECASE,
     )
 
@@ -198,14 +223,26 @@ _FI_BEFORE_NUMBER = frozenset({"n.", "v."})
 # "jaa" is also a word: the era needs a year or a century before it.
 _FI_ERAS = frozenset({"eaa.", "jaa."})
 _FI_ERA_BEFORE_RE = re.compile(r"(?:\d|\blu[kv]u\w*|\bvuosisa\w+)\s*$")
-# After a number these are units, which the unit pass has already read.
-_FI_NOT_AFTER_NUMBER = frozenset({"mm.", "ml."})
 # These often end a sentence, whose full stop has to stay.
 _FI_SENTENCE_ENDERS = frozenset({
     "yms.", "tms.", "jne.", "ym.", "ekr.", "jkr.", "eaa.", "jaa.", "kpl.",
     "kk.", "milj.", "mrd.",
 })
 _FI_SENTENCE_END_RE = re.compile(r"\s*$|[ \t]*\n|\s+[\"”»(–-]?\s*[A-ZÅÄÖ]")
+# "5 milj. Yhdysvaltain dollaria" is one sentence, and so is "Vuonna 44 eKr.
+# Rooma oli suuri".
+_FI_AMOUNTS = frozenset({"milj.", "mrd."})
+_FI_FOREIGN_MONEY_RE = re.compile(
+    r"\s+[A-ZÅÄÖ]\w+n\s+(?:dollari|kruunu|punta|puntaa|punnan|frangi|rupla"
+    r"|euro|markka|markan|jeni|liira|peso|rupia)")
+_FI_ERA_ENDINGS = frozenset({"ekr.", "jkr.", "eaa.", "jaa."})
+_FI_OPENING_YEAR_RE = re.compile(
+    r"(?:^|[.!?\n])\s*(?:Vuonna|Vuosina|Vuoden|Noin|Ennen vuotta)\s+"
+    r"[\d\s–-]+$")
+# "5 milj. euron voitto": the scale takes the case of the currency.
+_FI_GENITIVE_SCALE_RE = re.compile(
+    r"(?<=\d)(\s*)(milj|mrd)\.(?=\s+(?:euron|markan|dollarin|punnan|kruunun"
+    r"|ruplan|asukkaan|ihmisen|vuoden|kilometrin)\b)")
 # "Virtanen v. Suomi" names the two sides of a court case.
 _FI_VERSUS_RE = re.compile(r"(?<=[a-zäöå] )v\.(?=\s+[A-ZÅÄÖ])")
 _FI_NUMBER_SIGN_RE = re.compile(r"\b(?:[Nn]:o|[Nn]ro)\.?\s*(?=\d)")
@@ -213,6 +250,9 @@ _FI_NUMBER_SIGN_RE = re.compile(r"\b(?:[Nn]:o|[Nn]ro)\.?\s*(?=\d)")
 _FI_BORN_RE = re.compile(
     r"\((?:s|synt)\.\s*(?=(?:1\d|20)\d\d\b|\d{1,2}\.\s*(?:\d|\w+kuuta))")
 _FI_DIED_RE = re.compile(r"(\(syntynyt [^()\n]{4,60}?|\()\bk\.\s*(?=\d)")
+# The same between commas: "Matti Virtanen, s. 1950, on kirjailija".
+_FI_BORN_IN_COMMAS_RE = re.compile(
+    r"(?<=[a-zäöå]), s\.\s*(?=(?:1[4-9]|20)\d\d\s*(?:[,.)–-]|$))", re.MULTILINE)
 
 # `tri` without period: only expand when followed by space + capital letter
 # (i.e. a person's name). Word boundary at start; lookahead for the name.
@@ -236,8 +276,9 @@ def _expand_abbreviations(text: str) -> str:
             return m.group(1)  # but "n. tunnin" is "noin tunnin"
         if key in _FI_ERAS and not _FI_ERA_BEFORE_RE.search(before):
             return m.group(1)
-        if key in _FI_NOT_AFTER_NUMBER and re.search(r"\d\s*$", before):
-            return m.group(1)
+        ends = bool(_FI_SENTENCE_END_RE.match(after))
+        if m.group(1) == "MM." and ends:
+            return m.group(1)  # "kultaa MM."
         # eKr. and jKr. have mixed case keys — look up both variants
         expansion = abbrev_map.get(key)
         if expansion is None:
@@ -245,11 +286,19 @@ def _expand_abbreviations(text: str) -> str:
             expansion = abbrev_map.get(m.group(1))
         if expansion is None:
             return m.group(1)
-        if key in _FI_SENTENCE_ENDERS and _FI_SENTENCE_END_RE.match(after):
+        if key in _FI_SENTENCE_ENDERS and ends and not (
+                key in _FI_AMOUNTS and _FI_FOREIGN_MONEY_RE.match(after)
+                or key in _FI_ERA_ENDINGS and _FI_OPENING_YEAR_RE.search(
+                    text[max(0, m.start() - 60):m.start()])
+                and re.match(r"\s+[A-ZÅÄÖ]", after)):
             return expansion + "."
-        return expansion
+        # "v.1950" and "mm.Virtanen" are written without the space.
+        return expansion + (" " if re.match(r"\w", after) else "")
 
     text = _FI_VERSUS_RE.sub("vastaan", text)
+    text = _FI_GENITIVE_SCALE_RE.sub(
+        lambda m: " miljoonan" if m.group(2) == "milj" else " miljardin", text)
+    text = _FI_BORN_IN_COMMAS_RE.sub(", syntynyt ", text)
     text = _FI_BORN_RE.sub("(syntynyt ", text)
     text = _FI_DIED_RE.sub(r"\1kuollut ", text)
     text = _FI_NUMBER_SIGN_RE.sub("numero ", text)
@@ -329,10 +378,24 @@ _FI_TIME_RE = re.compile(
     r"\b(?P<prefix>\w*kello|klo)\b"
     r"(?P<mid>(?:\s+\w+){0,2}?)"
     r"\s+(?P<times>(?:\d{1,2}\s*[-–]\s*)?"
-    rf"{_FI_ONE_TIME}(?:\s*(?:[-–]|ja)\s*{_FI_ONE_TIME})*"
+    rf"{_FI_ONE_TIME}(?:\s*(?:[-–]|ja|tai|,(?!\s*\d{{1,2}}\.(?:0?[1-9]|1[0-2])\.))"
+    rf"\s*{_FI_ONE_TIME})*"
     r"(?:\s*[-–]\s*\d{1,2}(?![\d:]|\.\d))?)",
     re.IGNORECASE,
 )
+# "Avoinna 9.00–17.00", "ma–pe 8.15–16.45": two times need no prefix when
+# both have minutes on a multiple of five and the hours go up. Prices and
+# sections have something else around them.
+_FI_TIME_PAIR_RE = re.compile(
+    r"(?<![\w.,:–-])(\d{1,2})\.([0-5][05])\s*[-–]\s*(\d{1,2})\.([0-5][05])"
+    r"(?![\d:]|[.,]\d|\s*(?:[€$£%°]|euro|mark|dollari|prosent|\w*metri|\w*gramm"
+    r"|\w*litra|aste|celsius|tonni|kilo))")
+# "Aika oli 1.45,3": minutes, seconds and tenths.
+_FI_RACE_TIME_RE = re.compile(
+    r"(?<![\d.,:])(\d{1,2})\.([0-5]\d),(\d{1,2})(?![\d,]|\.\d)")
+# "Kello 20.30:n uutiset": the ending has nothing left to hang on.
+_FI_TIME_ENDING_RE = re.compile(
+    r"(\b(?:klo|\w*kello)\s+\d{1,2}[.:]\d{2}):[a-zäö]{1,4}\b", re.IGNORECASE)
 _FI_KLO_RE = re.compile(r"\bklo\b(?=\s*\d{1,2}(?![\d:]))", re.IGNORECASE)
 # A duration or a finishing time needs no prefix: "2:05:30".
 _FI_DURATION_RE = re.compile(r"(?<![\d:.,])\d{1,2}:[0-5]\d:[0-5]\d(?![\d:])")
@@ -344,7 +407,7 @@ _FI_BIBLE_RE = re.compile(
 )
 
 # Splits a run of times into times and the separators between them.
-_FI_TIME_SPLIT_RE = re.compile(r"\s*([-–]|ja)\s*")
+_FI_TIME_SPLIT_RE = re.compile(r"\s*([-–,]|ja|tai)\s*")
 
 
 def _match_case(source: str, word: str) -> str:
@@ -387,7 +450,8 @@ def _expand_dates_and_times(text: str) -> str:
         hour = parts[0]
         minute = parts[1] if len(parts) > 1 else 0
         second = parts[2] if len(parts) > 2 else None
-        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        if not (0 <= hour <= 23 and 0 <= minute <= 59) and (
+                hour != 24 or minute or second):
             return None
         if second is not None and not (0 <= second <= 59):
             return None
@@ -420,8 +484,8 @@ def _expand_dates_and_times(text: str) -> str:
                 # and inventing either would be worse than leaving the pause.
                 spoken.append(" ")
                 continue
-            if piece == "ja":
-                spoken.append(" ja ")
+            if piece in {"ja", "tai", ","}:
+                spoken.append(", " if piece == "," else f" {piece} ")
                 continue
             words = _clock_words(piece)
             if words is None:
@@ -434,11 +498,34 @@ def _expand_dates_and_times(text: str) -> str:
         )
         return f"{spoken_prefix}{mid} " + "".join(spoken).strip()
 
+    def _pair_sub(m: re.Match[str]) -> str:
+        h1, m1, h2, m2 = m.groups()
+        words = _clock_words(f"{h1}.{m1}"), _clock_words(f"{h2}.{m2}")
+        if None in words or int(h1) >= int(h2) or numbering_before(
+                text, m.start()):
+            return m.group(0)
+        return " ".join(words)
+
+    def _duration_sub(m: re.Match[str]) -> str:
+        # Not a time of day: "25:40:12" is the length of a recording.
+        hours, rest = m.group(0).split(":", 1)
+        words = _clock_words(f"0:{rest}")
+        return f"{num2words(int(hours), lang='fi')} {words.split(' ', 1)[1]}"
+
+    def _race_sub(m: re.Match[str]) -> str:
+        minutes, seconds, rest = m.groups()
+        zero = "nolla " if seconds[0] == "0" and seconds != "00" else ""
+        return (f"{num2words(int(minutes), lang='fi')} {zero}"
+                f"{num2words(int(seconds), lang='fi')} pilkku {digits(rest)}")
+
     # Times first: "klo 16.05." would also do as the 16th of May.
+    text = _FI_TIME_ENDING_RE.sub(r"\1", text)
     text = _FI_TIME_RE.sub(_time_sub, text)
+    text = _FI_TIME_PAIR_RE.sub(_pair_sub, text)
+    text = _FI_RACE_TIME_RE.sub(_race_sub, text)
     text = expand_dates(text)
     text = _FI_KLO_RE.sub(lambda m: _match_case(m.group(0), "kello"), text)
-    text = _FI_DURATION_RE.sub(lambda m: _clock_words(m.group(0)), text)
+    text = _FI_DURATION_RE.sub(_duration_sub, text)
     return _FI_BIBLE_RE.sub(r"\1, ", text)
 
 
@@ -541,7 +628,16 @@ _FI_NONACRONYM_WORDS: frozenset[str] = frozenset({
     "JSON", "YAML", "JPEG", "GIF", "CUDA", "LORA",
     # Spoken Finnish, for emphasis.
     "MUN", "SUN", "SEN", "SUA", "MUA", "HEI", "VOI", "TOI", "NOI", "OK",
+    # Short words of headings and signs that the shape below does not cover.
+    "TIE", "KUU", "SUO", "KOE", "TEE", "VIE", "VEI", "LOI", "SOI", "LUE",
+    "SAA", "MAA", "PUU", "SUU", "LUU", "JOO", "JUO", "TUO", "NUO", "SUU",
+    "HE", "ME", "NE", "NO", "ET", "OI", "HUOM", "STOP",
+    # Said as words, not letter by letter.
+    "PIN", "SIM", "LED", "RAM", "ZIP", "VIP", "AIDS", "SARS", "MERS",
+    "FIFA", "UEFA", "OPEC", "NASA", "ABBA", "SWOT",
 })
+# "ME-kisat" is spelled; "ME LÄHDEMME" is not.
+_FI_SPELLED_BEFORE_HYPHEN = frozenset({"ME", "NE", "ET", "NO"})
 
 # A token built like a Finnish word is one: "LUKU 1", "KOTI", "APUA". The
 # consonants are those that Finnish words use, and the word needs two
@@ -658,11 +754,11 @@ def _inflect_acronyms(text: str) -> str:
         value = lookup.get(token)
         if value is not None and value.upper() == token:
             return _join_word(value, ending)  # said as a word, e.g. "Nato"
-        if value is None and (
-            not _FI_ACRONYM_FALLBACK_RE.fullmatch(token)
-            or token in _FI_NONACRONYM_WORDS
-        ):
+        if value is None and not _FI_ACRONYM_FALLBACK_RE.fullmatch(token):
             return m.group(0)
+        if value is None and (token in _FI_NONACRONYM_WORDS
+                              or _FI_WORD_SHAPE_RE.fullmatch(token)):
+            return _join_word(token.capitalize(), ending)  # "YLE:n" is "Ylen"
         last = token[-1]
         if last in _FI_LONG_LETTER_NAMES and re.search("[aou]", ending):
             # The writer heard a word with back vowels ("HUS:ssa"), not the
@@ -707,6 +803,9 @@ def _expand_acronym_fallback(text: str) -> str:
 
     def _sub(m: re.Match[str]) -> str:
         tok = m.group(0)
+        if tok in _FI_SPELLED_BEFORE_HYPHEN and re.match(
+                r"-\w", text[m.end():m.end() + 2]):
+            return _fi_spell_letters(tok)
         if tok in _FI_NONACRONYM_WORDS or _FI_WORD_SHAPE_RE.fullmatch(tok):
             return tok
         if _fi_in_heading_run(heading_spans, m.start(), m.end()):
@@ -756,6 +855,8 @@ _FI_RANGE_RE = re.compile(r"(\d{1,6})\s*[-–]\s*(\d{1,6})\b")
 # abbreviation; leave the digits for Pass G so governor-aware case
 # detection can inflect the number via `sivu`/`sivut` context.
 _FI_PAGE_RE = re.compile(r"\bs(s?)\.\s+(?=\d)")
+
+_FI_ENDLESS_DIGITS_RE = re.compile(r"\d{40,}")
 
 # Pass F: decimals (comma or dot separator).
 _FI_DECIMAL_RE = re.compile(r"(\d+)[.,](\d+)")
@@ -830,6 +931,16 @@ def _fi_roman_contexts() -> dict[str, frozenset[str]]:
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _fi_ordinal_after_re() -> re.Pattern[str]:
+    # Whole inflected words: "osallistui" is no form of "osa".
+    stems = "|".join(sorted(map(re.escape, _fi_roman_contexts()["ordinal_after"]),
+                            key=len, reverse=True))
+    return re.compile(
+        rf"(?:{stems})(?:n|[aä]|t|[eiou]n|[aä]n|t[aä]|tt[aä]|ss[aä]|st[aä]"
+        r"|ll[aä]|lt[aä]|lle|ksi|seen|en|on)?(?:ns[aä]|[aä]n|en)?")
+
+
 def _roman_to_int(s: str) -> Optional[int]:
     """Convert a Roman numeral string to an integer, or None if invalid.
 
@@ -899,8 +1010,12 @@ def _expand_roman_numerals(text: str) -> str:
         following = after.group(1) if after else ""
         ruler = previous in ctx["regnal_names"] or previous in ctx["titles"]
         section = previous.lower() in ctx["ordinal_before"]
-        counted = following.lower().startswith(tuple(ctx["ordinal_after"]))
+        counted = bool(_fi_ordinal_after_re().fullmatch(following.lower()))
+        if previous.lower() == "kehä":  # a road: "Kehä III:lla"
+            return number(n, CASE_OF_ENDING.get(ending or "", "nominative"))
         if len(token) == 1:
+            if token not in "IVX":
+                return m.group(0)  # "kohta C", "vitamiini D", "Maria L."
             # "Maria V. Korhonen" is an initial, "Elisabet I" a queen.
             initial = re.match(r"\.\s+[A-ZÅÄÖ]", text[m.end():m.end() + 4])
             if initial or not (ruler or section or counted):
@@ -1062,11 +1177,60 @@ def _expand_colon_suffixed_numerals(text: str, w) -> str:
 # Only when nothing word-like precedes it. `COVID-19` and `1500-luvulla`
 # use the same character as a compound boundary, and reading those as
 # arithmetic is the exact mistake English was making in reverse.
-# Runs after Pass D so a numeric range has already claimed its dash.
 #
 # Word processors turn it into an en dash. A dash in a sentence has a space
 # after it, and one after a full stop is a range ("5.-7.").
-_FI_ASCII_MINUS_RE = re.compile(r"(?<![\w.\-–])[-–](?=\d)")
+#
+# Runs before the units and decimals, which turn the digits into words; a dash
+# after a number and a space ("2,5 -3,5") is left for the ranges.
+_FI_ASCII_MINUS_RE = re.compile(r"(?<![\w.\-–])(?<!\d )[-–](?=\d)")
+# "–12 vuotta." is a line of dialogue and "-2 leipää" an item of a list. Only
+# a temperature or a percentage starts a line with a minus.
+_FI_MINUS_AT_START_RE = re.compile(
+    r"[\d.,  ]+(?:[-–]\s*[-–]?[\d.,]+)?\s*(?:°|º|℃|%|‰|ast(?:e|etta|een)\b"
+    r"|celsius|prosent|$|\n|[+*/=×·<>])")
+# "Syksyllä –39" is the year 1939.
+_FI_SHORT_YEAR_BEFORE_RE = re.compile(
+    r"(?:keväällä|kesällä|syksyllä|talvella|jouluna|vuonna|vuoden|kuu(?:ssa|ta))\s+$",
+    re.IGNORECASE)
+
+
+def _say_minus_signs(text: str) -> str:
+    def _sub(m: re.Match[str]) -> str:
+        before = text[max(0, m.start() - 20):m.start()]
+        line = before.rsplit("\n", 1)[-1]
+        at_start = not line.strip() and (m.start() < 20 or "\n" in before)
+        if at_start and not _FI_MINUS_AT_START_RE.match(text, m.end()):
+            return "– "
+        if _FI_SHORT_YEAR_BEFORE_RE.search(before) and re.match(
+                r"\d\d(?!\d|[.,]\d|\s*(?:°|ast|%|prosent))", text[m.end():]):
+            return ""
+        return "miinus "
+
+    return _FI_ASCII_MINUS_RE.sub(_sub, text)
+
+
+# "Lasku on 5 – 3 = 2.": before an equals sign the dash, the slash and the
+# colon are sums. A plain fraction stays one ("1/2 = 0,5").
+_FI_SUM_RE = re.compile(
+    r"(?<![\w.,/:])\d+(?:,\d+)?(?:\s*[-–−/:+*×·]\s*\d+(?:,\d+)?){1,20}(?=\s*=)")
+
+_FI_DIFFERENCE_RE = re.compile(r"(?<==)(\s*\d+(?:,\d+)?)\s+[-–−]\s+(?=\d)")
+
+
+def _say_sums(text: str) -> str:
+    def _divided(m: re.Match[str]) -> str:
+        top, sign, bottom = m.group(1), m.group(2), int(m.group(3))
+        if sign == "/" and int(top) < bottom:
+            return m.group(0)
+        return f"{top} jaettuna {number(bottom, 'adessive')}"
+
+    def _sum(m: re.Match[str]) -> str:
+        spoken = re.sub(r"(?<![\d,])(\d{1,9})\s*([/:])\s*(\d{1,9})(?![\d,])",
+                        _divided, m.group(0))
+        return re.sub(r"(?<=[\wäö])\s*[-–−]\s*(?=\d)", " miinus ", spoken)
+
+    return _FI_DIFFERENCE_RE.sub(r"\1 miinus ", _FI_SUM_RE.sub(_sum, text))
 
 
 # Pass W — dotted version numbers (`3.20.0`, `1.2.3`).
@@ -1176,6 +1340,25 @@ def _fi_split_number_compounds(text: str) -> str:
     return _FI_MORPHEME_BOUNDARY_RE.sub(r"\1 ", text)
 
 
+# Marks that the passes before G leave for the case detection, always between
+# spaces. They come from the private use area and are gone after G.
+_RANGE, _SCORE, _DECADE = "\ue000", "\ue001", "\ue002"
+_FI_MARKS_RE = re.compile(f" ?[{_RANGE}{_SCORE}{_DECADE}] ?")
+
+
+def _mark_range(m: re.Match[str]) -> str:
+    """``42-45`` -> two numbers with a mark: a range, or a score if it falls."""
+    first, last = m.groups()
+    falls = int(last) <= int(first) and not (
+        len(first) == 4 and len(last) == 2)  # "1939–45"
+    return f"{first} {_SCORE if falls else _RANGE} {last}"
+
+
+_FI_BEFORE_YEAR_RE = re.compile(
+    r"(?:\w*(?:kevät|kevää|kesä|syksy|talv|vuo[nds])\w*|\w*kuu(?:ta|n|ssa|lta|hun|sta)"
+    r"|jouluna|juhannuksena|pääsiäisenä)")
+
+
 def _fi_detect_case(
     tokens: list[tuple[str, str, int, int]],
     idx: int,
@@ -1197,6 +1380,9 @@ def _fi_detect_case(
     demand. Set to "full" to honor the full case-agreement table.
     """
     is_year = 1000 <= n <= 2100
+    if n < 100 and idx > 1 and tokens[idx - 1][1] in (_RANGE, _SCORE):
+        year = tokens[idx - 2][1]  # "1939–45"
+        is_year = len(year) == 4 and 1000 <= int(year) <= 2100
     before, after, year_governors = _fi_governors()
 
     def _governed(lemma: str) -> str:
@@ -1204,18 +1390,26 @@ def _fi_detect_case(
             return "nominative"
         return before[lemma]
 
+    def _is_decade(k: int) -> bool:
+        # "1950-luvulla 70 prosenttia": that "luvulla" has its number.
+        return k > 0 and tokens[k - 1][1] == _DECADE
+
     if idx and tokens[idx - 1][0] == "word":
         lemma = tokens[idx - 1][1].lower()
-        if lemma in before:
+        if lemma in before and not _is_decade(idx - 1):
             return _governed(lemma)
 
     # Only separated by space: "(1900) Turussa" is not a pair.
     j = idx + 1
+    if j + 1 < len(tokens) and tokens[j][1] == _RANGE:
+        j += 2  # "2–3 viikon": both ends agree
     while j < len(tokens) and tokens[j][1] == "eri":
         j += 1
     if j < len(tokens) and tokens[j][0] == "word":
         noun = tokens[j][1]
-        case = cardinal_case(noun, listed_only=is_year)
+        if _owns_no_noun(tokens, idx, n, is_year, noun):
+            return "nominative"
+        case = cardinal_case(noun, n, year=is_year)
         if case is None and noun in after:
             case = after[noun]
         if case is not None:
@@ -1223,9 +1417,12 @@ def _fi_detect_case(
 
     words = 0
     listed = True  # only numbers, commas and "ja" so far
-    for kind, value, _, _ in reversed(tokens[max(0, idx - 40):idx]):
+    for k in range(idx - 1, max(-1, idx - 41), -1):
+        kind, value, _, _ = tokens[k]
         if kind == "word":
             lemma = value.lower()
+            if _is_decade(k):
+                break
             if lemma in before:
                 return _governed(lemma)
             words += 1
@@ -1238,6 +1435,28 @@ def _fi_detect_case(
         elif value in ".!?;:()":
             break
     return "nominative"
+
+
+def _owns_no_noun(
+    tokens: list[tuple[str, str, int, int]], idx: int, n: int, is_year: bool,
+    noun: str,
+) -> bool:
+    """True when the number at ``idx`` does not count the noun after it."""
+    if idx == 0:
+        return False
+    kind, value, _, _ = tokens[idx - 1]
+    if value == _SCORE:
+        return not is_year  # "voitti 2–1 erässä"
+    if kind == "num":
+        return False
+    if kind != "word":
+        return False
+    if is_year and (_FI_BEFORE_YEAR_RE.fullmatch(value.lower())
+                    or value.lower() == "jo" and n % 50):
+        return True  # "Syksyllä 1992 markan arvo"
+    if noun in {"hengen", "hengelle"}:
+        return False  # "Huone 2 hengelle"
+    return is_label(value)
 
 
 _MY_LANG = "fi"
@@ -1283,6 +1502,9 @@ def normalize_finnish_text(
           "040 123 4567" must not be joined into thousands, and every later
           pass should see ``24 000`` as one number. D turns ``100-200`` into
           ``100 200``, which would look like a thousands group to U.
+        - The minus signs and sums come before M and F, which turn digits
+          into words: "-1,5 °C" has no digit after its dash any more by then.
+          A dash between two numbers is left for D.
         - M (fractions, units) runs before Q, K and L. The symbol table
           would read ``m²`` and ``½`` on their own, and the abbreviations
           would read ``5 mm.`` as "muun muassa". M leaves the digits in
@@ -1383,6 +1605,13 @@ def normalize_finnish_text(
     # `100 200`, which looks like a Finnish thousands group.
     text = _join_thousands_groups(text)
 
+    # Hundreds of digits in a row are no number; int() and float() refuse them.
+    text = _FI_ENDLESS_DIGITS_RE.sub(lambda m: digits(m.group(0)), text)
+
+    # Sums and minus signs, while the numbers still are digits.
+    text = _say_sums(text)
+    text = _say_minus_signs(text)
+
     # Fractions and Pass M (units). Before the symbol pass, which would read
     # "m²" and "½" on their own, and before the abbreviations, so that
     # "5 mm." is a length and not "muun muassa".
@@ -1462,7 +1691,7 @@ def normalize_finnish_text(
 
     # Pass C — century expressions.
     def _century_sub(m: re.Match) -> str:
-        return f"{_w(int(m.group(1)))} {m.group(2)}"
+        return f"{_w(int(m.group(1)))} {_DECADE} {m.group(2)}"
 
     text = _fi_century_re().sub(_century_sub, text)
 
@@ -1472,7 +1701,7 @@ def normalize_finnish_text(
     # inflects both endpoints in essive; under "radio" both stay
     # nominative. The regex only matches 3-4 digit ranges to avoid
     # collision with short math expressions (a session 2 concern).
-    text = _FI_RANGE_RE.sub(r"\1 \2", text)
+    text = _FI_RANGE_RE.sub(_mark_range, text)
 
     # A slash that is no fraction or file number: "24/7", "2024/12/25".
     text = re.sub(r"(?<=\d)\s*/\s*(?=\d)", " ", text)
@@ -1491,22 +1720,17 @@ def normalize_finnish_text(
     def _decimal_sub(m: re.Match) -> str:
         whole = int(m.group(1))
         frac_str = m.group(2)
-        if "." in m.group(0) and (
+        if "." in m.group(0) and not (m.group(1) == "0") and (
                 frac_str.endswith("0") or _FI_NUMBERED_BEFORE_RE.search(
                     text[max(0, m.start() - 24):m.start()])):
             # "Kuva 3.10" and "Python 3.10" are not 3.1.
             return dotted_number(m.group(0))
         try:
             return num2words(float(f"{whole}.{frac_str}"), lang="fi")
-        except (NotImplementedError, ValueError):
+        except (NotImplementedError, OverflowError, ValueError):
             return f"{_w(whole)} pilkku {' '.join(_w(int(d)) for d in frac_str)}"
 
     text = _FI_DECIMAL_RE.sub(_decimal_sub, text)
-
-    # Pass Å — ASCII hyphen as a minus sign. After D so a numeric range
-    # has already had its dash replaced, before G so the number is still
-    # a digit when the word lands next to it.
-    text = _FI_ASCII_MINUS_RE.sub("miinus ", text)
 
     # Pass V — colon-suffixed numerals (`20:een` → `kahteenkymmeneen`).
     # Must run before G: G expands bare integers in nominative and would
@@ -1545,7 +1769,7 @@ def normalize_finnish_text(
             parts.append(_w(n, case))
         cursor = end
     parts.append(text[cursor:])
-    text = "".join(parts)
+    text = _FI_MARKS_RE.sub(" ", "".join(parts))
 
     # Pass I — Finnish loanword respelling (post num2words, pre morpheme split).
     # Fixes mispronunciations of loanword suffixes (-ismi, -tio) and substitutes

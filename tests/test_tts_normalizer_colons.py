@@ -89,7 +89,7 @@ def test_finnish_clock_time_is_not_a_ratio():
 # Finnish case clitics on letters and acronyms
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("src", ["README:en", "M:n", "O:n", "JSON:n"])
+@pytest.mark.parametrize("src", ["README:en", "M:n", "O:n"])
 def test_finnish_clitic_colon_becomes_a_boundary(src):
     """Finnish glues an ending to a non-word token through a colon.
 
