@@ -54,6 +54,8 @@ from src.cli._common import (
     runner_script_path,
     saved_voice,
     validate_input_path,
+    is_voice_of,
+    missing_module_hint,
 )
 from src.file_moves import copy_into_place
 
@@ -219,6 +221,22 @@ def _bad_input(message: str) -> int:
     return EXIT_BAD_INPUT
 
 
+def _bad_windows_name(path: str) -> str:
+    """Why Windows cannot hold *path*, or "".
+
+    A colon in a name is the worst: everything looks fine, and the audiobook
+    goes to a hidden part of an empty file.
+    """
+    if '"' in path:
+        return ("--output has a quotation mark in it. A backslash before the "
+                "closing quotation mark hides it; leave the backslash out.")
+    rest = os.path.splitdrive(path.removeprefix("\\\\?\\"))[1]
+    bad = sorted(set(rest) & set('<>:|?*'))
+    if bad:
+        return f"Windows does not allow {' '.join(bad)} in a file name: {path}"
+    return ""
+
+
 def _share_made(output_path: str, input_path: str, text: str) -> float:
     """How much of the speech an earlier Chatterbox run of this document left
     on the drive (0..1), so that a second try is not refused for lack of the
@@ -251,9 +269,12 @@ def _is_finished(output_path: str, output_mode: str, input_path: str) -> bool:
         chapters = parse_book(input_path, ocr=False).chapters
     except Exception:
         return False
-    wanted = sum(1 for chapter in chapters if chapter.content.strip())
-    made = sum(1 for f in target.glob("*.mp3") if f.stat().st_size > 0)
-    return 0 < wanted <= made
+    # A chapter without letters or digits makes no file.
+    wanted = {i for i, chapter in enumerate(chapters, 1)
+              if any(c.isalnum() for c in chapter.content)}
+    made = {int(f.name.split("_")[0]) for f in target.glob("*_*.mp3")
+            if f.name.split("_")[0].isdecimal() and f.stat().st_size > 0}
+    return bool(wanted) and wanted <= made
 
 
 def _run_inner(
@@ -343,6 +364,13 @@ def _run_inner(
         "",
         "",
     ) or None
+    if output_flag_raw and sys.platform == "win32":
+        if output_flag_raw.endswith('"'):
+            # '--output "D:\\My books\\"': the backslash hides the quote.
+            output_flag_raw = f"{output_flag_raw[:-1]}\\"
+        problem = _bad_windows_name(output_flag_raw)
+        if problem:
+            return _bad_input(problem)
     output_flag: Optional[str] = (
         os.path.abspath(Path(output_flag_raw).expanduser())
         if output_flag_raw else None)
@@ -382,7 +410,8 @@ def _run_inner(
         from src.tts_base import get_engine
         engine = get_engine(engine_id)
     except Exception as exc:
-        print(f"Error loading engine registry: {exc}", file=sys.stderr)
+        print(f"Error loading engine registry: {exc}{missing_module_hint(exc)}",
+              file=sys.stderr)
         return EXIT_INTERNAL
 
     if engine is None:
@@ -396,9 +425,52 @@ def _run_inner(
     problem = language_problem(engine, language)
     if problem:
         return _bad_input(problem)
+    if ref_audio and not engine.supports_voice_cloning:
+        return _bad_input(
+            f"--ref-audio needs an engine that copies a voice, not '{engine_id}'.")
     voice_was_asked_for = voice_id is not None
-    if voice_id is None:
+    # What the app has saved counts only when the command names no voice. The
+    # app's recording comes before its voice, as in the app.
+    if not (voice_was_asked_for or voice_pack_raw or ref_audio):
+        if (engine.supports_voice_cloning
+                and isinstance(cfg.reference_audio, str) and cfg.reference_audio):
+            if Path(cfg.reference_audio).is_file():
+                ref_audio = cfg.reference_audio
+                print(f"[config] the voice comes from the reference audio saved "
+                      f"in the app: {ref_audio}", file=sys.stderr)
+            else:
+                print(f"[config] the saved reference audio is gone: "
+                      f"{cfg.reference_audio}; not using it.", file=sys.stderr)
         voice_id = saved_voice(engine, cfg.voice_id, language)
+        if ref_audio and (voice_id or "").startswith(VOICE_PACK_PREFIX):
+            voice_id = None
+        from src.tts_base import canonical_engine_id
+        if (voice_id is None and cfg.voice_id and not ref_audio
+                and not cfg.voice_id.startswith(VOICE_PACK_PREFIX)
+                and canonical_engine_id(cfg.engine_id) == engine.id
+                and not is_voice_of(engine, cfg.voice_id)):
+            print(f"[config] '{engine_id}' has no voice '{cfg.voice_id}', which "
+                  "is saved as the voice. Using the default voice.",
+                  file=sys.stderr)
+
+    if (voice_was_asked_for and engine.uses_subprocess
+            and not (voice_id or "").startswith(VOICE_PACK_PREFIX)
+            and not is_voice_of(engine, voice_id or "")):
+        # The engine itself is never told the voice, and would read the book
+        # in its default voice.
+        if resolve_voice_pack(voice_id or "", installed=True)[0]:
+            voice_id = f"{VOICE_PACK_PREFIX}{voice_id}"
+        else:
+            own = engine.default_voice(language)
+            problem = (f"unknown voice '{voice_id}'. '{engine_id}' has the voice "
+                       f"'{own}', and 'packs list' shows the installed voice "
+                       "packs.")
+            if getattr(args, "voice", None):
+                return _bad_input(problem)
+            # The variable may name a voice of another engine.
+            print(f"[AUDIOBOOKMAKER_VOICE] {problem} Using the default voice.",
+                  file=sys.stderr)
+            voice_id = None
 
     # A pack comes from the flag, or from the voice chosen in the app.
     if voice_pack_raw and not engine.uses_subprocess:
@@ -411,24 +483,16 @@ def _run_inner(
     else:
         pack_was_asked_for = True
     if voice_pack_raw:
-        voice_pack, problem = resolve_voice_pack(voice_pack_raw)
+        voice_pack, problem = resolve_voice_pack(
+            voice_pack_raw,
+            installed=(voice_id or "").startswith(VOICE_PACK_PREFIX)
+            and not getattr(args, "voice_pack", None))
         if voice_pack is None:
             if pack_was_asked_for:
                 return _bad_input(problem)
             print(f"[config] the voice saved in the app is gone: {problem} "
                   "Using the default voice.", file=sys.stderr)
             voice_id = None
-    if ref_audio and not engine.supports_voice_cloning:
-        return _bad_input(
-            f"--ref-audio needs an engine that copies a voice, not '{engine_id}'.")
-    if (not ref_audio and not voice_pack and engine.supports_voice_cloning
-            and isinstance(cfg.reference_audio, str) and cfg.reference_audio):
-        if Path(cfg.reference_audio).is_file():
-            ref_audio = cfg.reference_audio
-        else:
-            print(f"[config] the saved reference audio is gone: "
-                  f"{cfg.reference_audio}; using the default voice.",
-                  file=sys.stderr)
 
     if output_mode == "per-chapter" and not engine.supports_per_chapter:
         if mode_was_asked_for:
@@ -439,6 +503,15 @@ def _run_inner(
         print(f"[config] engine '{engine_id}' makes one MP3, not one per "
               "chapter.", file=sys.stderr)
         output_mode = "single"
+    if output_mode == "per-chapter" and output_flag and (
+            output_flag.lower().endswith(".mp3") or Path(output_flag).is_file()):
+        if mode_was_asked_for:
+            return _bad_input(
+                "with --output-mode per-chapter, --output is the folder for the "
+                f"chapters, not a file: {output_flag}")
+        print("[config] making one MP3, as --output says, not the one per "
+              "chapter chosen in the app.", file=sys.stderr)
+        output_mode = "single"
 
     # Resolve output path. The "pdf" mode here means "file-based input —
     # derive the MP3 name from the file stem"; it applies to every file
@@ -446,7 +519,19 @@ def _run_inner(
     # auto-numbers. The label predates the multi-format input support.
     try:
         from src.synthesis_orchestrator import suggest_output_path
-        suggested = suggest_output_path("pdf", input_path)
+        name = f"{Path(input_path).stem}.mp3"
+        if output_flag:
+            suggested = name  # the default folder may not be writable
+        else:
+            folder = None
+            if cfg.output_dir:  # Save to in the app
+                if os.path.isdir(cfg.output_dir):
+                    folder = Path(cfg.output_dir)
+                else:
+                    print(f"[config] the saved output folder is gone: "
+                          f"{cfg.output_dir}; using the default one.",
+                          file=sys.stderr)
+            suggested = suggest_output_path("pdf", input_path, folder)
         if output_mode == "per-chapter":
             planned = Path(suggested)
             output_path = output_flag or str(
@@ -456,8 +541,11 @@ def _run_inner(
                 # Checked now: ffmpeg would refuse the name after all the
                 # speech has been made.
                 target = Path(output_flag)
-                if target.is_dir() or output_flag_raw.endswith(("/", "\\")):
-                    output_flag = str(target / Path(suggested).name)
+                # The engine's own work folder for this very MP3 is no wish to
+                # put the MP3 inside it.
+                if output_flag_raw.endswith(("/", "\\")) or (
+                        target.is_dir() and not (target / ".chunks").is_dir()):
+                    output_flag = str(target / name)
                 elif not target.suffix:
                     output_flag = f"{output_flag}.mp3"
                 elif target.suffix.lower() != ".mp3":

@@ -80,7 +80,9 @@ def _run_list(args: argparse.Namespace) -> int:
         from src import engine_registry  # noqa: F401
         from src.tts_base import get_engine, list_engines
     except Exception as exc:
-        print(f"Error loading engine registry: {exc}", file=sys.stderr)
+        from src.cli._common import missing_module_hint
+        print(f"Error loading engine registry: {exc}{missing_module_hint(exc)}",
+              file=sys.stderr)
         return EXIT_INTERNAL
 
     if engine_filter is not None:

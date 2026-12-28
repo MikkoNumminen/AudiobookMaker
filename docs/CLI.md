@@ -487,7 +487,7 @@ audiobookmaker-cli packs import ./mypack/
 | Flag | Description |
 |------|-------------|
 | `SLUG` | Pack slug (folder name). |
-| `--out FILE` | Output archive path (default: <slug>.abvpack.zip in the current directory). |
+| `--out FILE` | Output archive path, or a folder to put it in (default: <slug>.abvpack.zip in the current directory). |
 | `--json` | Emit a single result object with fields: ok, slug, path. |
 | `--quiet` | Print only the written archive path on success. |
 
@@ -505,7 +505,7 @@ audiobookmaker-cli packs export mypack --out ./mypack.abvpack.zip
 |------|-------------|
 | `SLUG` | Pack slug (folder name). |
 | `--yes` | Skip confirmation prompt. |
-| `--json` | Emit a single result object with fields: ok, slug. |
+| `--json` | Emit a single result object with fields: ok, slug. Also bypasses the interactive confirmation prompt. |
 | `--quiet` | Suppress the removal confirmation message. |
 
 **Example:**
@@ -744,7 +744,12 @@ Highest priority wins:
    and `en` elsewhere, as in the app)
 
 A saved voice is only used with the engine and language it belongs to. With
-`--language en`, a saved Finnish voice gives way to the engine's English default.
+`--language en`, a saved Finnish voice or voice pack gives way to the engine's
+English default.
+
+What the app has saved as the voice counts only when the command names none. A
+saved reference recording comes before the saved voice, as in the app, and the
+command says so. `--voice`, `--voice-pack` and `--ref-audio` switch it off.
 
 `config set` accepts only values the app can use, and refuses to write over a
 `config.json` it cannot read.

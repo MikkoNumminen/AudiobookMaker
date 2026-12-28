@@ -38,6 +38,8 @@ from src.cli._common import (
     add_common_synthesis_flags,
     add_output_mode_flags,
     decode_piped_text,
+    missing_module_hint,
+    warn_about_lost_letters,
     default_language,
     language_problem,
     normalize_language,
@@ -119,6 +121,7 @@ def run(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"Error reading from stdin: {exc}", file=sys.stderr)
             return EXIT_BAD_INPUT
+        warn_about_lost_letters(raw_text)
         # Strip trailing newlines but preserve internal structure.
         raw_text = raw_text.rstrip("\r\n")
         if not raw_text.strip():
@@ -205,7 +208,8 @@ def run(args: argparse.Namespace) -> int:
         from src.tts_base import get_engine
         engine = get_engine(engine_id)
     except Exception as exc:
-        print(f"Error loading engine registry: {exc}", file=sys.stderr)
+        print(f"Error loading engine registry: {exc}{missing_module_hint(exc)}",
+              file=sys.stderr)
         from src.cli._common import EXIT_INTERNAL
         return EXIT_INTERNAL
 

@@ -195,3 +195,20 @@ def test_the_process_ends_although_pages_are_still_read(tmp_path):
     done = subprocess.run([sys.executable, "-c", code], cwd=root, timeout=45,
                           capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+def test_chapters_of_another_run_are_replaced_not_mixed(engine, tmp_path):
+    """The command line names the folder. The text before the first heading is
+    called Alku or Beginning, after the language."""
+    folder = tmp_path / "out"
+    folder.mkdir()
+    (folder / "01_my own notes.mp3").write_bytes(b"mine")
+    run = dict(pick_folder=False, output_path=str(folder))
+    engine.fail_at = "three"
+    _run(tmp_path, titles=["", "Yksi", "Kaksi"], language="fi", **run)
+    engine.fail_at = "two"
+    _run(tmp_path, titles=["", "One", "Two"], **run)  # breaks off as well
+    engine.fail_at = None
+    assert _run(tmp_path, titles=["", "One", "Two"], **run).kind == "done"
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "01_Beginning.mp3", "01_my own notes.mp3", "02_One.mp3", "03_Two.mp3"]

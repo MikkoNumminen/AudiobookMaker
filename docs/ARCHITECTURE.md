@@ -274,8 +274,9 @@ shape — each leaf's `--help` documents its own JSON shape.
 
 `packs remove` and `engines remove` share two rules:
 
-1. `--yes` is the only flag that bypasses the interactive prompt; cosmetic
-   flags (`--quiet`) must not change destructive behaviour.
+1. `--yes` bypasses the interactive prompt, and so does `--json`, which is for
+   scripts that nobody answers for. Cosmetic flags (`--quiet`) must not change
+   destructive behaviour.
 2. Prompt text routes to **stderr**, not stdout, so a user piping the
    output (`packs remove SLUG | jq`) doesn't see the prompt leak into
    the consumer.

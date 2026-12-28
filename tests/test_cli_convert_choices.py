@@ -7,6 +7,7 @@ for and a Chatterbox runner that writes its files where the real one does.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -230,7 +231,7 @@ class TestVoiceAndLanguage:
                  "folder": ("--voice-pack", str(pack)),
                  "voice": ("--voice", "voicepack:my_voice"), "saved": ()}[how]
         if how == "saved":
-            self._save(voice_id="voicepack:my_voice")
+            self._save(voice_id="voicepack:my_voice", language="fi")
         code, _, err = cli("convert", "book.txt", *CHATTERBOX, *extra)
         assert code == EXIT_OK, err
         used = (tmp_path / "books" / "book" / "args.txt").read_text("utf-8")
@@ -249,6 +250,70 @@ class TestVoiceAndLanguage:
     def test_a_pack_with_another_engine_is_refused(self, cli, pack):
         code, _, err = cli("convert", "book.txt", "--voice-pack", "my_voice")
         assert code == EXIT_BAD_INPUT and "chatterbox_grandmom" in err
+
+    def _args(self, tmp_path):
+        return (tmp_path / "books" / "book" / "args.txt").read_text("utf-8")
+
+    def test_a_saved_pack_is_used_only_for_its_own_language(
+            self, cli, pack, tmp_path):
+        """As in the app, which does not list a Finnish pack for English."""
+        self._save(voice_id="voicepack:my_voice", language="fi")
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX, "--language", "en")
+        assert code == EXIT_OK, err
+        assert "--voice-pack" not in self._args(tmp_path)
+
+    def test_a_folder_does_not_hide_the_installed_pack(self, cli, pack, tmp_path):
+        (tmp_path / "my_voice").mkdir()  # the recordings it was made from
+        self._save(voice_id="voicepack:my_voice", language="fi")
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX)
+        assert code == EXIT_OK and str(pack) in self._args(tmp_path), err
+
+    def test_a_bare_pack_name_is_a_voice_too(self, cli, pack, tmp_path):
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX,
+                           "--voice", "my_voice")
+        assert code == EXIT_OK and str(pack) in self._args(tmp_path), err
+
+    def test_an_unknown_voice_stops_the_run(self, cli, monkeypatch, tmp_path):
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX, "--voice", "typo")
+        assert code == EXIT_BAD_INPUT
+        assert "typo" in err and "chatterbox_grandmom-en" in err
+        # The variable may be meant for another engine.
+        monkeypatch.setenv("AUDIOBOOKMAKER_VOICE", "edge-fi")
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX)
+        assert code == EXIT_OK and "edge-fi" in err
+
+    def test_who_speaks_when_the_app_has_a_recording(self, cli, pack, tmp_path):
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"x")
+        self._save(reference_audio=str(clip), voice_id="voicepack:my_voice",
+                   language="fi")
+        # Nothing named: the recording, before the pack, and it is told.
+        _, _, err = cli("convert", "book.txt", *CHATTERBOX)
+        args = self._args(tmp_path)
+        assert str(clip) in args and "--voice-pack" not in args
+        assert str(clip) in err
+        # A voice named in the command: neither of the two.
+        cli("convert", "book.txt", *CHATTERBOX,
+            "--voice", "chatterbox_grandmom-fi")
+        args = self._args(tmp_path)
+        assert "--ref-audio" not in args and "--voice-pack" not in args
+
+    def test_a_recording_in_the_command_is_not_mixed_with_the_saved_pack(
+            self, cli, pack, tmp_path):
+        self._save(voice_id="voicepack:my_voice", language="fi")
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"x")
+        cli("convert", "book.txt", *CHATTERBOX, "--ref-audio", str(clip))
+        assert "--voice-pack" not in self._args(tmp_path)
+        cli("convert", "book.txt", *CHATTERBOX, "--ref-audio", str(clip),
+            "--voice-pack", "my_voice")
+        assert "--voice-pack" in self._args(tmp_path)
+
+    def test_a_saved_voice_nobody_has_is_told(self, cli):
+        self._save(engine_id="edge", voice_id="edge-xx", language="en")
+        assert "edge-xx" in cli("convert", "book.txt")[2]
+        self._save(engine_id="edge", voice_id="edge-fi", language="en")
+        assert "edge-fi" not in cli("convert", "book.txt")[2]
 
     def test_a_mistyped_reference_file_stops_the_run(self, cli):
         code, _, err = cli("convert", "book.txt", *CHATTERBOX, "--ref-audio", "x.wav")
@@ -284,6 +349,58 @@ class TestWhereTheOutputGoes:
                          "--output-mode", "per-chapter")
         assert code == EXIT_BAD_INPUT
 
+    def test_the_default_folder_is_left_alone_when_output_is_given(
+            self, cli, tmp_path, monkeypatch):
+        def refuse():
+            raise PermissionError("System32")
+        monkeypatch.setattr(synthesis_orchestrator, "default_output_dir", refuse)
+        code, _, err = cli("convert", "book.txt", "--output", "mine.mp3")
+        assert code == EXIT_OK, err
+
+    def test_the_folder_chosen_in_the_app(self, cli, tmp_path):
+        folder = tmp_path / "My audiobooks"
+        folder.mkdir()
+        app_config.save(app_config.UserConfig(output_dir=str(folder)))
+        cli("convert", "book.txt")
+        assert Path(cli.engines["edge"].asked["output_path"]) == folder / "book.mp3"
+        shutil.rmtree(folder)
+        code, _, err = cli("convert", "book.txt")
+        assert code == EXIT_OK and "gone" in err
+        assert (tmp_path / "books" / "book.mp3").is_file()
+
+    def test_an_mp3_name_is_never_a_folder_of_chapters(self, cli, tmp_path):
+        app_config.save(app_config.UserConfig(output_mode="chapters"))
+        code, _, err = cli("convert", "book.txt", "--output", "mine.mp3")
+        assert code == EXIT_OK and "one MP3" in err
+        assert cli.engines["edge"].asked["output_mode"] == "single"
+        code, _, _ = cli("convert", "book.txt", "--output", "mine.mp3",
+                         "--output-mode", "per-chapter")
+        assert code == EXIT_BAD_INPUT
+
+    def test_the_engines_work_folder_is_not_a_place_for_the_mp3(
+            self, cli, tmp_path):
+        (tmp_path / "out" / "mine" / ".chunks").mkdir(parents=True)
+        code, out, _ = cli("convert", "book.txt", *CHATTERBOX,
+                           "--output", "out/mine", "--quiet")
+        assert code == EXIT_OK
+        assert Path(out.strip()) == tmp_path / "out" / "mine.mp3"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows names")
+    @pytest.mark.parametrize("name", [
+        "Book: Part One.mp3", "Who?.mp3", "a*b.mp3", 'My" --quiet'])
+    def test_names_windows_cannot_hold_are_refused_first(
+            self, cli, tmp_path, name):
+        code, _, err = cli("convert", "book.txt", "--output", name, "--dry-run")
+        assert code == EXIT_BAD_INPUT and "--output" in err or "allow" in err
+        assert not (tmp_path / "Book").exists()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows names")
+    def test_a_folder_whose_closing_quote_was_swallowed(self, cli, tmp_path):
+        code, out, err = cli("convert", "book.txt", "--quiet",
+                             "--output", str(tmp_path / "My Books") + '"')
+        assert code == EXIT_OK, err
+        assert Path(out.strip()) == tmp_path / "My Books" / "book.mp3"
+
     def test_skip_needs_a_finished_book(self, cli, tmp_path):
         target = tmp_path / "mine.mp3"
         target.write_bytes(b"")
@@ -305,6 +422,8 @@ class TestWhereTheOutputGoes:
         (tmp_path / "c").mkdir()
         (tmp_path / "c" / "01_a.mp3").write_bytes(b"x")
         assert not _is_finished(str(tmp_path / "c"), "per-chapter", "book.txt")
+        (tmp_path / "c" / "01_other.mp3").write_bytes(b"x")  # chapter 1 again
+        assert not _is_finished(str(tmp_path / "c"), "per-chapter", "book.txt")
         (tmp_path / "c" / "02_b.mp3").write_bytes(b"x")
         assert _is_finished(str(tmp_path / "c"), "per-chapter", "book.txt")
 
@@ -325,6 +444,25 @@ class TestBadInput:
     ])
     def test_piped_text(self, data):
         assert decode_piped_text(data) == "pöllö"
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="the console's code page")
+    @pytest.mark.parametrize("page", [437, 850])
+    def test_piped_ansi_and_typed_text(self, monkeypatch, page):
+        import ctypes
+        monkeypatch.setattr(
+            ctypes.windll.kernel32, "GetConsoleCP", lambda: page)
+        for text in ("Hyvää yötä, Älä pelkää.", "\u201cDon\u2019t,\u201d she said."):
+            assert decode_piped_text(text.encode("cp1252")) == text
+        typed = "Hyvää yötä, Älä pelkää."
+        assert decode_piped_text(typed.encode(f"cp{page}")) == typed
+
+    @pytest.mark.parametrize("text, warned", [
+        ("Hyv? y?t? kaikille", True), ("?iti tuli kotiin", True),
+        ("What? No! See https://x.y/find?q=cats", False)])
+    def test_letters_lost_in_powershell_are_noticed(self, capsys, text, warned):
+        from src.cli._common import warn_about_lost_letters
+        warn_about_lost_letters(text)
+        assert bool(capsys.readouterr().err) is warned
 
     def test_piped_text_in_another_code_page_is_still_text(self):
         assert "ll" in decode_piped_text("pöllö".encode("cp1252"))

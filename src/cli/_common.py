@@ -147,7 +147,12 @@ def saved_voice(engine: object, voice_id: object, language: str) -> Optional[str
     if not isinstance(voice_id, str) or not voice_id:
         return None
     if voice_id.startswith(VOICE_PACK_PREFIX):
-        return voice_id if getattr(engine, "uses_subprocess", False) else None
+        if not getattr(engine, "uses_subprocess", False):
+            return None
+        made_for = _pack_language(voice_id.removeprefix(VOICE_PACK_PREFIX))
+        # The app, too, lists a pack only for its own language. One that is
+        # gone is returned, so that the caller can say so.
+        return voice_id if made_for in ("", language) else None
     try:
         known = {voice.id for voice in engine.list_voices(language)}  # type: ignore[attr-defined]
     except Exception:
@@ -156,6 +161,39 @@ def saved_voice(engine: object, voice_id: object, language: str) -> Optional[str
 
 
 VOICE_PACK_PREFIX = "voicepack:"
+
+
+def _pack_language(name: str) -> str:
+    """The language of an installed voice pack, "" when it has none or the
+    pack cannot be read."""
+    from src.cli.packs import _resolve_pack_dir
+    from src.voice_pack import load_pack
+
+    folder = _resolve_pack_dir(name)
+    if folder is None or not folder.is_dir():
+        return ""
+    try:
+        return normalize_language(load_pack(folder).meta.language or "")
+    except Exception:
+        return ""
+
+
+def is_voice_of(engine: object, voice_id: str) -> bool:
+    """Does *engine* have the voice in any language?"""
+    try:
+        languages = {"fi", "en"} | set(engine.supported_languages())  # type: ignore[attr-defined]
+        return any(voice.id == voice_id for language in languages
+                   for voice in engine.list_voices(language))  # type: ignore[attr-defined]
+    except Exception:
+        return True  # no way to tell
+
+
+def missing_module_hint(exc: BaseException) -> str:
+    """How to get a Python package that is missing, "" for other errors."""
+    if isinstance(exc, ModuleNotFoundError) and not getattr(sys, "frozen", False):
+        return ("\nInstall the packages the app needs with "
+                "'pip install -r requirements.txt'.")
+    return ""
 
 
 def normalize_language(raw: str) -> str:
@@ -177,26 +215,31 @@ def language_problem(engine: object, language: str) -> str:
     return ""
 
 
-def resolve_voice_pack(raw: str) -> tuple[Optional[str], str]:
+def resolve_voice_pack(
+    raw: str, *, installed: bool = False,
+) -> tuple[Optional[str], str]:
     """Return ``(pack folder, "")``, or ``(None, message)`` when unusable.
 
-    *raw* is a folder, or the name that ``packs list`` shows.
+    *raw* is a folder, or the name that ``packs list`` shows. An installed
+    pack comes first: the current folder may hold the recordings it was made
+    from under the same name. With *installed*, only such a pack will do.
     """
     from src.cli.packs import _resolve_pack_dir
     from src.voice_pack import load_pack
 
-    folder = Path(raw).expanduser()
-    if folder.is_file():
-        return None, (
-            f"{raw} is a file. Install it first with 'packs import', then use "
-            "its name.")
-    if not folder.is_dir():
-        installed = _resolve_pack_dir(raw)
-        if installed is None or not installed.is_dir():
+    known = None if "/" in raw or "\\" in raw else _resolve_pack_dir(raw)
+    if known is not None and known.is_dir():
+        folder = known
+    else:
+        folder = Path(raw).expanduser()
+        if not installed and folder.is_file():
+            return None, (
+                f"{raw} is a file. Install it first with 'packs import', then "
+                "use its name.")
+        if installed or not folder.is_dir():
             return None, (
                 f"voice pack not found: {raw}. "
                 "'packs list' shows the installed ones.")
-        folder = installed
     try:
         load_pack(folder)
     except Exception as exc:
@@ -204,8 +247,17 @@ def resolve_voice_pack(raw: str) -> tuple[Optional[str], str]:
     return str(folder), ""
 
 
+# Letters typed in a Nordic or Western European console, outside ASCII.
+_CONSOLE_LETTERS = frozenset("äöåÄÖÅéÉüÜ")
+
+
 def decode_piped_text(data: bytes) -> str:
-    """Decode text from a pipe: UTF-8, else the console's own code page."""
+    """Decode text from a pipe: UTF-8, the console's own code page, or cp1252.
+
+    Typed text comes in the console's code page. ``type book.txt`` passes the
+    bytes of the file through, and an ANSI file is cp1252. The console's page
+    is right when it gives nothing but ordinary letters.
+    """
     for bom, encoding in ((b"\xef\xbb\xbf", "utf-8-sig"),
                           (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
         if data.startswith(bom):
@@ -214,18 +266,26 @@ def decode_piped_text(data: bytes) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
-    encoding = "cp1252"
     if sys.platform == "win32":
         try:
             import ctypes
             page = ctypes.windll.kernel32.GetConsoleCP()
-            encoding = f"cp{page}" if page else encoding
-        except Exception:
+            typed = data.decode(f"cp{page}")
+            if all(c.isascii() or c in _CONSOLE_LETTERS for c in typed):
+                return typed
+        except (LookupError, UnicodeDecodeError, AttributeError, OSError):
             pass
-    try:
-        return data.decode(encoding, errors="replace")
-    except LookupError:
-        return data.decode("cp1252", errors="replace")
+    return data.decode("cp1252", errors="replace")
+
+
+def warn_about_lost_letters(text: str) -> None:
+    """Windows PowerShell pipes every ä and ö as a question mark."""
+    words = _re.sub(r"\S*(?:://|www\.)\S*", "", text)
+    if "\ufffd" in text or _re.search(
+            r"[a-zåäö]\?[a-zåäö]|(?:^|\s)\?[a-zåäö]", words):
+        print("Warning: some letters were probably lost on the way in. In "
+              "PowerShell, pass the file's path instead of piping it.",
+              file=sys.stderr)
 
 
 def normalize_output_mode(raw: str) -> str:
@@ -527,9 +587,7 @@ def materialize_stdin_to_tempfile(
         return None, EXIT_BAD_INPUT, f"reading from stdin: {exc}"
     if fmt == "txt":
         text = decode_piped_text(data)
-        if "\ufffd" in text:
-            print("Warning: some letters were lost on the way in. In PowerShell, "
-                  "pass the file's path instead of piping it.", file=sys.stderr)
+        warn_about_lost_letters(text)
         data = text.encode("utf-8")
 
     # Named after the content: the output file and the chunk cache take their

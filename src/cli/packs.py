@@ -78,7 +78,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         "--out",
         metavar="FILE",
         default=None,
-        help="Output archive path (default: <slug>.abvpack.zip in the current directory).",
+        help=(
+            "Output archive path, or a folder to put it in "
+            "(default: <slug>.abvpack.zip in the current directory)."
+        ),
     )
     add_output_mode_flags(
         exp,
@@ -92,7 +95,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     rem.add_argument("--yes", action="store_true", default=False, help="Skip confirmation prompt.")
     add_output_mode_flags(
         rem,
-        json_help="Emit a single result object with fields: ok, slug.",
+        json_help=(
+            "Emit a single result object with fields: ok, slug. "
+            "Also bypasses the interactive confirmation prompt."
+        ),
         quiet_help="Suppress the removal confirmation message.",
     )
     rem.set_defaults(func=_run_remove)
@@ -236,6 +242,18 @@ def _run_import(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _archive_path(raw: str | None, slug: str) -> Path | None:
+    """Where ``--out`` puts the archive: a file, or a name of its own in a
+    folder."""
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if raw.endswith(("/", "\\")) or path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+        return path / f"{slug}.abvpack.zip"
+    return path if path.suffix else path.with_name(f"{path.name}.abvpack.zip")
+
+
 def _run_export(args: argparse.Namespace) -> int:
     json_mode: bool = getattr(args, "json", False)
     quiet: bool = getattr(args, "quiet", False)
@@ -249,8 +267,7 @@ def _run_export(args: argparse.Namespace) -> int:
     if pack_dir is None or not pack_dir.is_dir():
         return _err(json_mode, f"Voice pack not found: {slug}", EXIT_BAD_INPUT)
     try:
-        out = export_pack(
-            pack_dir, Path(args.out).expanduser() if args.out else None)
+        out = export_pack(pack_dir, _archive_path(args.out, slug))
     except VoicePackError as exc:
         return _err(json_mode, str(exc), EXIT_BAD_INPUT)
     except Exception as exc:

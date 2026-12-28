@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import fields as dataclass_fields
 
@@ -131,6 +132,17 @@ def _parse_bool(raw: str) -> bool | None:
     return None
 
 
+def _is_known_voice(voice_id: str) -> bool:
+    from src import engine_registry  # noqa: F401
+    from src.cli._common import VOICE_PACK_PREFIX, is_voice_of, resolve_voice_pack
+    from src.tts_base import list_engines
+
+    if voice_id.startswith(VOICE_PACK_PREFIX):
+        return resolve_voice_pack(
+            voice_id.removeprefix(VOICE_PACK_PREFIX), installed=True)[0] is not None
+    return any(is_voice_of(engine, voice_id) for engine in list_engines())
+
+
 def _coerce_value(key: str, raw: str):
     """Return the coerced value for key, or raise ValueError on bad input."""
     from src.app_config import UserConfig
@@ -158,6 +170,21 @@ def _coerce_value(key: str, raw: str):
         raw = SPEED_KEYWORD_TO_RATE.get(raw.lower(), sanitize_rate(raw, default=raw))
     if key in ("language", "ui_language", "input_mode"):
         raw = raw.lower()
+    if key == "language":
+        from src.tts_normalizer import SUPPORTED_LANGS
+        if raw and raw not in SUPPORTED_LANGS:
+            raise ValueError(f"'{raw}' is not a valid {key}. Use fi or en.")
+    if key in ("reference_audio", "output_dir") and raw:
+        raw = os.path.abspath(os.path.expanduser(raw))
+        there = os.path.isfile if key == "reference_audio" else os.path.isdir
+        if not there(raw):
+            raise ValueError(f"There is no such "
+                             f"{'file' if there is os.path.isfile else 'folder'}: "
+                             f"{raw}")
+    if key == "voice_id" and raw and not _is_known_voice(raw):
+        raise ValueError(
+            f"Unknown voice '{raw}'. 'voices list' shows the valid ids, and "
+            "'packs list' the voice packs (voicepack:<slug>).")
     value: str | int = raw
     if key == "chunk_chars" and raw.isdecimal():
         value = int(raw)
@@ -294,7 +321,13 @@ def _run_reset(args: argparse.Namespace) -> int:
             rc = _check_key(key)
             if rc != EXIT_OK:
                 return rc
-            from src.app_config import load
+            from src.app_config import CONFIG_FILE, file_problem, load
+            problem = file_problem()
+            if problem:
+                # load() gives defaults then, and they would replace the rest.
+                print(f"{CONFIG_FILE} cannot be read ({problem}). Repair it, or "
+                      "start over with 'config reset'.", file=sys.stderr)
+                return EXIT_BAD_INPUT
             cfg = load()
             default_val = UserConfig.__dataclass_fields__[key].default
             setattr(cfg, key, default_val)

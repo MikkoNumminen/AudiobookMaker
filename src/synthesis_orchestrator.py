@@ -237,11 +237,16 @@ def _read_unfinished(folder: Path) -> dict:
     return record if isinstance(record, dict) else {}
 
 
-def _write_unfinished(folder: Path, digest: str, made: list[str]) -> None:
+def _write_unfinished(
+    folder: Path, digest: str, made: list[str], older: list[str] | None = None,
+) -> None:
+    """*made* are the files of this audiobook, *older* those that earlier runs
+    with other settings left and that are still to be replaced."""
     path = folder / UNFINISHED_FILE
     part = part_path(path)
     try:
-        part.write_text(json.dumps({"digest": digest, "made": made}),
+        part.write_text(json.dumps(
+            {"digest": digest, "made": made, "older": older or []}),
                         encoding="utf-8")
         os.replace(part, path)
     except OSError:
@@ -485,9 +490,11 @@ def run_inprocess_synthesis(
                 out_dir = Path(planned)
             out_dir.mkdir(parents=True, exist_ok=True)
             before = {} if request.fresh else _read_unfinished(out_dir)
-            made = [str(name) for name in before.get("made") or []
-                    if before.get("digest") == digest]
-            _write_unfinished(out_dir, digest, made)
+            made = [str(name) for name in before.get("made") or []]
+            older = [str(name) for name in before.get("older") or []]
+            if before.get("digest") != digest:
+                made, older = [], older + made  # another voice, speed or text
+            _write_unfinished(out_dir, digest, made, older)
 
             chapter_total = len(chapters)
             # As many digits as the last number has, or players sort 100
@@ -558,7 +565,8 @@ def run_inprocess_synthesis(
                     continue
                 saved += 1
                 made.append(out_path.name)
-                _write_unfinished(out_dir, digest, made)
+                _remove_other_takes(out_dir, out_path.name, older)
+                _write_unfinished(out_dir, digest, made, older)
 
                 on_event(ProgressEvent(
                     kind="chapter_done",
@@ -619,6 +627,21 @@ def run_inprocess_synthesis(
     finally:
         if folder_lock is not None:
             folder_lock.release()
+
+
+def _remove_other_takes(folder: Path, name: str, older: list[str]) -> None:
+    """Delete the older file of the chapter just saved as *name*.
+
+    *older* is what unfinished runs with other settings made. The text
+    before the first heading is named after the language, so that name is
+    looked for as well. Any other file is the user's own.
+    """
+    number = name.split("_")[0]
+    ours = {f"{number}_{untitled_chapter(lang)}.mp3" for lang in ("fi", "en")}
+    ours.update(old for old in older
+                if old.startswith(f"{number}_") and Path(old).name == old)
+    for old in ours - {name}:
+        discard(folder / old)
 
 
 def _chapters_digest(
