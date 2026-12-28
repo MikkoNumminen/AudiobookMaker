@@ -1285,7 +1285,7 @@ def _voice_problem(voice_pack: str | None, ref_audio: str | None,
         return f"voice pack {pack} is missing its trained voice (adapter.pt)"
     if not has_adapter and not ref_audio and _voice_pack_reference(pack) is None:
         return f"voice pack {pack} has no reference.wav or sample.wav"
-    trained = _voice_pack_text_field(pack, "language")
+    trained = _voice_pack_text_field(pack, "language").lower()[:2]  # "fi-FI", "fin"
     if has_adapter and trained and trained != language:
         # Its weights belong on that language's model. On the other one,
         # whole clauses go missing (docs/FINDINGS.md F-001).

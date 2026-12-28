@@ -162,7 +162,7 @@ class TestStateHelpers:
             assert app._current_voice() is None
 
     def test_current_voice_resolves_from_engine_list(self, app, _restore_input_state) -> None:
-        v = SimpleNamespace(display_name="MyVoice")
+        v = SimpleNamespace(id="mine", display_name="MyVoice")
         fake_engine = SimpleNamespace(list_voices=lambda lang: [v])
         with patch.object(app, "_current_engine", return_value=fake_engine), \
              patch.object(app, "_current_language", return_value="fi"):

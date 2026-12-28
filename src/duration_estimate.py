@@ -129,8 +129,12 @@ def estimate_job(
     engine_id: str,
     language: str,
     device: str = "cuda",
+    speed: float = 1.0,
 ) -> dict:
     """Estimate audio + wall time for a job and return a summary dict.
+
+    ``speed`` is how fast the voice reads: 1.25 makes the audio a fifth
+    shorter. The time it takes to make is unchanged.
 
     Keys:
       - ``audio_seconds``: estimated spoken audio length
@@ -142,6 +146,8 @@ def estimate_job(
     audio = estimate_audio_duration(char_count, language)
     wall = estimate_wall_time(audio, engine_id, device)
     cps_synth = (char_count / wall) if wall > 0 else 0.0
+    if speed > 0:
+        audio /= speed
     return {
         "audio_seconds": audio,
         "wall_seconds": wall,

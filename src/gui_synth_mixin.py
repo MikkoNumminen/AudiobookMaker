@@ -49,7 +49,6 @@ if TYPE_CHECKING:
         # Tk variables
         _ref_audio_var: Any
         _voice_desc_var: Any
-        _out_var: Any
 
         # Input/output state
         _input_mode: str
@@ -57,6 +56,8 @@ if TYPE_CHECKING:
         _text_has_placeholder: bool
         _output_path: Optional[str]
         _output_user_chosen: bool
+        _resume_out_dir: Optional[str]
+        _starting_job: Any
         _ui_lang: str
 
         # Runtime plumbing
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
         def _append_log_success(self, line: str) -> None: ...
         def _current_voice(self) -> "Optional[Voice]": ...
         def _current_language(self) -> str: ...
+        def _describe_job(self) -> Any: ...
 
     _Base = _SynthHost
 else:
@@ -99,6 +101,10 @@ class SynthMixin(_Base):
         # would let a sample's end delete a failed book's Continue.
         self._job_state = None
         self._chatterbox_last_mp3 = ""
+        self._run_error = ""
+        # Chunks this run gives up on (runner "[skipped]" lines), repeated
+        # under the success line when it finishes.
+        self._skipped_chunks = []
         # Hosts that render a "done in Xs" strip read this attribute
         # from _update_done_strip; hosts that don't simply ignore it.
         # Setting unconditionally keeps the two run-state paths unified.
@@ -216,12 +222,11 @@ class SynthMixin(_Base):
             if self._text_has_placeholder:
                 content = ""
 
-        out_var = self._out_var.get() if hasattr(self, "_out_var") else ""
-        output_path_hint = (
-            out_var
-            if out_var and out_var not in ("Ei valittu", "Not selected", "")
-            else None
-        )
+        # The working files go next to the MP3, on the drive the user chose,
+        # or where the job being continued already has them.
+        output_path_hint = self._output_path or None
+        if self._resume_out_dir:
+            output_path_hint = str(Path(self._resume_out_dir) / "continued.mp3")
 
         # Voice pack root: when the user picked a ``voicepack:<slug>`` voice the
         # subprocess needs --voice-pack <dir> so the runner clones from the
@@ -261,34 +266,22 @@ class SynthMixin(_Base):
             voice_pack_path=voice_pack_path,
         )
 
+        if text_override is None:
+            self._starting_job = self._describe_job()
+
         runner_script = _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py"
         from src.synthesis_orchestrator import default_output_dir
         default_out_dir = default_output_dir()
 
-        scanned = (text_override is None and request.input_mode == "pdf"
-                   and needs_ocr(request.pdf_path))
-        if not scanned:
-            try:
-                plan = build_chatterbox_runner(
-                    request, runner_script, default_out_dir,
-                )
-            except ChatterboxBuildError as err:
-                self._fail(self._s(err.kind))
-                return
-            self._launch_chatterbox(plan, runner_script)
-            return
-
-        # Scanned pages are read first, on a thread: it can take minutes.
-        self._append_log(self._s("ocr_reading"))
-        self._status_label_val.configure(text=self._s("ocr_reading"))
         result: dict = {}
 
         def work() -> None:
             try:
+                result["scanned"] = reads_book and needs_ocr(request.pdf_path)
                 result["plan"] = build_chatterbox_runner(
                     request, runner_script, default_out_dir)
             except ChatterboxBuildError as err:
-                logger.exception("could not read the scanned PDF")
+                logger.exception("could not build the conversion")
                 result["error"] = self._s(err.kind)
             except Exception as exc:
                 logger.exception("could not start the conversion")
@@ -312,23 +305,42 @@ class SynthMixin(_Base):
             self._set_idle_state()
             self._status_label_val.configure(text=self._s("cancelled"))
 
-        self._run_off_thread(work, done, cancelled)
+        reads_book = bool(text_override is None and request.input_mode == "pdf"
+                          and request.pdf_path)
+        if not reads_book:
+            work()
+            done()
+            return
+        # A book is read on a thread: seconds for a long one, minutes when
+        # its pages are scanned.
+        self._run_off_thread(
+            work, done, cancelled, lambda: self._show_reading(result))
+
+    def _show_reading(self, result: dict) -> None:
+        """Say that the book is being read, and when it is a slow scan."""
+        key = "ocr_reading" if result.get("scanned") else "reading_book"
+        if result.get("shown") != key:
+            result["shown"] = key
+            self._append_log(self._s(key))
+            self._status_label_val.configure(text=self._s(key))
 
     def _run_off_thread(
         self, work: Callable[[], None], done: Callable[[], None],
-        cancelled: Optional[Callable[[], None]] = None,
+        cancelled: Callable[[], None], waiting: Callable[[], None],
     ) -> None:
         """Run *work* on a thread, then *done* on the UI thread.
 
-        With *cancelled*, Cancel calls that at once instead of *done*.
+        *waiting* is called over and over until then. Cancel calls
+        *cancelled* at once instead of *done*.
         """
         thread = threading.Thread(target=work, daemon=True, name="ocr")
         thread.start()
 
         def poll() -> None:
-            if cancelled is not None and self._cancel_requested:
+            if self._cancel_requested:
                 cancelled()
             elif thread.is_alive():
+                waiting()
                 self.after(self.POLL_INTERVAL_MS, poll)
             else:
                 done()
@@ -338,9 +350,6 @@ class SynthMixin(_Base):
     def _launch_chatterbox(self, plan, runner_script) -> None:
         """Start the runner of a finished *plan*. UI thread only."""
         self._chatterbox_runner = plan.runner
-        # Chunks this run gives up on (runner "[skipped]" lines), repeated
-        # under the success line when it finishes.
-        self._skipped_chunks = []
         # Keep the whole plan, not just plan.runner — _set_idle_state calls
         # plan.cleanup() to delete the build's tempfiles when the run ends.
         self._chatterbox_plan = plan
@@ -424,6 +433,8 @@ class SynthMixin(_Base):
                     ProgressEvent(kind="error", raw_line=f"relay: {exc}",
                                   origin=runner)
                 )
+                # The pump reports an error when the run ends. It ends here.
+                self._event_queue.put(ProgressEvent(kind="exit", origin=runner))
             except Exception:
                 # Queue put should not raise for an unbounded Queue, but
                 # if something truly broken happens we must not re-raise

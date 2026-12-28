@@ -68,22 +68,19 @@ def test_convert_reads_the_scan_off_the_ui_thread(app, cancel):
 
 
 def test_sample_of_a_scan_is_read_off_the_ui_thread(app):
-    from src.pdf_parser import EmptyPDFError
-
     seen = []
 
-    def parse(path, *, ocr=True, ocr_language=""):
-        if not ocr:
-            raise EmptyPDFError("no text")
+    def parse(path, *, ocr_language=""):
         seen.append((threading.current_thread() is threading.main_thread(),
                      ocr_language))
         return SimpleNamespace(full_text="Recognised text.")
 
     with patch("src.gui_unified.parse_book", side_effect=parse), \
             patch("src.gui_unified.needs_ocr", return_value=True), \
+            patch.object(app, "_ready_to_run", return_value=True), \
             patch.object(app, "_start_sample") as start:
         app._on_sample_click()
         _wait(app, lambda: start.called)
     start.assert_called_once_with("Recognised text.")
     assert seen[0][0] is False and seen[0][1] in ("fin", "eng")
-    assert app._convert_btn.cget("state") == "normal"
+    assert app._synth_running  # so nothing else can start meanwhile

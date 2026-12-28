@@ -31,7 +31,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import customtkinter as ctk
 
@@ -56,16 +56,16 @@ from src.ocr_path import tesseract_lang_for
 from src.pdf_parser import (
     BookMetadata,
     Chapter,
-    EmptyPDFError,
     ParsedBook,
-    parse_pdf,
 )
 from src.epub_parser import parse_epub
 from src.synthesis_orchestrator import (
     InprocessRequest,
     chapters_output_dir,
+    can_write_to,
     default_output_dir,
     needs_ocr,
+    next_available_numbered_path,
     reserve_output_path,
     parse_book,
     run_inprocess_synthesis,
@@ -343,6 +343,26 @@ _STRINGS = {
         "ocr_reading": "Luetaan skannattuja sivuja. Tämä voi kestää useita minuutteja.",
         "ocr_failed": "Skannatusta PDF:stä ei saatu luettua tekstiä.",
         "epub_parse_failed": "EPUB-tiedoston lukeminen epäonnistui. Tiedosto voi olla vioittunut tai kopiosuojattu.",
+        "download_starts_itself": "Lataus käynnistyy automaattisesti.",
+        "output_dir_unusable": "Tallennuskansiota {folder} ei voi käyttää ({error}). Äänikirja tallennetaan sovelluksen omaan kansioon.",
+        "output_dir_read_only": "Kansioon {folder} ei voi tallentaa. Valitse toinen kansio.",
+        "select_ref_audio": "Valitse referenssiäänitiedosto",
+        "audio_files_filter": "Äänitiedostot",
+        "ref_audio_missing": "Referenssiäänen tiedostoa ei löydy: {path}. Valitse se uudelleen tai tyhjennä kenttä.",
+        "ref_audio_used": "Puhujan ääni otetaan referenssiäänestä {name}, ei Ääni-valikosta.",
+        "reading_book": "Luetaan kirjaa...",
+        "disk_space_ok": "Levy: vapaa {free} MB, arvioitu tarve {need} MB",
+        "playing_file": "Toistetaan: {path}",
+        "preview_info": "Kuuntele: {engine}, {voice}, {n} merkkiä",
+        "preview_synthesizing": "Syntetisoidaan...",
+        "preview_ready": "\u2714 Synteesi valmis: {secs} s, {kb} KB",
+        "cleanup_install_removed": "Poistettu vanha asennus: {path} ({note})",
+        "cleanup_shortcut_removed": "Poistettu rikkinäinen pikakuvake: {name}",
+        "cleanup_failed": "Siivous epäonnistui: {error}",
+        "resume_replace_text": "Jatkaminen korvaa tekstikentän nykyisen tekstin keskeytyneen muunnoksen tekstillä. Jatketaanko?",
+        "resume_input_changed": "Automaattista uudelleenyritystä ei tehty, koska valitsit muuta muunnettavaa. Jatka-painike jatkaa keskeytynyttä muunnosta.",
+        "close_while_converting": "Muunnos on kesken. Jos suljet sovelluksen, muunnos keskeytyy. Suljetaanko?",
+        "close_while_installing": "Moottorin asennus on kesken. Jos suljet sovelluksen, asennus keskeytyy. Suljetaanko?",
         "output_missing": "Muunnos valmistui, mutta äänikirjaa ei löytynyt. Tiedostot ovat kansiossa {folder}.",
         "docx_parse_failed": "Word-tiedoston (.docx) lukeminen epäonnistui. Tiedosto voi olla vioittunut tai salasanasuojattu.",
         "engine_repair_title": "Moottori vaatii korjauksen",
@@ -509,6 +529,26 @@ _STRINGS = {
         "ocr_reading": "Reading scanned pages. This can take several minutes.",
         "ocr_failed": "Could not read any text from the scanned PDF.",
         "epub_parse_failed": "Could not read the EPUB file. It may be damaged or copy-protected.",
+        "download_starts_itself": "The download starts by itself.",
+        "output_dir_unusable": "The Save to folder {folder} cannot be used ({error}). The audiobook goes to the app's own folder.",
+        "output_dir_read_only": "Files cannot be saved in {folder}. Choose another folder.",
+        "select_ref_audio": "Choose a reference audio file",
+        "audio_files_filter": "Audio files",
+        "ref_audio_missing": "The reference audio file is missing: {path}. Choose it again or clear the field.",
+        "ref_audio_used": "The voice comes from the reference audio {name}, not from the Voice menu.",
+        "reading_book": "Reading the book...",
+        "disk_space_ok": "Disk: {free} MB free, about {need} MB needed",
+        "playing_file": "Playing: {path}",
+        "preview_info": "Preview: {engine}, {voice}, {n} characters",
+        "preview_synthesizing": "Synthesizing...",
+        "preview_ready": "\u2714 Preview ready: {secs} s, {kb} KB",
+        "cleanup_install_removed": "Removed an old installation: {path} ({note})",
+        "cleanup_shortcut_removed": "Removed a broken shortcut: {name}",
+        "cleanup_failed": "Clean-up failed: {error}",
+        "resume_replace_text": "Continuing replaces the text in the text box with the text of the unfinished conversion. Continue?",
+        "resume_input_changed": "There was no automatic retry, because you picked something else to convert. Continue carries on with the unfinished conversion.",
+        "close_while_converting": "A conversion is running. Closing the app stops it. Close anyway?",
+        "close_while_installing": "An engine is being installed. Closing the app stops the install. Close anyway?",
         "output_missing": "The conversion finished, but the audiobook was not found. Its files are in {folder}.",
         "docx_parse_failed": "Could not read the Word (.docx) file. It may be corrupted or password-protected.",
         "engine_repair_title": "Engine needs repair",
@@ -684,6 +724,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._pending_auto_retries = 0
         self._job_state: Any = None
         self._pending_update: Optional[UpdateInfo] = None
+        self._banner_shows: Optional[tuple[str, str]] = None  # version, notes
         # The release being downloaded or installed, and its own event queue
         # (see UpdateMixin for why it does not share _event_queue).
         self._updating: Optional[UpdateInfo] = None
@@ -692,6 +733,19 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Auto-paths get bumped to the next free number before each run
         # so repeated Muunna presses never overwrite the previous MP3.
         self._output_user_chosen: bool = False
+        # The folder chosen with Save to, or None for the app's own.
+        self._user_out_dir: Optional[Path] = None
+        # What the current run makes and from what. _output_path and
+        # _pdf_path are the NEXT run's: the user may pick another book while
+        # this one is being made.
+        self._run_target: Optional[str] = None
+        self._run_name: str = ""
+        # The "[error]" line of the current run, kept until its process ends.
+        self._run_error: str = ""
+        # The job record of a run whose engine is not up yet.
+        self._starting_job: Any = None
+        # Where the job being continued keeps its finished chunks.
+        self._resume_out_dir: Optional[str] = None
 
         # Load persisted preferences.
         self._user_cfg = app_config.load()
@@ -699,12 +753,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         # Maps populated during engine list init.
         self._engine_display_to_id: dict[str, str] = {}
+        self._voice_display_to_id: dict[str, str] = {}
+        # Character count of the picked book, and which book it belongs to.
+        self._pending_ready_chars: Optional[int] = None
+        self._pending_ready_path: Optional[str] = None
 
         # Build all widgets.
         self._build_ui()
 
         # Restore settings from config.
         self._apply_loaded_config()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close_request)
 
         # Wire engine-bar combobox callbacks now that all programmatic
         # .set() calls are done — from here on, only user clicks trigger
@@ -867,7 +927,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         )
         self._set_speed_label(new_label)
 
-        # Voice label + test button.
+        # Voice label + test button. The list itself carries translated text
+        # ("voice pack"); the selected voice stays selected.
+        self._refresh_voice_list()
         self._voice_label.configure(text=s("voice_label"))
         self._test_btn.configure(text=s("test_voice"))
 
@@ -1027,6 +1089,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """Return to the main audiobook creation view."""
         # Engine status may have changed (install/uninstall); refresh the dot.
         self._populate_engine_list()
+        self._refresh_voice_list()
         self._main_view.tkraise()
 
     def _hero_tagline_text(self) -> str:
@@ -1128,7 +1191,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             return
         if ev.total_chunks <= 0:
             return
-        name = Path(self._pdf_path).name if self._pdf_path else ""
+        name = self._run_name or self._s("tab_text")
         ratio = ev.total_done / ev.total_chunks
         pct = int(round(ratio * 100))
 
@@ -1170,7 +1233,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """Flip the strip into green ``done`` state after a successful run."""
         if not hasattr(self, "_status_strip_frame"):
             return
-        name = Path(self._pdf_path).name if self._pdf_path else (
+        name = self._run_name or (
             Path(output_path).name if output_path else ""
         )
         started = getattr(self, "_synth_started_at", None)
@@ -1426,10 +1489,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._settings_open = not self._settings_open
         if self._settings_open:
             self._settings_outer.grid()
-            self._settings_header_btn.configure(text="\u25BE Asetukset")
+            self._settings_header_btn.configure(
+                text=f"\u25BE {self._s('settings_frame')}")
         else:
             self._settings_outer.grid_remove()
-            self._settings_header_btn.configure(text="\u25B8 Asetukset")
+            self._settings_header_btn.configure(
+                text=f"\u25B8 {self._s('settings_frame')}")
 
     # ---- 5. Log panel (collapsible) -----------------------------------
 
@@ -1529,6 +1594,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         the chosen language are hidden from the dropdown, enforcing
         the Kieli → Moottori → Ääni funnel.
         """
+        selected = self._engine_display_to_id.get(self._engine_cb.get())
         self._engine_display_to_id.clear()
 
         # Resolve current language; fall back to 'fi' during the first
@@ -1563,10 +1629,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         labels = list(self._engine_display_to_id.keys())
         self._engine_cb.configure(values=labels)
-        # Preserve selection if it is still valid; otherwise pick the first.
-        current = self._engine_cb.get()
-        if current not in labels:
-            self._engine_cb.set(labels[0] if labels else "")
+        # Keep the selected engine, by id: its label changes with its status.
+        self._engine_cb.set(next(
+            (lbl for lbl, eid in self._engine_display_to_id.items()
+             if eid == selected),
+            labels[0] if labels else "",
+        ))
 
     def _current_engine_id(self) -> str:
         display = self._engine_cb.get()
@@ -1586,15 +1654,25 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if not engine:
             return None
         display = self._voice_cb.get()
-        for voice in engine.list_voices(self._current_language()):
-            if voice.display_name == display:
-                return voice
-        # Fall through to imported voice packs (Chatterbox only — packs
-        # target Chatterbox's reference-audio clone path).
-        for voice in self._voice_pack_voices(engine, self._current_language()):
-            if voice.display_name == display:
+        voice_id = self._voice_display_to_id.get(display)
+        for voice in self._all_voices(engine):
+            if (voice.display_name == display if voice_id is None
+                    else voice.id == voice_id):
                 return voice
         return None
+
+    def _all_voices(self, engine: TTSEngine) -> list[Voice]:
+        """The engine's own voices, then the imported voice packs."""
+        lang = self._current_language()
+        return [*engine.list_voices(lang), *self._voice_pack_voices(engine, lang)]
+
+    def _select_voice_id(self, voice_id: str) -> bool:
+        """Select a voice in the dropdown by id. False when it is not there."""
+        for display, vid in self._voice_display_to_id.items():
+            if vid == voice_id:
+                self._voice_cb.set(display)
+                return True
+        return False
 
     def _voice_pack_voices(self, engine: TTSEngine, language: str) -> list[Voice]:
         """Return Voice entries for installed voice packs that match
@@ -1609,14 +1687,20 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if getattr(engine, "id", "") != "chatterbox_grandmom":
             return []
         tag = self._s("voice_pack_tag")
+        packs = [
+            pack for pack in self._list_installed_voice_packs()
+            if not pack.meta.language or pack.meta.language == language
+        ]
+        names = [pack.display_name for pack in packs]
         out: list[Voice] = []
-        for pack in self._list_installed_voice_packs():
-            if pack.meta.language and pack.meta.language != language:
-                continue
+        for pack in packs:
+            name = pack.display_name
+            if names.count(name) > 1:  # two packs may share a name
+                name = f"{name} [{pack.root.name}]"
             out.append(
                 Voice(
                     id=f"voicepack:{pack.root.name}",
-                    display_name=f"{pack.display_name} ({tag})",
+                    display_name=f"{name} ({tag})",
                     language=language,
                 )
             )
@@ -1694,6 +1778,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if not self._selection_is_voice_pack():
             return None
         display = self._voice_cb.get()
+        pack = self._resolve_voice_pack(self._voice_display_to_id.get(display))
+        if pack is not None:
+            return pack
         for pack in self._list_installed_voice_packs():
             for suffix in self._voice_pack_tag_suffixes():
                 if display == f"{pack.display_name}{suffix}":
@@ -1760,6 +1847,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Update the raw input mode tracker.
         self._input_mode_raw = self._input_mode
         self._auto_output_path()
+        if not self._synth_running:
+            # The strip describes the picked book.
+            if self._input_mode == "pdf":
+                self._refresh_ready_status_strip()
+            elif getattr(self, "_status_strip_state", "") == "ready":
+                self._set_status_strip("idle")
         self._update_action_buttons_state()
 
     # ------------------------------------------------------------------
@@ -1794,6 +1887,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """
         self._lang_cb.configure(command=self._on_language_changed)
         self._engine_cb.configure(command=self._on_engine_changed)
+        self._speed_cb.configure(
+            command=lambda _choice: self._refresh_ready_status_strip())
 
     def _update_voice_count_label(self, n: int) -> None:
         """Render the grey side-label e.g. '3 suomenkielist\u00e4 \u00e4\u00e4nt\u00e4'."""
@@ -1809,6 +1904,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """Refresh voices, status label, and capability widgets."""
         engine = self._current_engine()
         if engine is None:
+            self._voice_display_to_id = {}
             self._voice_cb.configure(values=[])
             self._voice_cb.set("")
             self._update_voice_count_label(0)
@@ -1828,7 +1924,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         elif status.needs_download:
             self._engine_status_lbl.configure(text_color=_CLR_NEEDS_SETUP)
             self._engine_status_lbl.configure(
-                text=status.reason + "  Lataus käynnistyy automaattisesti."
+                text=f"{status.reason}  {self._s('download_starts_itself')}"
             )
             self._populate_voice_combobox(engine)
         else:
@@ -1844,19 +1940,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._update_action_buttons_state()
 
     def _populate_voice_combobox(self, engine: TTSEngine) -> None:
-        lang = self._current_language()
-        voices = engine.list_voices(lang)
-        pack_voices = self._voice_pack_voices(engine, lang)
-        combined = list(voices) + pack_voices
+        """Fill the Voice list. The selected voice stays selected when it is
+        still there; otherwise the engine's default takes its place."""
+        selected = self._voice_display_to_id.get(self._voice_cb.get())
+        combined = self._all_voices(engine)
         names = [v.display_name for v in combined]
+        self._voice_display_to_id = {v.display_name: v.id for v in combined}
         self._voice_cb.configure(values=names)
         if names:
-            default_id = engine.default_voice(lang)
-            default_name = next(
-                (v.display_name for v in combined if v.id == default_id),
-                names[0],
-            )
-            self._voice_cb.set(default_name)
+            default = engine.default_voice(self._current_language())
+            if not (selected and self._select_voice_id(selected)
+                    or default and self._select_voice_id(default)):
+                self._voice_cb.set(names[0])
         else:
             self._voice_cb.set("")
         self._update_voice_count_label(len(names))
@@ -1995,7 +2090,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         :func:`synthesis_orchestrator.suggest_output_path`; this method
         only syncs the widget + state.
         """
-        suggested = suggest_output_path(self._input_mode, self._pdf_path)
+        try:
+            suggested = suggest_output_path(
+                self._input_mode, self._pdf_path, self._user_out_dir)
+        except OSError as exc:
+            # The chosen folder is gone, e.g. an unplugged drive.
+            self._append_log_warning(self._s("output_dir_unusable").format(
+                folder=self._user_out_dir, error=exc))
+            suggested = suggest_output_path(self._input_mode, self._pdf_path)
         self._out_entry.configure(state="normal")
         self._out_entry.delete(0, tk.END)
         self._out_entry.insert(0, suggested)
@@ -2060,12 +2162,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 return  # Silent: strip stays in its previous state.
             self.after(0, lambda: self._apply_ready_estimate(path, chars))
 
-        self._pending_ready_chars = None  # type: ignore[attr-defined]
+        self._pending_ready_chars = None
+        self._pending_ready_path = path
+        if not self._synth_running:
+            self._set_status_strip("idle")  # no longer about this book
         threading.Thread(target=_worker, daemon=True, name="ready-estimate").start()
 
     def _apply_ready_estimate(self, path: str, chars: int) -> None:
         """Store char count + refresh the strip on the main thread."""
-        self._pending_ready_chars = chars  # type: ignore[attr-defined]
+        if path != self._pdf_path:
+            return  # another book was picked while this one was read
+        self._pending_ready_chars = chars
+        self._pending_ready_path = path
         self._refresh_ready_status_strip()
 
     def _refresh_ready_status_strip(self) -> None:
@@ -2074,6 +2182,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         Called on file pick, engine change, and language change. Safe to
         call when no file is selected (it becomes a no-op).
         """
+        if self._synth_running:
+            return  # the strip shows the run's progress
         chars = getattr(self, "_pending_ready_chars", None)
         if not chars or not self._pdf_path:
             return
@@ -2082,9 +2192,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         engine_id = self._current_engine_id() or "edge"
         lang = self._current_language() or "fi"
+        engine = self._current_engine()
+        speed = 1.0
+        if engine is not None and engine.supports_speed:
+            speed += int(self._current_rate().rstrip("%")) / 100
         try:
             est = _duration_estimate.estimate_job(
-                chars, engine_id, lang, device="cuda",
+                chars, engine_id, lang, device="cuda", speed=speed,
             )
         except Exception:
             return
@@ -2213,10 +2327,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # imported pack so the user doesn't have to re-open the dropdown.
         engine = self._current_engine()
         if engine is not None and getattr(engine, "id", "") == "chatterbox_grandmom":
-            target_name = f"{pack.display_name} ({self._s('voice_pack_tag')})"
-            values = list(self._voice_cb.cget("values"))
-            if target_name in values:
-                self._voice_cb.set(target_name)
+            self._select_voice_id(f"voicepack:{pack.root.name}")
 
     def _warn_missing_base_models(self, pack: VoicePack) -> None:
         """Log which base models the imported pack needs to actually speak.
@@ -2274,10 +2385,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
     def _browse_reference_audio(self) -> None:
         path = filedialog.askopenfilename(
-            title="Valitse referenssiäänitiedosto",
+            title=self._s("select_ref_audio"),
             filetypes=[
-                ("Äänitiedostot", "*.wav *.mp3 *.flac *.ogg *.m4a"),
-                ("Kaikki tiedostot", "*.*"),
+                (self._s("audio_files_filter"), "*.wav *.mp3 *.flac *.ogg *.m4a"),
+                (self._s("all_files_filter"), "*.*"),
             ],
         )
         if path:
@@ -2296,26 +2407,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         )
         if not chosen:
             return
-        out_dir = Path(chosen)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        # Auto-increment: texttospeech_1.mp3, texttospeech_2.mp3, ...
-        # One MP3 per chapter plans the same name; the run turns it into a
-        # folder (see _start_inprocess_engine).
-        n = 1
-        while True:
-            candidate = out_dir / f"texttospeech_{n}.mp3"
-            if not candidate.exists():
-                break
-            n += 1
-        path = str(candidate)
-        self._output_path = path
-        # User explicitly chose this folder — pin the name in the entry.
-        # (Auto-increment on next run is still applied via _bump_output_path.)
+        if not can_write_to(chosen):
+            messagebox.showerror(
+                self._s("error"),
+                self._s("output_dir_read_only").format(folder=chosen),
+            )
+            return
+        # The folder stays chosen for every book after this one, and for the
+        # next start. The file is named after the book.
+        self._user_out_dir = Path(chosen)
         self._output_user_chosen = True
-        self._out_entry.configure(state="normal")
-        self._out_entry.delete(0, tk.END)
-        self._out_entry.insert(0, path)
-        self._out_entry.configure(state="disabled")
+        self._auto_output_path()
+        self._save_current_config()
 
     # ------------------------------------------------------------------
     # Engine installer (placeholder)
@@ -2537,18 +2640,20 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                         removed += 1
                         self.after(0, lambda p=inst.path, m=msg:
                                    self._append_log(
-                                       f"Poistettu vanha asennus: {p} ({m})"
+                                       self._s("cleanup_install_removed").format(
+                                           path=p, note=m)
                                    ))
                 for short in orphans:
                     ok, _ = remove_orphan_shortcut(short)
                     if ok:
                         removed += 1
                         self.after(0, lambda p=short.shortcut_path: self._append_log(
-                            f"Poistettu rikkinäinen pikakuvake: {p.name}"
+                            self._s("cleanup_shortcut_removed").format(name=p.name)
                         ))
             except Exception as exc:
-                self.after(0, lambda: self._append_log_warning(
-                    f"Siivous epäonnistui: {exc}"
+                # Bound now: Python deletes `exc` when this block ends.
+                self.after(0, lambda e=exc: self._append_log_warning(
+                    self._s("cleanup_failed").format(error=e)
                 ))
 
         threading.Thread(
@@ -2624,7 +2729,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         msg = self._s("update_available").format(version=info.latest_version)
         self._update_label.configure(text=msg)
 
+        # The check repeats every few minutes; leave what is open open.
         notes = extract_whats_new(info.release_notes)
+        shown, self._banner_shows = self._banner_shows, (info.latest_version, notes)
+        if shown == self._banner_shows:
+            self._update_banner.grid()
+            return
+
         if notes:
             # Re-collapse on each new release so a long changelog never springs
             # open unbidden; the user opts in via the toggle.
@@ -2663,9 +2774,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             # Subprocess engines (Chatterbox) are too slow to synthesize
             # on demand from the voice-test button, but we ship pre-baked
             # Grandmom samples for both supported languages so the button
-            # still produces something the user can hear immediately.
-            lang = self._current_language()
-            bundled = self._bundled_voice_sample(lang)
+            # still produces something the user can hear immediately. A
+            # reference recording or a voice pack is played itself: that is
+            # the voice the conversion copies.
+            options = self._voice_options()
+            pack = self._selected_voice_pack()
+            manual = self._ref_audio_var.get().strip()
+            if not manual and pack is not None and pack.sample_path.is_file():
+                bundled = str(pack.sample_path)
+            elif options["reference_audio"]:
+                bundled = options["reference_audio"]
+            else:
+                bundled = self._bundled_voice_sample(options["language"])
             if bundled is not None:
                 self._safe_play_sample(bundled)
                 return
@@ -2684,17 +2804,29 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._status_label_val.configure(text=self._s("synthesizing_sample"))
 
         threading.Thread(
-            target=self._test_voice_worker, args=(self._current_rate(),),
+            target=self._test_voice_worker,
+            args=(engine, voice, self._current_rate(), self._voice_options()),
             daemon=True, name="voice-test",
         ).start()
 
-    def _test_voice_worker(self, rate: str) -> None:
+    def _voice_options(self) -> dict[str, Any]:
+        """The synthesize() arguments that come from the widgets."""
+        engine = self._current_engine()
+        manual = self._ref_audio_var.get().strip() or None
+        if engine is not None and not engine.supports_voice_cloning:
+            manual = None  # the field is hidden for these engines
+        return {
+            "language": self._current_language(),
+            "reference_audio": self._effective_reference_audio(
+                self._current_voice(), manual),
+            "voice_description": self._voice_desc_var.get() or None,
+        }
+
+    def _test_voice_worker(
+        self, engine: TTSEngine, voice: Voice, rate: str, options: dict[str, Any],
+    ) -> None:
         try:
-            engine = self._current_engine()
-            voice = self._current_voice()
-            if engine is None or voice is None:
-                return
-            lang = self._current_language()
+            lang = options["language"]
             text = _SAMPLE_TEXT.get(lang, _SAMPLE_TEXT["fi"])
 
             tmp = tempfile.NamedTemporaryFile(
@@ -2702,22 +2834,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             )
             tmp.close()
 
-            ref_audio = self._effective_reference_audio(
-                voice, self._ref_audio_var.get() or None
-            )
-            voice_desc = self._voice_desc_var.get() or None
-
             engine.synthesize(
                 text, tmp.name, voice.id, lang,
                 lambda c, t, m: None,
-                reference_audio=ref_audio,
-                voice_description=voice_desc,
+                reference_audio=options["reference_audio"],
+                voice_description=options["voice_description"],
                 rate=rate,
             )
             self._safe_play_sample(tmp.name)
         except Exception as exc:
-            self.after(0, lambda: self._status_label_val.configure(
-                text=self._s("sample_failed").format(error=exc)
+            logger.exception("Test voice failed")
+            self.after(0, lambda e=exc: self._status_label_val.configure(
+                text=self._s("sample_failed").format(error=e)
             ))
         finally:
             self.after(0, lambda: self._test_btn.configure(state="normal"))
@@ -2817,7 +2945,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         for candidate in candidates:
             cand_file = Path(candidate)
             if cand_file.is_file() and cand_file.suffix.lower() == ".mp3":
-                self._append_log(f"Toistetaan: {cand_file}")
+                self._append_log(self._s("playing_file").format(path=cand_file))
                 try:
                     player.play(str(cand_file))
                     self._refresh_listen_btn_label()
@@ -2826,6 +2954,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 return
 
         # Priority 2: synthesize a short preview from the input text.
+        text: Optional[str] = None
         if self._input_mode == "text":
             if self._text_has_placeholder:
                 text = ""
@@ -2839,24 +2968,6 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             if not self._pdf_path:
                 messagebox.showerror(self._s("error"), self._s("no_pdf"))
                 return
-            try:
-                book = parse_pdf(self._pdf_path)
-                text = book.full_text
-            except Exception as exc:
-                # A thrown parse error (corrupt/encrypted/empty PDF) is a real
-                # failure — log it so it lands in the exported error log, not
-                # only the transient dialog.
-                logger.exception("Listen preview: PDF parse failed")
-                self._append_log_error(str(exc))
-                messagebox.showerror(self._s("error"), str(exc))
-                return
-            if not text:
-                messagebox.showerror(self._s("error"), self._s("listen_no_text"))
-                return
-
-        # Truncate long text to 1000 chars for preview.
-        if len(text) > 1000:
-            text = text[:1000]
 
         # Validate engine/voice.
         engine_id = self._current_engine_id()
@@ -2893,34 +3004,37 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._listening = True
         self._listen_btn.configure(state="disabled", text=self._s("listening"))
         self._convert_btn.configure(state="disabled")
+        self._sample_btn.configure(state="disabled")
         self._status_label_val.configure(text=self._s("listening"))
 
         threading.Thread(
             target=self._listen_worker,
-            args=(text, engine, voice, self._current_rate()),
+            args=(text, self._pdf_path, engine, voice, self._current_rate(),
+                  self._voice_options()),
             daemon=True,
             name="listen",
         ).start()
 
     def _listen_worker(
-        self, text: str, engine: TTSEngine, voice: Voice, rate: str,
+        self, text: Optional[str], book_path: Optional[str],
+        engine: TTSEngine, voice: Voice, rate: str, options: dict[str, Any],
     ) -> None:
+        """Speak the start of *text*, or of the book when *text* is None."""
         import time
         tmp_path: Optional[str] = None
         try:
-            lang = self._current_language()
-            ref_audio = self._effective_reference_audio(
-                voice, self._ref_audio_var.get() or None
-            )
-            voice_desc = self._voice_desc_var.get() or None
-
-            preview_len = len(text)
-            self.after(0, lambda: self._append_log(
-                f"Kuuntele: {engine.display_name}, {voice.display_name}"
-            ))
-            self.after(0, lambda: self._append_log(
-                f"Teksti: {preview_len} merkkiä"
-            ))
+            if text is None:
+                text = parse_book(
+                    book_path,
+                    ocr_language=tesseract_lang_for(options["language"]),
+                ).full_text
+            text = text.strip()[:1000]
+            if not text:
+                raise ValueError(self._s("listen_no_text"))
+            info = self._s("preview_info").format(
+                engine=engine.display_name, voice=voice.display_name,
+                n=len(text))
+            self.after(0, lambda: self._append_log(info))
 
             tmp = tempfile.NamedTemporaryFile(
                 prefix="listen_", suffix=".mp3", delete=False
@@ -2930,23 +3044,23 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._listen_temp_path = tmp_path
 
             t0 = time.perf_counter()
-            self.after(0, lambda: self._append_log("Syntetisoidaan..."))
+            self.after(0, lambda: self._append_log(
+                self._s("preview_synthesizing")))
 
             engine.synthesize(
-                text, tmp_path, voice.id, lang,
+                text, tmp_path, voice.id, options["language"],
                 lambda c, t, m: None,
-                reference_audio=ref_audio,
-                voice_description=voice_desc,
+                reference_audio=options["reference_audio"],
+                voice_description=options["voice_description"],
                 rate=rate,
             )
 
             elapsed = time.perf_counter() - t0
             size_kb = os.path.getsize(tmp_path) / 1024
             self.after(0, lambda: self._append_log_success(
-                f"\u2714 Synteesi valmis: {elapsed:.1f}s, {size_kb:.0f} KB"
+                self._s("preview_ready").format(
+                    secs=f"{elapsed:.1f}", kb=f"{size_kb:.0f}")
             ))
-
-            self.after(0, lambda: self._append_log("Toistetaan ääntä..."))
 
             # Play in-process via the shared AudioPlayer singleton.
             try:
@@ -2958,24 +3072,27 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 ))
 
         except Exception as exc:
-            self.after(0, lambda: self._append_log_error(self._s("generic_error").format(error=exc)))
-            self.after(0, lambda: self._status_label_val.configure(
-                text=self._s("listen_error").format(error=exc)
-            ))
+            logger.exception("Preview failed")
+            self.after(0, lambda e=exc: self._append_log_error(
+                self._s("generic_error").format(error=e)))
+            self.after(0, lambda e=exc: self._listen_finished(
+                self._s("listen_error").format(error=e)))
+        else:
+            self.after(0, self._listen_finished)
         finally:
             # Don't delete temp file — the external player still needs it.
             # OS temp cleanup will handle it eventually.
             self._listen_temp_path = None
             self._listen_proc = None
-            self.after(0, self._listen_finished)
 
-    def _listen_finished(self) -> None:
+    def _listen_finished(self, status: str = "") -> None:
         self._listening = False
-        self._convert_btn.configure(state="normal")
-        self._listen_btn.configure(state="normal")
+        self._update_action_buttons_state()
+        self._listen_btn.configure(state="normal")  # it is the Stop button now
         self._refresh_listen_btn_label()
         if not self._synth_running:
-            self._status_label_val.configure(text=self._s("select_input_prompt"))
+            self._status_label_val.configure(
+                text=status or self._s("select_input_prompt"))
 
     def _refresh_listen_btn_label(self) -> None:
         """Flip the Preview button between Esikuuntele/Preview and Pys\u00e4yt\u00e4/Stop.
@@ -3000,9 +3117,28 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             return
         if current != target:
             self._listen_btn.configure(text=target)
+        if not playing and self._synth_running:
+            self._listen_btn.configure(state="disabled")
         if playing:
             # Re-poll until playback ends so the label can flip back.
             self.after(250, self._refresh_listen_btn_label)
+
+    def _on_close_request(self) -> None:
+        """The window's X: ask first when closing would end something."""
+        question = None
+        if self._synth_running:
+            question = "close_while_converting"
+        elif self._engine_install_in_progress():
+            question = "close_while_installing"
+        if question and not messagebox.askyesno(
+            self._s("window_title"), self._s(question)
+        ):
+            return
+        if self._chatterbox_runner is not None:
+            self._chatterbox_runner.cancel()
+        if self._engine_install_in_progress():
+            self._settings_view.cancel_install()
+        self.destroy()
 
     def destroy(self) -> None:  # type: ignore[override]
         """Tear down the window cleanly to prevent the Tcl notifier thread hang.
@@ -3115,10 +3251,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Voice.
         eng = self._current_engine()
         if eng and cfg.voice_id:
-            for voice in eng.list_voices(self._current_language()):
-                if voice.id == cfg.voice_id:
-                    self._voice_cb.set(voice.display_name)
-                    break
+            self._select_voice_id(cfg.voice_id)
+
+        # Save-to folder.
+        if cfg.output_dir and Path(cfg.output_dir).is_dir():
+            self._user_out_dir = Path(cfg.output_dir)
 
         # Speed.
         for label, val in SPEED_OPTIONS[self._ui_lang].items():
@@ -3185,6 +3322,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         cfg.voice_description = self._voice_desc_var.get()
         cfg.input_mode = self._input_mode
         cfg.output_mode = self._current_output_mode()
+        if self._user_out_dir is not None:
+            cfg.output_dir = str(self._user_out_dir)
         cfg.log_panel_visible = self._log_visible
         cfg.ui_language = self._ui_lang
         app_config.save(cfg)
@@ -3192,6 +3331,58 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
     # ------------------------------------------------------------------
     # Conversion dispatch
     # ------------------------------------------------------------------
+
+    def _input_text(self) -> str:
+        """What the Text tab holds, "" while it shows the placeholder."""
+        if self._text_has_placeholder:
+            return ""
+        return self._text_widget.get("1.0", tk.END).strip()
+
+    def _ready_to_run(self) -> bool:
+        """Check everything a run needs, and say what is missing.
+
+        Shared by Convert and Make sample. Reads no book: that can take
+        minutes, and is done off the UI thread.
+        """
+        def refuse(message: str) -> bool:
+            messagebox.showerror(self._s("error"), message)
+            return False
+
+        # A conversion against a half-built engine fails and can corrupt the
+        # install (pip cannot replace files the conversion has open).
+        if self._engine_install_in_progress():
+            return refuse(self._s("engine_installing_wait"))
+        if self._input_mode == "pdf" and not self._pdf_path:
+            return refuse(self._s("no_pdf"))
+        if self._input_mode == "text" and not self._input_text():
+            return refuse(self._s("no_text"))
+
+        if not self._output_path:
+            self._auto_output_path()
+        if not self._output_path:
+            return refuse(self._s("no_pdf"))
+        folder = Path(self._output_path).parent
+        if not can_write_to(folder):
+            return refuse(self._s("output_dir_read_only").format(folder=folder))
+
+        if not self._current_engine_id():
+            return refuse(self._s("select_tts_engine"))
+        engine = self._current_engine()
+        if engine is None:
+            return refuse(self._s("engine_not_found"))
+        # Asked of EVERY engine (cheap, path-only), so Chatterbox is refused
+        # while its environment is missing or half-built.
+        status = engine.check_status()
+        if not status.available:
+            return refuse(f"{engine.display_name}: {status.reason}")
+        # Voice selection only applies to in-process engines.
+        if not engine.uses_subprocess and self._current_voice() is None:
+            return refuse(self._s("select_voice"))
+        reference = self._ref_audio_var.get().strip()
+        if (reference and engine.supports_voice_cloning
+                and not Path(reference).is_file()):
+            return refuse(self._s("ref_audio_missing").format(path=reference))
+        return True
 
     def _on_sample_click(self) -> None:
         """Generate a short ~30 s sample from the start of the input.
@@ -3202,157 +3393,87 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         suffix, so the user can A/B compare across engines without
         polluting their Documents folder.
         """
-        if self._synth_running:
+        from src.sample_helpers import compute_sample_output_path
+
+        if self._synth_running or self._listening:
             return
-
-        if self._refuse_while_updating():
+        if self._refuse_while_updating() or not self._ready_to_run():
             return
-
-        # Refuse before any PDF parsing if an engine install/repair is running
-        # (same corruption risk as Convert; fail fast before the parse).
-        if self._engine_install_in_progress():
-            messagebox.showerror(
-                self._s("error"), self._s("engine_installing_wait")
-            )
-            return
-
-        # Validate input — same rules as Muunna.
-        if self._input_mode == "pdf" and not self._pdf_path:
-            messagebox.showerror(self._s("error"), self._s("no_pdf"))
-            return
-        if self._input_mode == "text":
-            content = "" if self._text_has_placeholder else self._text_widget.get("1.0", tk.END).strip()
-            if not content:
-                messagebox.showerror(self._s("error"), self._s("no_text"))
-                return
-
-        # Resolve full-run output path so we can derive the _sample sibling.
-        if not self._output_path:
-            self._auto_output_path()
-        if not self._output_path:
-            messagebox.showerror(self._s("error"), self._s("no_pdf"))
-            return
-
-        # Extract the sample text on the main thread (PDF parsing is
-        # fast enough that blocking briefly is fine).
-        if self._input_mode == "pdf":
-            try:
-                source_text = parse_book(self._pdf_path, ocr=False).full_text
-            except EmptyPDFError as exc:
-                if not needs_ocr(self._pdf_path):
-                    self._append_log_error(str(exc))
-                    messagebox.showerror(self._s("error"), str(exc))
-                    return
-                self._sample_after_ocr()
-                return
-            except Exception as exc:
-                # Same as the Listen path: a thrown parse error is a real
-                # failure and must reach the exported error log.
-                logger.exception("Make sample: PDF parse failed")
-                self._append_log_error(str(exc))
-                messagebox.showerror(self._s("error"), str(exc))
-                return
-        else:
-            source_text = self._text_widget.get("1.0", tk.END).strip()
-        self._start_sample(source_text)
-
-    def _sample_after_ocr(self) -> None:
-        """Make sample for a scanned PDF: read it off the UI thread first."""
-        path = self._pdf_path
-        lang = tesseract_lang_for(self._current_language())
-        self._sample_btn.configure(state="disabled")
-        self._convert_btn.configure(state="disabled")
-        self._append_log(self._s("ocr_reading"))
-        self._status_label_val.configure(text=self._s("ocr_reading"))
-        result: dict = {}
-
-        def work() -> None:
-            try:
-                result["text"] = parse_book(path, ocr_language=lang).full_text
-            except Exception as exc:
-                logger.exception("Make sample: OCR failed")
-                result["error"] = str(exc)
-
-        def done() -> None:
-            self._sample_btn.configure(state="normal")
-            self._convert_btn.configure(state="normal")
-            self._status_label_val.configure(text="")
-            if self._synth_running or self._pdf_path != path:
-                return
-            if "error" in result:
-                self._append_log_error(result["error"])
-                messagebox.showerror(self._s("error"), result["error"])
-                return
-            self._start_sample(result["text"])
-
-        self._run_off_thread(work, done)
-
-    def _start_sample(self, source_text: str) -> None:
-        """Check the settings and make a sample of the start of the text."""
-        from src.sample_helpers import (
-            compute_sample_output_path,
-            extract_sample_text,
-        )
-
-        sample_text = extract_sample_text(source_text)
-        if not sample_text:
-            messagebox.showerror(self._s("error"), self._s("no_text"))
-            return
-
-        sample_output_path = compute_sample_output_path(self._output_path)
-
-        engine_id = self._current_engine_id()
-        if not engine_id:
-            messagebox.showerror(self._s("error"), self._s("select_tts_engine"))
-            return
-        engine = self._current_engine()
-        if engine is None:
-            messagebox.showerror(self._s("error"), self._s("engine_not_found"))
-            return
-
-        # Availability check runs for EVERY engine (cheap, path-only), so a
-        # subprocess engine like Chatterbox is blocked when its venv is missing
-        # or still incomplete rather than launching against a half-built env.
-        status = engine.check_status()
-        if not status.available:
-            messagebox.showerror(
-                self._s("error"), f"{engine.display_name}: {status.reason}"
-            )
-            return
-        # Voice selection only applies to in-process engines.
-        if not engine.uses_subprocess:
-            voice = self._current_voice()
-            if voice is None:
-                messagebox.showerror(self._s("error"), self._s("select_voice"))
-                return
 
         # Persist current selections (engine, voice, etc.) before kicking off.
         self._save_current_config()
 
         # Mark this run as a sample so _set_running_state shows the
-        # right status text and _on_synth_done announces it correctly.
+        # right status text and the "done" event announces it correctly.
         self._is_sample_run = True
-        self._sample_output_path = sample_output_path
-        _audio_player.get_player().release(sample_output_path)
+        self._sample_output_path = compute_sample_output_path(self._output_path)
+        _audio_player.get_player().release(self._sample_output_path)
         self._set_running_state()
-        self._append_log(f"Sample: {len(sample_text)} chars → {sample_output_path}")
+        if self._input_mode == "text":
+            self._start_sample(self._input_text())
+        else:
+            self._read_book_for_sample()
 
+    def _read_book_for_sample(self) -> None:
+        path = self._pdf_path
+        lang = tesseract_lang_for(self._current_language())
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["scanned"] = needs_ocr(path)
+                result["text"] = parse_book(path, ocr_language=lang).full_text
+            except Exception as exc:
+                logger.exception("Make sample: could not read the book")
+                result["error"] = str(exc)
+
+        def done() -> None:
+            if "error" in result:
+                self._fail(result["error"])
+            else:
+                self._start_sample(result["text"])
+
+        self._run_off_thread(
+            work, done, self._finish_cancelled,
+            lambda: self._show_reading(result))
+
+    def _start_sample(self, source_text: str) -> None:
+        """Speak the start of the text. The run state is already set."""
+        from src.sample_helpers import extract_sample_text
+
+        sample_text = extract_sample_text(source_text)
+        if not sample_text:
+            self._fail(self._s("no_text"))
+            return
+        target = self._sample_output_path
+        self._append_log(f"Sample: {len(sample_text)} chars → {target}")
+        self._note_reference_audio()
+
+        engine = self._current_engine()
         if engine.uses_subprocess:
             self._start_chatterbox_subprocess(
                 text_override=sample_text,
-                output_basename_override=Path(sample_output_path).stem,
+                output_basename_override=Path(target).stem,
             )
         else:
             self._start_inprocess_engine(
-                engine_id,
+                self._current_engine_id(),
                 text_override=sample_text,
-                output_path_override=sample_output_path,
+                output_path_override=target,
             )
 
         self.after(self.POLL_INTERVAL_MS, self._pump_events)
 
+    def _note_reference_audio(self) -> None:
+        """Say when a reference recording takes the place of the Voice."""
+        engine = self._current_engine()
+        reference = self._ref_audio_var.get().strip()
+        if reference and engine is not None and engine.supports_voice_cloning:
+            self._append_log_warning(self._s("ref_audio_used").format(
+                name=Path(reference).name))
+
     def _on_convert_click(self) -> None:
-        if self._synth_running:
+        if self._synth_running or self._listening:
             return
         if self._refuse_while_updating():
             return
@@ -3361,21 +3482,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._is_sample_run = False
         self._sample_output_path = None
 
-        # Validate input.
-        if self._input_mode == "pdf" and not self._pdf_path:
-            messagebox.showerror(self._s("error"), self._s("no_pdf"))
+        if not self._ready_to_run():
             return
-        if self._input_mode == "text":
-            content = "" if self._text_has_placeholder else self._text_widget.get("1.0", tk.END).strip()
-            if not content:
-                messagebox.showerror(self._s("error"), self._s("no_text"))
-                return
-
-        if not self._output_path:
-            self._auto_output_path()
-        if not self._output_path:
-            messagebox.showerror(self._s("error"), self._s("no_pdf"))
-            return
+        engine_id = self._current_engine_id()
+        engine = self._current_engine()
 
         # Never overwrite an existing file — if the target already exists
         # (from a previous Muunna press this session, or from an earlier
@@ -3383,74 +3493,28 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # next free variant.
         self._bump_output_path_if_exists()
 
-        engine_id = self._current_engine_id()
-        if not engine_id:
-            messagebox.showerror(self._s("error"), self._s("select_tts_engine"))
-            return
-        engine = self._current_engine()
-        if engine is None:
-            messagebox.showerror(self._s("error"), self._s("engine_not_found"))
-            return
-
-        # Refuse to launch while an engine install/repair is running — a
-        # Convert against a half-built venv fails and can corrupt the install
-        # (pip cannot overwrite files the synth subprocess has locked).
-        if self._engine_install_in_progress():
-            messagebox.showerror(
-                self._s("error"), self._s("engine_installing_wait")
-            )
-            return
-
-        # Availability check runs for EVERY engine now (it is cheap, path-only),
-        # so a subprocess engine like Chatterbox is blocked when its venv is
-        # missing or still incomplete, instead of launching the runner against a
-        # half-built environment.
-        status = engine.check_status()
-        if not status.available:
-            messagebox.showerror(
-                self._s("error"), f"{engine.display_name}: {status.reason}"
-            )
-            return
-        # Voice selection only applies to in-process engines.
-        if not engine.uses_subprocess:
-            voice = self._current_voice()
-            if voice is None:
-                messagebox.showerror(self._s("error"), self._s("select_voice"))
-                return
-
-        # Disk-space sanity check for the output drive.
+        # Disk-space sanity check for the output drive. The length of a book
+        # comes from the background estimate; until that is ready the check
+        # only sees whether the drive is nearly full.
+        disk_note = ""
         try:
             from src.system_checks import check_output_disk_space
-            if self._input_mode == "pdf":
-                try:
-                    text_len = len(
-                        parse_book(self._pdf_path, ocr=False).full_text)
-                except Exception:
-                    text_len = 0
+            if self._input_mode == "text":
+                text_len = len(self._input_text())
+            elif self._pending_ready_path == self._pdf_path:
+                text_len = self._pending_ready_chars or 0
             else:
-                text_len = len(
-                    "" if self._text_has_placeholder
-                    else self._text_widget.get("1.0", tk.END).strip()
-                )
+                text_len = 0
             ok, free_mb, need_mb = check_output_disk_space(
                 self._output_path, text_len, engine_id,
             )
+            sizes = {"free": f"{free_mb:.0f}", "need": f"{need_mb:.0f}"}
             if not ok:
-                self._append_log_error(
-                    self._s("disk_space_log").format(
-                        free=f"{free_mb:.0f}", need=f"{need_mb:.0f}"
-                    )
-                )
+                self._append_log_error(self._s("disk_space_log").format(**sizes))
                 messagebox.showerror(
-                    self._s("error"),
-                    self._s("disk_space_msg").format(
-                        free=f"{free_mb:.0f}", need=f"{need_mb:.0f}"
-                    ),
-                )
+                    self._s("error"), self._s("disk_space_msg").format(**sizes))
                 return
-            self._append_log(
-                f"Levy: vapaa {free_mb:.0f} MB, arvioitu tarve {need_mb:.0f} MB"
-            )
+            disk_note = self._s("disk_space_ok").format(**sizes)
         except Exception as exc:
             self._append_log_warning(f"Disk check skipped: {exc}")
 
@@ -3461,6 +3525,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._set_running_state()
 
         # After _set_running_state, which clears the log.
+        if disk_note:
+            self._append_log(disk_note)
+        self._note_reference_audio()
         if (self._current_output_mode() == "chapters"
                 and not engine.supports_per_chapter):
             self._append_log_warning(self._s("per_chapter_unsupported"))
@@ -3514,27 +3581,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         else:
             input_mode = self._input_mode
             pdf_path = self._pdf_path
-            input_text = None
-            if input_mode == "text" and not self._text_has_placeholder:
-                input_text = self._text_widget.get("1.0", tk.END).strip()
+            input_text = self._input_text() if input_mode == "text" else None
         voice = self._current_voice()
         voice_id = voice.id if voice else None
-        language = self._current_language()
-        ref_audio = self._effective_reference_audio(
-            voice, self._ref_audio_var.get() or None
-        )
-        voice_desc = self._voice_desc_var.get() or None
 
         request = InprocessRequest(
             engine_id=engine_id,
-            language=language,
             input_mode=input_mode,
             output_path=output_path,
             voice_id=voice_id,
             pdf_path=pdf_path,
             input_text=input_text,
-            reference_audio=ref_audio,
-            voice_description=voice_desc,
+            **self._voice_options(),
             rate=self._current_rate(),
             output_mode="per-chapter" if per_chapter else "single",
         )
@@ -3648,7 +3706,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     pct = ev.total_done / ev.total_chunks
                     self._progress_bar.set(pct)
                     self._status_label_val.configure(text=progress)
-                    self._update_synthesizing_strip(ev)
+                    if not self._cancel_requested:
+                        self._update_synthesizing_strip(ev)
                     self._record_job_progress(ev.total_done, ev.total_chunks)
 
             elif ev.kind == "chunk_skipped":
@@ -3663,8 +3722,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 # would otherwise stay stuck at the last chunk count.
                 # Only Chatterbox needs its file moved afterwards.
                 if self._chatterbox_runner is not None:
-                    self._progress_to_determinate()
-                    self._progress_bar.set(1.0)
+                    if ev.kind == "full_done" or ev.chapter_idx >= ev.chapter_total:
+                        self._progress_to_determinate()
+                        self._progress_bar.set(1.0)
                     self._chatterbox_last_mp3 = ev.output_path
                 elif (self._last_playable_path is None
                       or Path(self._last_playable_path).parent
@@ -3682,8 +3742,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 # If this was Chatterbox, move its output to where the user
                 # asked for it. Chatterbox doesn't honor a --output-file path.
                 self._finalize_chatterbox_output_if_needed()
-                wanted = (self._sample_output_path if self._is_sample_run
-                          else self._output_path)
+                wanted = self._current_run_target()
                 if (self._chatterbox_runner is not None and wanted
                         and not Path(wanted).exists()):
                     # Never "Saved" for a file that is not there.
@@ -3697,9 +3756,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     # Prefer the flat sample path set by the finalizer
                     # (Chatterbox reports its nested `00_full.mp3` in
                     # ev.output_path, which we've already relocated).
-                    sample_path = (
-                        self._sample_output_path or ev.output_path or ""
-                    )
+                    sample_path = wanted or ev.output_path or ""
                     self._status_label_val.configure(
                         text=self._s("sample_run_saved").format(path=sample_path)
                     )
@@ -3716,12 +3773,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                         self._log_success_summary(ev.output_path)
                         self._update_done_strip(ev.output_path)
                     else:
-                        if ev.output_path:
-                            self._output_path = ev.output_path
-                        if self._output_path:
-                            self._log_success_summary(self._output_path)
-                            self._last_playable_path = self._output_path
-                        self._update_done_strip(self._output_path)
+                        saved = ev.output_path or wanted
+                        if saved:
+                            self._log_success_summary(saved)
+                            self._last_playable_path = saved
+                        self._update_done_strip(saved)
                 self._log_skipped_chunks()
                 # Finished for real: nothing left to continue.
                 self._record_job_finished("done")
@@ -3737,7 +3793,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 return  # Stop pumping.
 
             elif ev.kind == "error":
-                self._fail(ev.raw_line or "Unknown error")
+                message = ev.raw_line or "Unknown error"
+                if origin is not None:
+                    # The engine's process says more after this line, often
+                    # the real cause. Report the failure when it has ended.
+                    self._run_error = message
+                    continue
+                self._fail(message)
                 return  # Stop pumping.
 
             elif ev.kind == "exit":
@@ -3803,18 +3865,16 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         Chatterbox writes `{out_dir}/{book_stem}/01_Title.mp3` (and
         `00_full.mp3` for multi-chapter books). The user requested a
-        single file at `self._output_path` — copy the result there and
-        log the final location.
+        single file at the path shown when the run started — copy the
+        result there and log the final location. Never `self._output_path`:
+        by now that may name the next book, or one finished earlier.
+
+        In sample mode the target is the flat sibling path, so the sample
+        lands at `<out_dir>/<base>_sample.mp3` rather than nested under
+        `<out_dir>/<base>_sample_xyz/00_full.mp3`.
         """
         src = getattr(self, "_chatterbox_last_mp3", "")
-        # In sample mode, target the flat sibling path instead of the
-        # planned full-run output so the sample lands at
-        # `<out_dir>/<base>_sample.mp3` rather than nested under
-        # `<out_dir>/<base>_sample_xyz/00_full.mp3`.
-        target = (
-            self._sample_output_path if self._is_sample_run
-            else self._output_path
-        )
+        target = self._current_run_target()
         if not src or not target:
             return
 
@@ -3827,6 +3887,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._append_log(f"Chatterbox output not found: {src_path}")
             return
 
+        if dst_path.exists() and not self._is_sample_run:
+            # The name was free when the run started. Somebody used it since.
+            dst_path = Path(next_available_numbered_path(str(dst_path)))
+            self._run_target = str(dst_path)
+
         try:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             _audio_player.get_player().release(dst_path)
@@ -3836,10 +3901,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         except OSError as exc:
             self._append_log_warning(f"Could not move output to {dst_path}: {exc}")
             # The audiobook is finished; say where it really is.
-            if self._is_sample_run:
-                self._sample_output_path = str(src_path)
-            else:
-                self._output_path = str(src_path)
+            self._run_target = str(src_path)
             return
 
         # Do not delete the nested Chatterbox folder after a sample run.
@@ -4047,51 +4109,54 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
     # a tester lost a 14 hour run and started over with a different file.
     # ------------------------------------------------------------------
 
-    def _record_job_start(self) -> None:
-        """Remember the running job so a death is recoverable."""
+    def _describe_job(self) -> Any:
+        """What Continue needs to know about the run now starting.
+
+        Read from the widgets when the run starts: with a scanned book it is
+        minutes until the engine is up, and the user may have picked another
+        book by then.
+
+        Chunk size and voice pack both invalidate the cache, so they have to
+        be recorded to be checked on resume. The cache key is the chunk
+        INDEX, and the health check only compares duration against character
+        count — so re-chunking the same text at a different size still finds
+        every old WAV "healthy" and plays the wrong audio for most of the
+        book, silently.
+        """
         from src import job_state
 
-        plan = getattr(self, "_chatterbox_plan", None)
-
-        # Chunk size and voice pack both invalidate the cache, so they have to
-        # be recorded to be checked on resume. The cache key is the chunk
-        # INDEX, and the health check only compares duration against character
-        # count — so re-chunking the same text at a different size still finds
-        # every old WAV "healthy" and plays the wrong audio for most of the
-        # book, silently.
-        chunk_chars = self._chunk_chars()
-        voice_pack_path = None
-        selector = getattr(self, "_selected_voice_pack", None)
-        if selector is not None:
-            try:
-                pack = selector()
-                voice_pack_path = str(pack.root) if pack is not None else None
-            except Exception:
-                logger.debug("could not resolve voice pack", exc_info=True)
-
-        state = job_state.JobState(
-            chunk_chars=chunk_chars,
-            voice_pack_path=voice_pack_path,
+        pack = self._selected_voice_pack()
+        reference = self._ref_audio_var.get() or None
+        return job_state.JobState(
+            chunk_chars=self._chunk_chars(),
+            voice_pack_path=str(pack.root) if pack is not None else None,
             input_mode=self._input_mode,
             pdf_path=str(self._pdf_path) if self._pdf_path else None,
             input_text=(
-                None
-                if self._input_mode == "pdf" or self._text_has_placeholder
-                else self._text_widget.get("1.0", tk.END).strip()
+                self._input_text() or None if self._input_mode == "text" else None
             ),
             language=self._current_language() or "",
             engine_id=self._current_engine_id() or "",
-            reference_audio=self._ref_audio_var.get() or None,
-            reference_sha256=job_state.file_sha256(self._ref_audio_var.get()),
+            reference_audio=reference,
+            reference_sha256=job_state.file_sha256(reference),
             job_id=uuid.uuid4().hex,
-            out_dir=str(getattr(plan, "out_dir", "") or "") or None,
-            output_path_hint=self._output_path or None,
+            output_path_hint=self._run_target or self._output_path or None,
             status="running",
             # Carried over so an automatic retry is not mistaken for a first
             # attempt, which would let the app retry forever. A conversion the
             # user starts from Convert gets a budget of its own.
             auto_retries=self._pending_auto_retries if self._resuming else 0,
         )
+
+    def _record_job_start(self) -> None:
+        """Remember the running job so a death is recoverable."""
+        from src import job_state
+
+        state, self._starting_job = self._starting_job, None
+        if state is None:
+            state = self._describe_job()
+        plan = getattr(self, "_chatterbox_plan", None)
+        state.out_dir = str(getattr(plan, "out_dir", "") or "") or None
         self._pending_auto_retries = state.auto_retries
         self._job_state = state
         job_state.save(state)
@@ -4184,11 +4249,51 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         hint.configure(text=text)
         hint.grid()
 
-    def _on_continue_click(self) -> None:
+    def _why_not_continue(self, state: Any) -> str:
+        """Why the unfinished job cannot be continued now, "" when it can.
+
+        A different voice would append chunks in one voice to a cache full
+        of another, a book that changes narrator partway through. Chunk size
+        changes where the text is cut, so every cached WAV would be reused
+        for different words. Refuse rather than make either: nobody notices
+        until they are listening to it.
+        """
+        from src import job_state
+
+        if state.input_mode == "pdf" and (
+            not state.pdf_path or not Path(state.pdf_path).is_file()
+        ):
+            return self._s("resume_source_missing").format(path=state.pdf_path)
+        current_lang = self._current_language() or ""
+        if state.language and current_lang and current_lang != state.language:
+            return self._s("resume_language_changed").format(saved=state.language)
+        if state.chunk_chars and self._chunk_chars() != state.chunk_chars:
+            return self._s("resume_settings_changed").format(
+                saved=state.chunk_chars)
+        pack = self._selected_voice_pack()
+        current_pack = str(pack.root) if pack is not None else None
+        if (state.engine_id and state.engine_id != self._current_engine_id()
+                or (state.voice_pack_path or None) != current_pack):
+            return self._s("resume_voice_changed")
+        # The reference recording is the voice, so it is restored rather than
+        # compared: the user may have cleared or replaced the field since.
+        if state.reference_audio:
+            current_sha = job_state.file_sha256(state.reference_audio)
+            if not current_sha:
+                return self._s("resume_reference_missing").format(
+                    path=state.reference_audio)
+            if state.reference_sha256 and current_sha != state.reference_sha256:
+                return self._s("resume_reference_changed").format(
+                    path=state.reference_audio)
+        return ""
+
+    def _on_continue_click(self, auto: bool = False) -> None:
         """Restore the unfinished job and run it again.
 
         Deliberately re-runs rather than doing anything clever: the runner's
         chunk cache makes a re-run a resume, provided the arguments match.
+        *auto* is the scheduled retry: nobody pressed anything, so a refusal
+        goes to the status line instead of a dialog.
         """
         from src import job_state
 
@@ -4203,6 +4308,29 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if state is None:
             self._refresh_resume_affordance(reload=True)
             return
+
+        # Check first, touch the widgets after: a refused Continue must leave
+        # the window as it was.
+        problem = self._why_not_continue(state)
+        if problem:
+            if auto:
+                self._append_log_warning(problem)
+                self._status_label_val.configure(text=problem)
+            else:
+                messagebox.showerror(self._s("error"), problem)
+            if state.input_mode == "pdf" and not (
+                state.pdf_path and Path(state.pdf_path).is_file()
+            ):
+                job_state.clear()
+            self._refresh_resume_affordance(reload=True)
+            return
+        if state.input_mode == "text" and not auto:
+            typed = self._input_text()
+            if typed and typed != (state.input_text or "").strip() and (
+                not messagebox.askyesno(
+                    self._s("continue_btn"), self._s("resume_replace_text"))
+            ):
+                return
 
         # `_input_mode` is a property reading the active tab, so Continue would
         # otherwise run against whichever tab happened to be selected —
@@ -4223,90 +4351,17 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._text_widget.delete("1.0", tk.END)
                 self._text_widget.insert("1.0", state.input_text)
                 self._text_has_placeholder = False
-
-        if state.input_mode == "pdf":
-            if not state.pdf_path or not Path(state.pdf_path).is_file():
-                messagebox.showerror(
-                    self._s("error"),
-                    self._s("resume_source_missing").format(path=state.pdf_path),
-                )
-                job_state.clear()
-                self._refresh_resume_affordance(reload=True)
-                return
+        else:
             # Same widget updates the file browser performs, minus
-            # _auto_output_path: the saved output path is restored below and
-            # must not be recomputed, or the run writes somewhere the chunk
-            # cache is not and silently starts from zero.
+            # _auto_output_path: the saved output path is restored below.
             self._pdf_path = state.pdf_path
             self._pdf_entry.configure(state="normal")
             self._pdf_entry.delete(0, tk.END)
             self._pdf_entry.insert(0, state.pdf_path)
             self._pdf_entry.configure(state="disabled")
-
-        # A different voice would append chunks in one voice to a cache full
-        # of another. Refuse rather than produce a book that changes narrator
-        # partway through, which is the kind of defect nobody notices until
-        # they are listening to it.
-        current_lang = self._current_language() or ""
-        if state.language and current_lang and current_lang != state.language:
-            messagebox.showerror(
-                self._s("error"),
-                self._s("resume_language_changed").format(saved=state.language),
-            )
-            return
-
-        # Same reasoning for the two other settings that silently invalidate
-        # the cache. Chunk size changes where the text is cut, so every cached
-        # WAV would be reused for different words; a voice pack change is the
-        # mid-book narrator swap the language check already guards against.
-        if state.chunk_chars and self._chunk_chars() != state.chunk_chars:
-            messagebox.showerror(
-                self._s("error"),
-                self._s("resume_settings_changed").format(saved=state.chunk_chars),
-            )
-            return
-
-        current_pack = None
-        selector = getattr(self, "_selected_voice_pack", None)
-        if selector is not None:
-            try:
-                pack = selector()
-                current_pack = str(pack.root) if pack is not None else None
-            except Exception:
-                current_pack = None
-        engine_changed = (
-            state.engine_id and state.engine_id != self._current_engine_id()
-        )
-        if engine_changed or (state.voice_pack_path or None) != (current_pack or None):
-            messagebox.showerror(
-                self._s("error"),
-                self._s("resume_voice_changed"),
-            )
-            return
-
-        # The reference recording is the voice, so it is restored rather than
-        # compared: the user may have cleared or replaced the field since.
-        if state.reference_audio:
-            current_sha = job_state.file_sha256(state.reference_audio)
-            problem = None
-            if not current_sha:
-                problem = "resume_reference_missing"
-            elif state.reference_sha256 and current_sha != state.reference_sha256:
-                problem = "resume_reference_changed"
-            if problem:
-                messagebox.showerror(
-                    self._s("error"),
-                    self._s(problem).format(path=state.reference_audio),
-                )
-                return
         self._ref_audio_var.set(state.reference_audio or "")
 
-        # Restore the output path into the widget the unified app actually
-        # uses. An earlier version set `_out_var`, which only exists on the
-        # legacy gui.py — so the visible Save-to field kept the stale path and
-        # the saved location had no effect on where the runner wrote. Since the
-        # runner keys its chunk cache off that directory, that quietly turned
-        # every Continue into a fresh start.
+        # Restore the output path into the widget the unified app uses.
         if state.output_path_hint:
             self._output_path = state.output_path_hint
             self._out_entry.configure(state="normal")
@@ -4320,11 +4375,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._append_log(self._s("resume_started"))
         # Read back when the runner reports how many chunks it found.
         self._resuming = True
+        # The finished chunks are where the job put them, which is not
+        # always next to the MP3. Anywhere else the run starts from zero.
+        self._resume_out_dir = state.out_dir
         self._on_convert_click()
+        self._resume_out_dir = None
         if not self._synth_running:
             # Convert stopped before starting a run (a missing file, a
             # setting to fix): a later plain Convert is not a Continue.
             self._resuming = False
+            if auto:
+                self._status_label_val.configure(
+                    text=self._s("resume_auto_failed"))
 
     def _auto_retry_or_offer_continue(self) -> bool:
         """Silently resume once; afterwards leave it to the user.
@@ -4383,7 +4445,20 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             logger.info("Automatic retry dropped: something else was started")
             self._refresh_resume_affordance(reload=True)
             return
-        self._on_continue_click()
+        if self._input_mode != saved.input_mode or (
+            self._input_text() != (saved.input_text or "").strip()
+            if saved.input_mode == "text"
+            else str(self._pdf_path) != saved.pdf_path
+        ):
+            # The user has moved on. Do not put the old book back over what
+            # they picked; Continue is there for it, retry still unused.
+            saved.auto_retries = 0
+            job_state.save(saved)
+            self._append_log_warning(self._s("resume_input_changed"))
+            self._status_label_val.configure(text=self._s("resume_input_changed"))
+            self._refresh_resume_affordance(reload=True)
+            return
+        self._on_continue_click(auto=True)
 
     def _handle_runner_exit(self, ev) -> None:
         """Turn a runner subprocess death into a visible failure.
@@ -4394,6 +4469,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         on Windows, so the ABSENCE of the done event is what decides this is a
         failure, not the code.
         """
+        from src import job_state
+
         rc = getattr(ev, "returncode", None)
         logger.error("Runner exited without completing (returncode=%r)", rc)
 
@@ -4405,6 +4482,28 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._finish_cancelled()
             return
 
+        # The last stdout lines are the only description of the failure the
+        # user has: a Python traceback does not match the `[error]` prefix the
+        # line parser looks for, so it arrives here as ordinary log lines.
+        tail: list[str] = []
+        runner = getattr(self, "_chatterbox_runner", None)
+        if runner is not None:
+            try:
+                tail = [ln for ln in runner.tail_lines(200) if ln.strip()]
+            except Exception:
+                logger.debug("tail_lines failed", exc_info=True)
+
+        # The engine named a reason. Trying the same again would only hide it.
+        if self._run_error:
+            if self._job_state is not None:
+                self._job_state.status = "failed"
+                job_state.save(self._job_state)
+                self._resume_cache_valid = False
+            rest = [ln for ln in tail[-6:] if ln != self._run_error]
+            self._fail("\n\n".join(
+                filter(None, [self._run_error, "\n".join(rest)])), tail)
+            return
+
         # One silent resume before bothering the user. Returns True when a
         # retry is under way, in which case reporting a failure now would
         # contradict the retry the user can see starting.
@@ -4414,30 +4513,26 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         except Exception:
             logger.exception("auto-retry decision failed; reporting the failure")
 
-        # The last stdout lines are the only description of the failure the
-        # user has: a Python traceback does not match the `[error]` prefix the
-        # line parser looks for, so it arrives here as ordinary log lines.
-        tail: list[str] = []
-        runner = getattr(self, "_chatterbox_runner", None)
-        if runner is not None:
-            try:
-                tail = [ln for ln in runner.tail_lines(12) if ln.strip()]
-            except Exception:
-                logger.debug("tail_lines failed", exc_info=True)
-
         detail = "\n".join(tail[-6:]) if tail else ""
         message = self._s("runner_died").format(rc=rc if rc is not None else "?")
         if detail:
             message = f"{message}\n\n{detail}"
-        self._fail(message)
+        self._fail(message, tail)
 
     def _finish_cancelled(self) -> None:
         self._record_job_finished("cancelled")
         self._set_idle_state()
+        self._set_status_strip("idle")
         self._status_label_val.configure(text=self._s("cancelled"))
 
-    def _fail(self, message: str) -> None:
+    def _fail(self, message: str, output: Sequence[str] = ()) -> None:
+        """End the run and show *message*. *output* is what the engine's
+        process printed last; it may name a broken install."""
         logger.error("Run failed: %s", message)
+        failed_engine = (
+            "chatterbox_grandmom" if self._chatterbox_runner is not None
+            else self._current_engine_id()
+        )
         self._set_idle_state()
         self._status_label_val.configure(text=message)
         # Revert the sticky strip: no green "done", no lingering progress.
@@ -4448,7 +4543,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Install engines, which re-pins the venv. Defensive — if anything in
         # the offer path misbehaves, fall through to the plain error dialog so
         # the failure is never swallowed.
-        if is_engine_load_failure(message):
+        if is_engine_load_failure("\n".join([message, *output])):
             try:
                 if messagebox.askyesno(
                     self._s("engine_repair_title"),
@@ -4462,7 +4557,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     # engine, so fall back to Chatterbox — the only engine that
                     # drifts this way today — when the selection is unknown.
                     self._settings_view.start_repair(
-                        self._current_engine_id() or "chatterbox_grandmom"
+                        failed_engine or "chatterbox_grandmom"
                     )
                 return
             except Exception:
@@ -4476,6 +4571,28 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if hasattr(self, "_status_strip_frame"):
             self._set_status_strip("idle")
 
+    def _current_run_target(self) -> Optional[str]:
+        """The file the run in progress makes."""
+        return self._run_target or (
+            self._sample_output_path if self._is_sample_run
+            else self._output_path
+        )
+
+    def _set_running_state(self) -> None:  # type: ignore[override]
+        super()._set_running_state()
+        self._run_target = None
+        self._run_target = self._current_run_target()
+        self._run_name = (
+            Path(self._pdf_path).name
+            if self._input_mode == "pdf" and self._pdf_path else ""
+        )
+        try:
+            if _audio_player.get_player().is_playing():
+                self._listen_btn.configure(state="normal")  # keep Stop usable
+                self._refresh_listen_btn_label()
+        except Exception as exc:  # noqa: BLE001 — best-effort UI sync
+            logger.debug("is_playing query failed: %s", exc)
+
     def _set_idle_state(self) -> None:  # type: ignore[override]
         """Override mixin's idle transition to re-paint progressive-disclosure
         state. The mixin force-enables Open folder unconditionally; we need
@@ -4484,6 +4601,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         are configured. Runs once per run-end."""
         super()._set_idle_state()
         self._release_output_name()
+        self._run_target = None
+        self._starting_job = None
         self._resuming = False
         self._update_action_buttons_state()
 

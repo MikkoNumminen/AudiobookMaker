@@ -67,6 +67,9 @@ class UserConfig:
     input_mode: str = "pdf"
     """Last used input mode: 'pdf' or 'text'."""
 
+    output_dir: str = ""
+    """Folder chosen with Save to. Empty = the app's own output folder."""
+
     output_mode: str = "single"
     """Output mode: 'single' (one MP3) or 'chapters' (per chapter)."""
 

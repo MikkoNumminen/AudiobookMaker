@@ -65,6 +65,13 @@ def _non_negative_int(value: Any) -> int:
         return 0
 
 
+def normalize_language(value: Any) -> str:
+    """"fi-FI", "fin" and "FI" are all "fi", the code the app uses."""
+    code = str(value or "").strip().lower().replace("_", "-").split("-")[0]
+    return {"fin": "fi", "finnish": "fi", "eng": "en", "english": "en"}.get(
+        code, code)
+
+
 @dataclass
 class VoicePackMeta:
     """Structured view of a voice pack's ``meta.yaml`` file."""
@@ -102,7 +109,7 @@ class VoicePackMeta:
                 raise KeyError(key)
         return cls(
             name=str(data["name"]),
-            language=str(data["language"]),
+            language=normalize_language(data["language"]),
             tier=str(data["tier"]),
             tier_reason=str(data["tier_reason"]),
             total_source_minutes=float(data["total_source_minutes"]),

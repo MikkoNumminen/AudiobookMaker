@@ -116,7 +116,10 @@ class TestDoneNeedsTheFile:
         app._output_path = str(tmp_path / "book.mp3")
         with patch("src.gui_unified.shutil.copy2", side_effect=PermissionError):
             app._finalize_chatterbox_output_if_needed()
-        assert app._output_path == str(made)
+        assert app._current_run_target() == str(made)
+        # The next book must not be saved among the working files.
+        assert app._output_path == str(tmp_path / "book.mp3")
+        app._run_target = None
 
 
 class TestExitMessage:

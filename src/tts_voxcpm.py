@@ -211,7 +211,7 @@ class VoxCPM2Engine(TTSEngine):
         import soundfile as sf  # type: ignore[import-not-found]
 
         if progress_cb:
-            progress_cb(0, 0, "Ladataan VoxCPM2-mallia (~8 GB VRAM)…")
+            progress_cb(0, 0, "Loading the VoxCPM2 model (~8 GB VRAM)...")
         model = self._load_model()
         # ``_load_model`` is contractually responsible for populating
         # ``_sample_rate`` from ``model.tts_model.sample_rate``. If it is
@@ -245,7 +245,7 @@ class VoxCPM2Engine(TTSEngine):
 
             for i, chunk in enumerate(chunks):
                 if progress_cb:
-                    progress_cb(i, total, f"Syntetisoidaan pala {i + 1}/{total}…")
+                    progress_cb(i, total, f"Synthesizing chunk {i + 1}/{total}...")
 
                 prompt_text = f"{description_prefix}{chunk}" if description_prefix else chunk
 
@@ -263,11 +263,11 @@ class VoxCPM2Engine(TTSEngine):
                 chunk_paths.append(chunk_path)
 
             if progress_cb:
-                progress_cb(total, total, "Yhdistetään äänitiedostot…")
+                progress_cb(total, total, "Joining the audio files...")
             combine_audio_files(chunk_paths, output_path)
 
         if progress_cb:
-            progress_cb(total, total, "Valmis!")
+            progress_cb(total, total, "Done!")
 
 
 def _build_description_prefix(voice_description: Optional[str]) -> str:

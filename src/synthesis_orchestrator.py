@@ -198,6 +198,16 @@ def suggest_output_path(
         n += 1
 
 
+def can_write_to(folder: str | Path) -> bool:
+    """True when a file can be created in *folder* (made if missing)."""
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder):
+            return True
+    except OSError:
+        return False
+
+
 def chapters_output_dir(output_path: str) -> str:
     """Folder for a one-MP3-per-chapter run planned as ``output_path``.
 

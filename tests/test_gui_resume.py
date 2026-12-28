@@ -360,6 +360,8 @@ class TestReviewRegressions:
     def test_the_scheduled_retry_actually_starts_a_run(self, app, tmp_path):
         """Run the scheduled callback for real instead of asserting it exists."""
         app._job_state = _saved_job(tmp_path, auto_retries=0)
+        app._input_nb.set("Kirja")
+        app._pdf_path = app._job_state.pdf_path
         app._synth_running = True
         scheduled = []
         with patch.object(app, "after", side_effect=lambda ms, fn: scheduled.append(fn)):

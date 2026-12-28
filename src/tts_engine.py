@@ -542,7 +542,7 @@ def chapters_to_speech(
             if progress_cb:
                 # Map chapter progress into overall progress
                 overall = idx * 100 + (current * 100 // max(total, 1))
-                progress_cb(overall, total_chapters * 100, f"Luku {idx + 1}/{total_chapters}: {msg}")
+                progress_cb(overall, total_chapters * 100, f"Chapter {idx + 1}/{total_chapters}: {msg}")
 
         text_to_speech(content, out_path, config, chapter_cb if progress_cb else None)
         output_files.append(str(out_path))

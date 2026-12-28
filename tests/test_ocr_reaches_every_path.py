@@ -159,7 +159,8 @@ def test_ocr_runs_off_the_ui_thread_in_the_app():
     calls = re.findall(r"parse_book\([^)]*\)", gui)
     assert calls
     for call in calls:
-        assert "ocr=False" in call or "ocr_language=lang" in call, call
+        assert re.search(r"ocr=False|ocr_language=(lang\b|tesseract_lang_for)",
+                         call), call
 
 
 # --- the bundle ------------------------------------------------------------
