@@ -54,6 +54,9 @@ logger = logging.getLogger(__name__)
 # speakable and are never touched here.
 _UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No"})
 
+# Signs that Unicode files under punctuation, with no sound of their own.
+_UNSPEAKABLE_PUNCTUATION = frozenset("§¶†‡•‣⁃◦*#&%‰_\\|")
+
 # Symbols owned by an earlier, context-aware pass. They are listed here
 # only so the reader knows their absence from the tables below is
 # deliberate, not an oversight:
@@ -61,7 +64,8 @@ _UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No"})
 #   §                      -> Pass Z (legal citations, Finnish only)
 # Each of those runs before the layer-2 gate, so a symbol that survives
 # in a context its owning pass did not recognise still becomes a space
-# rather than reaching the synth.
+# rather than reaching the synth. % and § are punctuation by category, so
+# the gate lists them by name.
 
 _SHARED_TABLE: dict[str, tuple[str, str]] = {
     # glyph: (english, finnish)
@@ -88,13 +92,64 @@ _SHARED_TABLE: dict[str, tuple[str, str]] = {
     "³": ("cubed", "kolmanteen"),
 }
 
+# A line drawn with signs, under a heading or between two sections. The
+# paragraph pass may have closed it with a full stop.
+_RULE_LINE_RE = re.compile(
+    r"^[ \t]*(?:[=+][ \t]*){2,}\.?[ \t]*$|^[ \t]*(?:[*_~#\-–—•][ \t]*){3,}\.?[ \t]*$",
+    re.MULTILINE,
+)
+
+# ² and ³ are powers after a number, a unit or a variable. After anything
+# else they are note marks, like every other raised digit.
+_POWER_RE = re.compile(
+    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z])(?:[A-Za-z]|[kcdm]m))"
+    r"([²³])(?![⁰¹²³⁴-⁹])"
+)
+_TEN_POWER_RE = re.compile(r"(?<=\b10)(?:\^(-?\d+)|(⁻?[⁰¹²³⁴-⁹]+))")
+_RAISED_RE = re.compile(r"[⁰¹²³⁴-⁹⁻]+")
+_RAISED_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
+_LOWERED_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+_POWER_WORDS = {"en": "to the power of", "fi": "potenssiin"}
+
+
+def _read_powers(text: str, lang: str) -> str:
+    """Say powers and drop note marks; CO₂ becomes plain CO2."""
+    def ten(m: re.Match) -> str:
+        power = m.group(1) or m.group(2).translate(_RAISED_DIGITS)
+        return f" {_POWER_WORDS[lang]} {power}"
+
+    text = _TEN_POWER_RE.sub(ten, text.translate(_LOWERED_DIGITS))
+    idx = 0 if lang == "en" else 1
+    text = _POWER_RE.sub(
+        lambda m: f"{m.group(1)} {_SHARED_TABLE[m.group(2)][idx]}", text)
+    return _RAISED_RE.sub("", text)
+
+
+# Comparisons, longest first. An arrow is only decoration.
+_COMPARISONS = (
+    (re.compile(r"<?[-=]{1,2}>|<-{1,2}"), ("", "")),
+    (re.compile(r">="), ("≥", "≥")),
+    (re.compile(r"<="), ("≤", "≤")),
+    (re.compile(r"!="), ("≠", "≠")),
+    (re.compile(r"<(?=\s*[-−]?\d)|(?<=\w\s)<(?=\s\w)"), ("less than", "alle")),
+    (re.compile(r">(?=\s*[-−]?\d)|(?<=\w\s)>(?=\s\w)"), ("more than", "yli")),
+    (re.compile(r"[~∼](?=\s*\d)"), ("about", "noin")),
+    (re.compile(r"(?<=\d)\s?°(?!\s?[CFK]\b)"), ("degrees", "astetta")),
+    (re.compile(r"(?<=\w)\s*&\s*(?=\w)"), ("and", "ja")),
+    (re.compile(r"\s?%"), ("percent", "prosenttia")),
+    (re.compile(r"\s?‰"), ("per mille", "promillea")),
+    (re.compile(r"#(?=\d)"), ("number", "numero")),
+)
+
 # × is the one glyph whose reading depends on context. Between two
 # numbers it is a dimension ("884 by 900"), everywhere else it is
 # multiplication ("times"). Finnish says "kertaa" for both, but the
 # split is kept symmetrical so the two languages stay readable side by
 # side.
 _TIMES = "×"
-_DIMENSION_RE = re.compile(r"(?<=\d)\s*" + _TIMES + r"\s*(?=\d)")
+# Typed as the letter x too ("10x15 cm"); "0x1F" is a hexadecimal number.
+_DIMENSION_RE = re.compile(
+    r"(?<=\d)(?<!\b0)\s*[" + _TIMES + r"xX]\s*(?=\d)")
 
 _TIMES_WORDS = {"en": ("by", "times"), "fi": ("kertaa", "kertaa")}
 
@@ -173,6 +228,11 @@ def expand_symbols(text: str, lang: str) -> str:
 
     idx = 0 if lang == "en" else 1
 
+    text = _RULE_LINE_RE.sub("", text)
+    text = _read_powers(text, lang)
+    for pattern, words in _COMPARISONS:
+        text = pattern.sub(f" {words[idx]} ", text)
+
     dimension_word, times_word = _TIMES_WORDS[lang]
     text = _DIMENSION_RE.sub(f" {dimension_word} ", text)
     text = text.replace(_TIMES, f" {times_word} ")
@@ -210,7 +270,8 @@ def strip_unspeakable(text: str, lang: str = "") -> str:
     dropped: dict[str, int] = {}
     out: list[str] = []
     for ch in text:
-        if unicodedata.category(ch) in _UNSPEAKABLE_CATEGORIES:
+        if (unicodedata.category(ch) in _UNSPEAKABLE_CATEGORIES
+                or ch in _UNSPEAKABLE_PUNCTUATION):
             dropped[ch] = dropped.get(ch, 0) + 1
             out.append(" ")
         else:

@@ -1,55 +1,67 @@
-# Finnish measurement unit / currency symbol expansion table for the
-# TTS normalizer Pass M. Loaded by src/tts_normalizer_fi.py.
+# Finnish units and currency symbols (Pass M, src/tts_normalizer_fi_forms.py).
 #
-# Each entry is a [symbol, finnish_partitive] pair. Order matters:
-# multi-character symbols must come before their single-character
-# substrings so `km` wins over `m`, `°C` over `C`, etc. The Python
-# side preserves this order when building the regex alternation.
-
-- ["°C", "celsiusastetta"]
-- ["°F", "fahrenheitastetta"]
-# Length (multi-char first)
-- ["px", "pikseliä"]
-- ["km", "kilometriä"]
-- ["cm", "senttimetriä"]
-- ["mm", "millimetriä"]
-- ["m", "metriä"]
-# Mass (multi-char first)
-- ["kg", "kilogrammaa"]
-- ["mg", "milligrammaa"]
-- ["g", "grammaa"]
-- ["t", "tonnia"]
-# Volume (multi-char first)
-- ["ml", "millilitraa"]
-- ["dl", "desilitraa"]
-- ["cl", "senttilitraa"]
-- ["l", "litraa"]
-# Time
-- ["min", "minuuttia"]
-# Currency (suffix — after number)
-# Magnitude-prefixed forms come FIRST: the table is matched longest-first,
-# so a bare "€" would otherwise claim the symbol and leave the "M" welded
-# to the number. Before these existed, "1,5 M€" normalized to "yksi pilkku
-# viisi M" — the euro dropped silently by the unspeakable-symbol gate,
-# turning an amount into a bare number with no currency at all.
-- ["M€", "miljoonaa euroa"]
-- ["k€", "tuhatta euroa"]
-- ["Mrd€", "miljardia euroa"]
-# `$` belongs here as well as in the prefix regex in tts_normalizer_fi.py:
-# Finnish writes the symbol after the number (`2,08 $`), so the prefix
-# form alone left a bare `$` in the text. It reached the synth glued to
-# the preceding word and truncated the chunk.
-- ["€", "euroa"]
-- ["£", "puntaa"]
-- ["$", "dollaria"]
-# Percent / per-mille
-- ["%", "prosenttia"]
-- ["‰", "promillea"]
-# Legacy Finnish currency
-- ["mk", "markkaa"]
-# Bare seconds. LAST on purpose: `s` is a single character and this table
-# is matched longest-first, so every multi-character unit ending in s must
-# get its turn before this entry can claim one. Without it `0s` normalized
-# to `nollas` — which is a real Finnish word ("zeroth"), so it narrated
-# fluently while meaning something else entirely.
-- ["s", "sekuntia"]
+# Each row: symbol, partitive (after a number: "5 prosenttia"), nominative
+# (after one: "yksi prosentti") and genitive, from which the other cases are
+# built ("5 %:n" -> "viiden prosentin", "20 %:lla" -> "... prosentilla").
+# The order does not matter: longer symbols are tried first.
+- ["°C", "celsiusastetta", "celsiusaste", "celsiusasteen"]
+- ["°F", "fahrenheitastetta", "fahrenheitaste", "fahrenheitasteen"]
+- ["°", "astetta", "aste", "asteen"]
+- ["px", "pikseliä", "pikseli", "pikselin"]
+- ["km²", "neliökilometriä", "neliökilometri", "neliökilometrin"]
+- ["km2", "neliökilometriä", "neliökilometri", "neliökilometrin"]
+- ["cm²", "neliösenttimetriä", "neliösenttimetri", "neliösenttimetrin"]
+- ["cm2", "neliösenttimetriä", "neliösenttimetri", "neliösenttimetrin"]
+- ["m²", "neliömetriä", "neliömetri", "neliömetrin"]
+- ["m2", "neliömetriä", "neliömetri", "neliömetrin"]
+- ["cm³", "kuutiosenttimetriä", "kuutiosenttimetri", "kuutiosenttimetrin"]
+- ["cm3", "kuutiosenttimetriä", "kuutiosenttimetri", "kuutiosenttimetrin"]
+- ["m³", "kuutiometriä", "kuutiometri", "kuutiometrin"]
+- ["m3", "kuutiometriä", "kuutiometri", "kuutiometrin"]
+- ["km/h", "kilometriä tunnissa", "kilometri tunnissa", "kilometrin tunnissa"]
+- ["m/s", "metriä sekunnissa", "metri sekunnissa", "metrin sekunnissa"]
+- ["km", "kilometriä", "kilometri", "kilometrin"]
+- ["cm", "senttimetriä", "senttimetri", "senttimetrin"]
+- ["mm", "millimetriä", "millimetri", "millimetrin"]
+- ["m", "metriä", "metri", "metrin"]
+- ["kg", "kilogrammaa", "kilogramma", "kilogramman"]
+- ["mg", "milligrammaa", "milligramma", "milligramman"]
+- ["g", "grammaa", "gramma", "gramman"]
+- ["t", "tonnia", "tonni", "tonnin"]
+- ["ha", "hehtaaria", "hehtaari", "hehtaarin"]
+- ["ml", "millilitraa", "millilitra", "millilitran"]
+- ["dl", "desilitraa", "desilitra", "desilitran"]
+- ["cl", "senttilitraa", "senttilitra", "senttilitran"]
+- ["l", "litraa", "litra", "litran"]
+- ["tl", "teelusikallista", "teelusikallinen", "teelusikallisen"]
+- ["rkl", "ruokalusikallista", "ruokalusikallinen", "ruokalusikallisen"]
+- ["kpl", "kappaletta", "kappale", "kappaleen"]
+- ["v", "vuotta", "vuosi", "vuoden"]
+- ["kk", "kuukautta", "kuukausi", "kuukauden"]
+- ["vk", "viikkoa", "viikko", "viikon"]
+- ["vrk", "vuorokautta", "vuorokausi", "vuorokauden"]
+- ["h", "tuntia", "tunti", "tunnin"]
+- ["min", "minuuttia", "minuutti", "minuutin"]
+- ["s", "sekuntia", "sekunti", "sekunnin"]
+- ["kWh", "kilowattituntia", "kilowattitunti", "kilowattitunnin"]
+- ["kW", "kilowattia", "kilowatti", "kilowatin"]
+- ["MW", "megawattia", "megawatti", "megawatin"]
+- ["W", "wattia", "watti", "watin"]
+- ["kHz", "kilohertsiä", "kilohertsi", "kilohertsin"]
+- ["MHz", "megahertsiä", "megahertsi", "megahertsin"]
+- ["GHz", "gigahertsiä", "gigahertsi", "gigahertsin"]
+- ["Hz", "hertsiä", "hertsi", "hertsin"]
+- ["kB", "kilotavua", "kilotavu", "kilotavun"]
+- ["MB", "megatavua", "megatavu", "megatavun"]
+- ["GB", "gigatavua", "gigatavu", "gigatavun"]
+- ["TB", "teratavua", "teratavu", "teratavun"]
+- ["kcal", "kilokaloria", "kilokalori", "kilokalorin"]
+- ["M€", "miljoonaa euroa", "miljoona euroa", "miljoonan euron"]
+- ["k€", "tuhatta euroa", "tuhat euroa", "tuhannen euron"]
+- ["Mrd€", "miljardia euroa", "miljardi euroa", "miljardin euron"]
+- ["€", "euroa", "euro", "euron"]
+- ["£", "puntaa", "punta", "punnan"]
+- ["$", "dollaria", "dollari", "dollarin"]
+- ["%", "prosenttia", "prosentti", "prosentin"]
+- ["‰", "promillea", "promille", "promillen"]
+- ["mk", "markkaa", "markka", "markan"]

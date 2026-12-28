@@ -134,8 +134,9 @@ unspeakable Unicode category with a space:
 | `Sm` | maths symbols — `−` `±` `≤` `→` |
 | `Sc` | currency — `€` `$` `¥` |
 | `Sk` | modifier symbols |
-| `So` | everything else symbolic — `°` `§` `☃` |
+| `So` | everything else symbolic — `°` `☃` |
 | `No` | vulgar fractions `½ ⅓ ⅞` and superscripts `² ³` |
+| listed by name | signs Unicode calls punctuation: `§` `%` `&` `*` `•` `#` `_` `\` |
 
 **`No` is the one that catches people out.** Unicode classifies
 fractions and superscripts as *numbers*, not symbols. A gate built on

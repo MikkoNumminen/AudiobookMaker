@@ -9,12 +9,14 @@
 #                        numeral, the numeral reads as an ordinal
 #                        (`Kustaa II` -> `Kustaa toinen`).
 #   titles            — regnal/ecclesial titles. Same effect.
-#   ordinal_before    — section keywords. When immediately before a Roman
-#                        numeral, the numeral reads as an ordinal.
-#   ordinal_after     — century/chapter keywords. When immediately after a
-#                        Roman numeral, the numeral reads as an ordinal.
+#   ordinal_before    — section keywords, in lower case. When immediately
+#                        before a Roman numeral, it reads as an ordinal in the
+#                        keyword's case (`luvussa IV` -> `neljännessä`).
+#   ordinal_after     — the beginnings of century/chapter keywords, in lower
+#                        case, so every inflected form counts
+#                        (`XIX vuosisadan` -> `yhdeksännentoista vuosisadan`).
 #
-# All lookups are exact-case and compared against the raw token text.
+# The blacklist, names and titles are compared exactly as written.
 
 blacklist:
 - DC
@@ -42,6 +44,68 @@ regnal_names:
 - Adolf
 - Oskar
 - Erik
+- Ludvig
+- Filip
+- Karl
+- Vilhelm
+- Wilhelm
+- Ludwig
+- Louis
+- Paavali
+- Benedictus
+- Gregorius
+- Klemens
+- Urbanus
+- Innocentius
+- Bonifatius
+- Sixtus
+- Franciscus
+- Elisabeth
+- Elizabeth
+- Georg
+- Jaakko
+- Edvard
+- Rikhard
+- Henri
+- Christian
+- Kristian
+- Haakon
+- Olav
+- Harald
+- Konstantinus
+- Theodosius
+- Ramses
+- Kleopatra
+- Ptolemaios
+- Artakserkses
+- Dareios
+- Kserkses
+- Sigismund
+- Kasimir
+- Stefan
+- Iivana
+- Pietari
+- Napoleon
+- Rudolf
+- Maximilian
+- Otto
+- Konrad
+- Alfonso
+- Ferdinand
+- Isabella
+- Margareeta
+- Maria
+- Umberto
+- Viktor
+- Emanuel
+- Leopold
+- Albert
+- Selim
+- Murad
+- Mehmed
+- Charles
+- Johannes
+- Aadolf
 
 titles:
 - paavi
@@ -57,25 +121,28 @@ titles:
 
 ordinal_before:
 - luku
-- Luku
 - luvussa
 - luvun
+- luvusta
+- lukuun
 - pykälä
-- Pykälä
 - pykälässä
+- pykälän
 - kohta
 - kohdassa
+- kohdan
+- näytös
+- näytöksessä
 
 ordinal_after:
-- vuosisata
-- vuosisadalla
-- vuosisadalta
-- vuosisatana
+- vuosisa
 - luku
-- luvulla
-- luvulta
-- luvussa
-- luvun
+- luvu
 - kappale
-- kappaleessa
-- kappaletta
+- maailmanso
+- osa
+- näytö
+- painos
+- kerro
+- kauden
+- kausi

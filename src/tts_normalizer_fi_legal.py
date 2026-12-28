@@ -130,7 +130,7 @@ _CHAPTER_ABBR_ALT = "|".join(
 # alternation matches "mom" as a prefix of "momentti" and leaves "entti".
 _MOM = r"(?:moment\w*|mom\.?)"
 # An "article" token, same longest-first rule for "artikla" vs "art".
-_ART = r"(?:artikl\w*|art\.?)"
+_ART = r"(?:artikl\w*|art\b\.?)"
 # A "chapter" token. Finnish has two stems for this word: `luku` in the
 # nominative and `luvu-` in the inflected forms (luvun, luvussa, luvusta).
 _CHAPTER = r"(?:luvu\w*|luku\w*)"
@@ -218,7 +218,15 @@ _ABBR_STATUTE_RE = re.compile(
 )
 _SEC_DOT_MOM_RE = re.compile(_SEC_DOT_MOM)
 _SECTION_RE = re.compile(
-    rf"\b(?P<sec>\d+)\s*§{_CLITIC}(?:\s+(?P<mom>\d+)\s*{_MOM})?"
+    rf"\b(?P<sec>\d+(?:\s?[a-z])?)\s*§{_CLITIC}(?:\s+(?P<mom>\d+)\s*{_MOM})?"
+)
+# "5–7 §": both numbers belong to the sign.
+_SECTION_RANGE_RE = re.compile(
+    rf"\b(?P<first>\d+)\s*(?P<sep>[-–]|ja)\s*(?P<last>\d+)\s*§{_CLITIC}"
+)
+_LAW_WORD_RE = re.compile(
+    r"(?:laki|lain|kaari|kaaren|sopimus|sopimuksen|asetus|asetuksen)$",
+    re.IGNORECASE,
 )
 _ARTICLE_RE = re.compile(rf"\b(?P<art>\d+)\s*{_ART}")
 _PAGE_RANGE_RE = re.compile(r"\bs\.\s*(\d+)\s*[-–]\s*(\d+)")
@@ -379,9 +387,16 @@ def expand_legal_citations(text: str) -> str:
 
     # 14. Standalone section/article (law name already spelled out, e.g.
     #    "Lastensuojelulain 31 §"): convert the symbol after the number.
+    text = _SECTION_RANGE_RE.sub(
+        lambda m: (
+            f"pykälät {m.group('first')}"
+            f"{' ja ' if m.group('sep') == 'ja' else '-'}{m.group('last')}"
+        ),
+        text,
+    )
     text = _SECTION_RE.sub(
         lambda m: (
-            f"pykälä {m.group('sec')}"
+            f"pykälä {m.group('sec').replace(' ', '')}"
             + (f" momentti {m.group('mom')}" if m.group("mom") else "")
         ),
         text,
@@ -410,7 +425,8 @@ def expand_legal_citations(text: str) -> str:
             if ca != cb:
                 break
             common += 1
-        if common >= 6:  # same law in a different case form
+        same_law = _LAW_WORD_RE.search(a) and _LAW_WORD_RE.search(b)
+        if common >= 6 and same_law:  # in a different case form
             return f"{before} ({rest})"
         return m.group(0)
 
