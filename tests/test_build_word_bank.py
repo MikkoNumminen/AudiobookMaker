@@ -1109,3 +1109,11 @@ def test_an_earlier_clip_survives_a_roll_that_fails(tmp_path, monkeypatch):
     assert bwb.choose_take(takes, target, "yksi", "fi", 24000, object()) is None
     assert target.read_bytes() == b"the verified clip"
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_the_contact_sheet_does_without_a_clip_that_is_gone(tmp_path, capsys):
+    pytest.importorskip("pydub")
+    sheet = tmp_path / "sheet.mp3"
+    assert bwb.build_contact_sheet(sheet, [("sleepy", tmp_path / "x.wav")]) is False
+    assert "sleepy" in capsys.readouterr().out
+    assert not sheet.exists()

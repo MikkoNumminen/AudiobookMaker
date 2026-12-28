@@ -4,10 +4,9 @@
 Why this exists: every session that narrates a batch otherwise re-derives
 the same shell loop, and gets the same two details wrong.
 
-  1. `convert --output foo.mp3` on the Chatterbox path treats the argument
-     as a WORK DIRECTORY. The MP3 lands at `foo/01_Text.mp3` and the CLI's
-     final line prints `Done:` with an empty path — while still exiting 0.
-     A script that trusts `--output` reports success and leaves no file.
+  1. The app remembers the last voice and reference recording, and `convert`
+     uses them when no voice is named. A batch in the default voice must
+     name it.
   2. Only ONE conversion may run at a time. Chatterbox holds ~4-6 GB of
      VRAM; two at once thrash the page file and can freeze the machine.
 
@@ -207,6 +206,16 @@ def convert_one(
     final = out_dir / f"{stem}.mp3"
     work_stem = work_dir / stem
 
+    # The engine names its work folder after the text file, and
+    # verify_narration.py looks for that name. A file that is not plain UTF-8
+    # (Notepad's byte order mark, ANSI) would be handed on under another one.
+    sys.path.insert(0, str(_repo_root()))
+    from src.tts_chunking import read_text_file
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    original, src = src, work_dir / src.name
+    src.write_text(read_text_file(original), encoding="utf-8", newline="\n")
+
     if not fresh and not _cache_is_reusable(work_stem, src, lang, chunk_chars):
         _log(log_path,
              f"--- CACHE MISMATCH {lang}/{stem}: chunk count differs from the "
@@ -220,6 +229,7 @@ def convert_one(
         CLI, "convert", str(src),
         "--engine", "chatterbox_grandmom",
         "--language", lang,
+        "--voice", "grandmom",
         "--chunk-chars", str(chunk_chars),
         "--output", str(work_stem) + ".mp3",
     ]
@@ -232,8 +242,7 @@ def convert_one(
         rc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT).returncode
     took = time.time() - t0
 
-    # See docstring note 1 — the real file is NOT at --output.
-    produced = work_stem / "01_Text.mp3"
+    produced = Path(f"{work_stem}.mp3")
     if rc != 0 or not produced.exists():
         _log(log_path, f"--- FAIL {lang}/{stem} rc={rc} (no {produced}) ---")
         return False, None, 0.0

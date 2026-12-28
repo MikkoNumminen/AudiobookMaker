@@ -63,7 +63,7 @@ jobs:
 
       - name: Scan the tracked tree for book/audiobook source formats
         run: |
-          hits=$(git ls-files | grep -iE '\.(epub|m4b|mobi|azw3?|aax|m4a)$' || true)
+          hits=$(git -c core.quotePath=off ls-files | grep -iE '\.(epub|m4b|mobi|azw3?|aax|m4a)$' || true)
           if [ -n "$hits" ]; then
             echo "::error::Tracked book/audiobook source file(s) found — copyright P0. Move them to gitignored .local/ and remove from history:"
             echo "$hits" | sed 's/^/  /'

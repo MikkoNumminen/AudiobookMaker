@@ -159,6 +159,7 @@ def main() -> int:
 
     mod = _load_runner(_repo_root())
     jobs = []
+    unchecked = []  # work folders without a source text of the same name
 
     if args.work:
         if not (args.text and args.language):
@@ -173,10 +174,14 @@ def main() -> int:
                 txt = text_root / lang_dir.name / f"{work.name}.txt"
                 if txt.exists():
                     jobs.append((work, txt, lang_dir.name))
+                else:
+                    unchecked.append(work)
     else:
         ap.error("pass --work or --root")
 
-    clean = True
+    clean = not unchecked
+    for work in unchecked:
+        print(f"NOT CHECKED: {work} (no text of that name under --texts)")
     for work, txt, lang in jobs:
         print(f"{lang}/{work.name}")
         if not verify_one(mod, work, txt, lang, args.chunk_chars,

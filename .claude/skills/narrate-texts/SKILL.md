@@ -111,10 +111,10 @@ a T3 finetune, English the multilingual base plus a reference clip.
 
 ## Things that will bite you
 
-**`--output foo.mp3` is a work directory.** The MP3 lands at
-`foo/01_Text.mp3`, the CLI prints `Done:` with an empty path, and exits
-0. A script trusting `--output` reports success and leaves no file.
-`narrate_batch.py` already handles this.
+**The app's last voice is used when none is named.** `convert` takes the
+voice, the voice pack or the reference recording that was last chosen in the
+app. `narrate_batch.py` always names the default voice; do the same with
+`--voice grandmom` when you call the CLI yourself.
 
 **Never average `.chunk_stats.jsonl`.** It appends one record per
 synthesis *attempt* — a 64-chunk chapter can hold 108 records. Mixing

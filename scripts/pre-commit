@@ -10,20 +10,21 @@
 # pure-shell gates below still run, and CI remains the backstop.
 resolve_python() {
     if [ -n "${ABM_TEST_PYTHON:-}" ] && "$ABM_TEST_PYTHON" -c "import sys" >/dev/null 2>&1; then
-        echo "$ABM_TEST_PYTHON"; return
+        PY=("$ABM_TEST_PYTHON"); return
     fi
     if command -v py >/dev/null 2>&1; then
-        echo "py -3"; return
+        PY=(py -3); return
     fi
     if [ -x ".venv/bin/python" ] && .venv/bin/python -c "import sys" >/dev/null 2>&1; then
-        echo ".venv/bin/python"; return
+        PY=(.venv/bin/python); return
     fi
     if command -v python3 >/dev/null 2>&1; then
-        echo "python3"; return
+        PY=(python3); return
     fi
-    echo ""
 }
-PY="$(resolve_python)"
+# The command and its arguments. A list, because the path may have spaces.
+PY=()
+resolve_python
 
 # ── Mechanical P0 gates (pure shell — always run) ───────────────────────
 # 1. TODO.md must never be staged (CLAUDE.md: local-only, never tracked).
@@ -34,7 +35,7 @@ PY="$(resolve_python)"
 #    legitimate tracked file and are the most direct copyright-leak vector
 #    (committing a source ebook/audiobook). The copyright-scan skill is the
 #    deep reviewer; this is the objective always-on floor.
-staged_names=$(git diff --cached --name-only)
+staged_names=$(git -c core.quotePath=off diff --cached --name-only)
 if echo "$staged_names" | grep -qE '^TODO\.md$'; then
     echo "BLOCKED: TODO.md is staged. It is local-only and never tracked (CLAUDE.md)."
     echo "Fix: git restore --staged TODO.md"
@@ -72,7 +73,7 @@ fi
 DOC_PATTERN='\.(md|rst|gitattributes|gitignore|mp3|wav|ico|png|jpg)$|^(\.gitattributes|\.gitignore|TODO\.md|README\.md|BUILDING\.md|DEVELOPMENT\.md|CONVENTIONS\.md|LICENSE(\.txt)?)$'
 
 # ── Python gates (need an interpreter) ──────────────────────────────────
-if [ -z "$PY" ]; then
+if [ ${#PY[@]} -eq 0 ]; then
     echo "WARNING: no usable Python found (ABM_TEST_PYTHON / py / .venv / python3)."
     echo "Skipping the CLI sync check and the test suite — CI is the backstop."
     echo "Set ABM_TEST_PYTHON to a venv python to restore local gating."
@@ -84,11 +85,11 @@ fi
 # A missing-dependency crash (interpreter without the project deps) is a
 # warn-and-skip, not a block — only a REAL out-of-sync report blocks.
 echo "Checking docs/CLI.md is in sync with CLI parsers..."
-cli_check_out=$($PY scripts/render_cli_help.py --check 2>&1)
+cli_check_out=$("${PY[@]}" scripts/render_cli_help.py --check 2>&1)
 cli_check_rc=$?
 if [ $cli_check_rc -ne 0 ]; then
     if echo "$cli_check_out" | grep -qE "ModuleNotFoundError|ImportError|Traceback"; then
-        echo "WARNING: CLI sync check could not run with $PY (missing deps or"
+        echo "WARNING: CLI sync check could not run with ${PY[*]} (missing deps or"
         echo "wrong Python version) — skipping. Set ABM_TEST_PYTHON to a venv"
         echo "python with the dev deps installed."
     else
@@ -106,18 +107,18 @@ fi
 # runs even on an interpreter without the project deps installed (a crash is
 # warn-and-skip; only a real drift report blocks).
 echo "Checking the skill catalogs match .claude/skills/..."
-skill_check_out=$($PY scripts/check_skill_catalog.py 2>&1)
+skill_check_out=$("${PY[@]}" scripts/check_skill_catalog.py 2>&1)
 skill_check_rc=$?
 if [ $skill_check_rc -ne 0 ]; then
     if echo "$skill_check_out" | grep -qE "ModuleNotFoundError|ImportError|Traceback"; then
-        echo "WARNING: skill-catalog check could not run with $PY — skipping."
+        echo "WARNING: skill-catalog check could not run with ${PY[*]} — skipping."
     else
         echo "$skill_check_out"
         exit 1
     fi
 fi
 
-staged=$(git diff --cached --name-only)
+staged=$(git -c core.quotePath=off diff --cached --name-only)
 if [ -z "$staged" ]; then
     # Nothing staged (e.g. --amend with no changes). Fall through to
     # normal behaviour.
@@ -155,14 +156,14 @@ fi
 # running it for the extra local coverage.
 PYTEST_ARGS=(tests/ --ignore=tests/test_record_voice_sample.py -m "not slow" -x -q --tb=short)
 
-if ! $PY -c "import pytest" >/dev/null 2>&1; then
-    echo "WARNING: $PY has no pytest — skipping the test gate (CI is the backstop)."
+if ! "${PY[@]}" -c "import pytest" >/dev/null 2>&1; then
+    echo "WARNING: ${PY[*]} has no pytest — skipping the test gate (CI is the backstop)."
     echo "Set ABM_TEST_PYTHON to a venv python with the dev deps installed."
     exit 0
 fi
 
 run_tests() {
-    $PY -m pytest "${PYTEST_ARGS[@]}" 2>&1
+    "${PY[@]}" -m pytest "${PYTEST_ARGS[@]}" 2>&1
 }
 
 echo "Running tests before commit..."

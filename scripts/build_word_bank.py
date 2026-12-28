@@ -1032,7 +1032,10 @@ def build_contact_sheet(out_mp3: Path, clips: list[tuple[str, Path]],
 
     combined = AudioSegment.empty()
     gap = None
-    for _, wav_path in clips:
+    for expression, wav_path in clips:
+        if not Path(wav_path).is_file():
+            print(f"[sheet] left out {expression}: {wav_path} is gone", flush=True)
+            continue
         seg = AudioSegment.from_file(str(wav_path))
         if gap is None:
             gap = AudioSegment.silent(duration=gap_ms, frame_rate=seg.frame_rate)

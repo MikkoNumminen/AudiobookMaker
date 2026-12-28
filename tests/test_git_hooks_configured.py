@@ -22,6 +22,7 @@ core.hooksPath switch or on older symlink-based installs:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -71,3 +72,34 @@ def test_project_git_hooks_are_active() -> None:
         "gates, vendor-branding scan, and CLI/skill-catalog sync checks. "
         "Fix: bash scripts/install-hooks.sh"
     )
+
+
+@pytest.mark.parametrize("name, blocked", [
+    ("kirj\u00e4.m4a", True), ("book.epub", True), ("notes.md", False)])
+def test_the_hook_sees_book_files_with_any_name(tmp_path, name, blocked):
+    """git writes a name with \u00e4 in it in quotes and codes unless told not to."""
+    bash = shutil.which("bash")
+    git = shutil.which("git")
+    if os.name == "nt" and git:  # not the bash of WSL
+        # git is in <Git>/cmd, or in <Git>/mingw64/bin when git itself runs us.
+        bash = next((str(p / "bin" / "bash.exe") for p in Path(git).parents
+                     if (p / "bin" / "bash.exe").is_file()), None)
+    if not bash or not git:
+        pytest.skip("needs git and bash")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # A Python in a folder with a space, that says yes to everything.
+    python = tmp_path / "my tools" / "python"
+    python.parent.mkdir()
+    python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+    python.chmod(0o755)
+    env["ABM_TEST_PYTHON"] = python.as_posix()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / name).write_text("x", encoding="utf-8")
+    for command in (["init", "-q"], ["add", "."]):
+        subprocess.run([git, *command], cwd=repo, env=env, check=True)
+    done = subprocess.run(
+        [bash, (REPO_ROOT / "scripts" / "pre-commit").as_posix()], cwd=repo,
+        env=env, capture_output=True, text=True, encoding="utf-8")
+    assert ("BLOCKED" in done.stdout) is blocked, done.stdout + done.stderr
+    assert (done.returncode != 0) is blocked, done.stdout + done.stderr

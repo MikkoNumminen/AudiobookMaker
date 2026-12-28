@@ -362,15 +362,16 @@ def _write_characters_report(
     lines.append(
         ".venv-chatterbox/Scripts/python.exe scripts/voice_pack_export.py \\"
     )
+    folder = path.parent.resolve()
     lines.append(
-        "  --transcripts transcripts_with_characters.jsonl \\"
+        f'  --transcripts "{(folder / "transcripts_with_characters.jsonl").as_posix()}" \\'
     )
     lines.append(
-        f"  --source {source_audio_path} \\"
+        f'  --source "{source_audio_path.resolve().as_posix()}" \\'
     )
     lines.append("  --speaker SPEAKER_00 \\")
     lines.append("  --character CHAR_A \\")
-    lines.append("  --out dataset_char_a/")
+    lines.append(f'  --out "{(folder / "dataset_char_a").as_posix()}"')
     lines.append("```")
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8", newline="\n")

@@ -139,7 +139,12 @@ def test_cluster_transcripts_writes_artefacts(tmp_path: Path) -> None:
     # Artefacts written.
     assert (out_dir / "transcripts_with_characters.jsonl").exists()
     assert (out_dir / "characters.yaml").exists()
-    assert (out_dir / "characters_report.md").exists()
+    # The next command in the report works from any folder.
+    report = (out_dir / "characters_report.md").read_text(encoding="utf-8")
+    folder = out_dir.resolve().as_posix()
+    assert f'--transcripts "{folder}/transcripts_with_characters.jsonl" \\\n' in report
+    assert f'--source "{source.resolve().as_posix()}" \\\n' in report
+    assert f'--out "{folder}/dataset_char_a"' in report
 
     # JSONL is one VoiceChunk per line with character populated.
     lines = (out_dir / "transcripts_with_characters.jsonl").read_text(

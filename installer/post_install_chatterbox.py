@@ -29,8 +29,7 @@ with an exit code and a Finnish error message.
 Can also be run standalone for manual testing::
 
     python installer/post_install_chatterbox.py \\
-        --venv-path C:/AudiobookMaker/.venv-chatterbox \\
-        --verbose
+        --venv-path C:/AudiobookMaker/.venv-chatterbox
 """
 
 from __future__ import annotations
