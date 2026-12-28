@@ -3086,6 +3086,9 @@ def _run() -> int:
             print(f"[error] {_document_kind(pdf_path)} not found: {pdf_path}", flush=True)
             return 2
         book = parse_pdf(str(pdf_path))
+        if book.unread_pages:
+            from src.pdf_parser import unread_pages_note
+            print(unread_pages_note(book.unread_pages), flush=True)
         input_stem = pdf_path.stem
         source_path = pdf_path
         print(f"[setup] parsing {_document_kind(pdf_path)}: {pdf_path.name}", flush=True)

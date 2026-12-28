@@ -397,7 +397,7 @@ def _run_inner(
         else:
             try:
                 from src.synthesis_orchestrator import parse_book
-                text_chars = len(parse_book(input_path).full_text)
+                text_chars = len(parse_book(input_path, ocr=False).full_text)
             except Exception as exc:
                 # Parse failed — synthesis will hit the same error and
                 # surface it properly. Skip the preflight loudly so the
@@ -618,6 +618,7 @@ def _run_chatterbox(
                 "Could not read the EPUB file. It may be damaged or "
                 "copy-protected."
             ),
+            "ocr_failed": "Could not read any text from the scanned PDF.",
             "chatterbox_venv_missing": (
                 "Chatterbox virtual environment not found. "
                 "Install it via the GUI's Engine settings, or set "
@@ -631,6 +632,8 @@ def _run_chatterbox(
         print(f"Error building Chatterbox runner: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
 
+    for note in plan.notes:
+        print(note, file=sys.stderr)
     busy = BusyMark()
     busy.hold()
     try:

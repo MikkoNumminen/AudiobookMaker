@@ -165,6 +165,14 @@ Name: "desktopicon";       \
 ; -----------------------------------------------------------------------------
 ; [Files] — Files to copy to the installation directory
 ; -----------------------------------------------------------------------------
+[InstallDelete]
+; Up to 3.24.x the OCR programs were in _internal itself. They are in
+; _internal\ocr now; the old copies are about 80 MB that nothing uses.
+Type: files; Name: "{app}\_internal\tesseract.exe"
+Type: files; Name: "{app}\_internal\gswin64c.exe"
+Type: files; Name: "{app}\_internal\gsdll64.dll"
+Type: filesandordirs; Name: "{app}\_internal\tessdata"
+
 [Files]
 
 ; Copy the entire PyInstaller output folder (dist\AudiobookMaker\) into the

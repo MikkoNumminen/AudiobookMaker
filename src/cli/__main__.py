@@ -129,6 +129,12 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, OSError):
             pass
 
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--check-bundle"] and len(argv) == 2:
+        # The release build runs the finished exe this way (bundle_check.py).
+        from src import bundle_check
+        return bundle_check.run(argv[1])
+
     parser = _build_parser()
     args = parser.parse_args(argv)
 

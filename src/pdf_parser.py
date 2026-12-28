@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +60,8 @@ class ParsedBook:
 
     metadata: BookMetadata
     chapters: list[Chapter] = field(default_factory=list)
+    # Pages that show something but gave no text: scans OCR could not read.
+    unread_pages: list[int] = field(default_factory=list)
 
     @property
     def full_text(self) -> str:
@@ -342,22 +346,43 @@ def _extract_metadata(doc: fitz.Document, file_path: str) -> BookMetadata:
     )
 
 
-def _extract_pages(doc) -> tuple[list[tuple[int, str]], int]:
-    """Extract text from every page. Returns (pages_text, empty_page_count).
+# A page drawn from this many vector shapes may be text turned into outlines.
+_OUTLINED_TEXT_DRAWINGS = 50
 
-    Pages with no extractable text (typical for scanned / image-only PDFs)
-    are not added to ``pages_text`` but are counted so the OCR-fallback
-    decision in ``parse_pdf`` knows when to retry.
+
+def _extract_pages(doc) -> tuple[list[tuple[int, str]], list[int]]:
+    """Text of every page, and the numbers of the pages that need OCR.
+
+    A page needs OCR when it has no text but does show an image. A blank page
+    does not: nearly every book has some, and OCR takes seconds per page.
     """
     pages_text: list[tuple[int, str]] = []
-    empty = 0
+    scanned: list[int] = []
     for page_num in range(len(doc)):
-        text = doc[page_num].get_text("text")
+        page = doc[page_num]
+        text = page.get_text("text")
         if text.strip():
             pages_text.append((page_num + 1, text))
-        else:
-            empty += 1
-    return pages_text, empty
+        elif (page.get_images()
+              or len(page.get_drawings()) > _OUTLINED_TEXT_DRAWINGS):
+            scanned.append(page_num + 1)
+    return pages_text, scanned
+
+
+def scanned_pages(file_path: str | Path) -> list[int]:
+    """Page numbers of a PDF that only OCR can read; [] if it cannot be read."""
+    try:
+        with fitz.open(str(file_path)) as doc:
+            return _extract_pages(doc)[1]
+    except Exception:
+        return []
+
+
+def unread_pages_note(pages: list[int]) -> str:
+    """Log line that tells which pages are missing from the audiobook."""
+    shown = ", ".join(map(str, pages[:20])) + (", ..." if len(pages) > 20 else "")
+    return (f"[warn] {len(pages)} page(s) are images without readable text and "
+            f"are not in the audiobook: {shown}")
 
 
 def _sha256_file(path: str) -> str:
@@ -371,32 +396,52 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def _ocr_cache_path(source_path: str, cache_dir: Path | None) -> Path:
+def _ocr_cache_path(
+    source_path: str, cache_dir: Path | None, language: str = "",
+) -> Path:
     """Resolve where the OCR'd PDF for ``source_path`` should live.
 
     With ``cache_dir`` given, the file lives there permanently. Without,
     it lands in the OS temp dir — still benefits from per-content
-    de-dupe within a session, less aggressive across reboots.
+    de-dupe within a session, less aggressive across reboots. The language
+    is part of the name: Finnish read as English loses its letters.
     """
     digest = _sha256_file(source_path)
+    tag = f"_{language}" if language else ""
     if cache_dir is not None:
-        return cache_dir / f"{digest}.pdf"
-    return Path(tempfile.gettempdir()) / f"audiobookmaker_ocr_{digest[:16]}.pdf"
+        return cache_dir / f"{digest}{tag}.pdf"
+    return Path(tempfile.gettempdir()) / (
+        f"audiobookmaker_ocr_{digest[:16]}{tag}.pdf")
+
+
+def _hide_ocr_console_windows() -> None:
+    """Keep each Tesseract / Ghostscript start from opening a console window."""
+    if sys.platform != "win32":
+        return
+    import functools
+    import subprocess
+
+    import ocrmypdf.subprocess as sp
+
+    flags = subprocess.CREATE_NO_WINDOW
+    sp.subprocess_run = functools.partial(subprocess.run, creationflags=flags)
+    sp.Popen = functools.partial(subprocess.Popen, creationflags=flags)
 
 
 def _run_ocr_fallback(
     source_path: str,
     ocr_language: str,
     cache_dir: Path | None,
+    pages: list[int] | None = None,
 ) -> Path | None:
     """Run ocrmypdf in --skip-text mode. Return the OCR'd PDF path, or None
     if OCR is unavailable / failed.
 
     Cached results are returned without re-running. ``ocr_language`` is the
     Tesseract code (e.g. "fin", "eng"); callers map TTS codes via
-    ``ocr_path.tesseract_lang_for``.
+    ``ocr_path.tesseract_lang_for``. Only *pages* are read when given.
     """
-    from src.ocr_path import is_ocr_available
+    from src.ocr_path import is_ocr_available, setup_ocr_path
 
     if not is_ocr_available():
         logger.info(
@@ -404,8 +449,9 @@ def _run_ocr_fallback(
             "not reachable. Install them, or rely on extracted text only."
         )
         return None
+    setup_ocr_path()  # the CLI has no start-up step that does this
 
-    output_path = _ocr_cache_path(source_path, cache_dir)
+    output_path = _ocr_cache_path(source_path, cache_dir, ocr_language)
     if output_path.exists():
         logger.info("Using cached OCR'd PDF: %s", output_path)
         return output_path
@@ -417,24 +463,35 @@ def _run_ocr_fallback(
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-    kwargs: dict = {"skip_text": True}
+    # Plain PDF output and no optimizing: only the text is used. Threads, as a
+    # worker process would start a second copy of the installed app.
+    kwargs: dict = {
+        "skip_text": True, "output_type": "pdf", "optimize": 0,
+        "progress_bar": False, "use_threads": True,
+    }
     if ocr_language:
         kwargs["language"] = ocr_language
+    if pages:
+        kwargs["pages"] = ",".join(map(str, pages))
+    # Under its own name until complete, so that a run that was killed never
+    # leaves half a file to be reused.
+    part_path = output_path.with_name(f"{output_path.stem}.{os.getpid()}.part.pdf")
 
     try:
         logger.info(
             "Running OCR on %s -> %s (lang=%s)",
             source_path, output_path, ocr_language or "auto",
         )
-        ocrmypdf.ocr(source_path, str(output_path), **kwargs)
+        _hide_ocr_console_windows()
+        ocrmypdf.ocr(source_path, str(part_path), **kwargs)
+        os.replace(part_path, output_path)
         return output_path
     except Exception as exc:
         logger.warning("OCR fallback failed: %s", exc)
-        if output_path.exists():
-            try:
-                output_path.unlink()
-            except OSError:
-                pass
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
 
 
@@ -443,13 +500,14 @@ def parse_pdf(
     *,
     ocr_language: str = "",
     ocr_cache_dir: Path | None = None,
+    ocr: bool = True,
 ) -> ParsedBook:
     """Parse a PDF file into a ParsedBook.
 
-    If any page yields no extractable text (image-only / scanned pages),
-    and OCR tooling is available, automatically re-run extraction against
-    an ocrmypdf-produced version that has a searchable text layer added
-    where the source lacked one.
+    If any page is an image without text and OCR tooling is available,
+    automatically re-run extraction against an ocrmypdf-produced version
+    that has a searchable text layer added to those pages. Pages that stay
+    unreadable are listed in ``ParsedBook.unread_pages``.
 
     Args:
         file_path: Path to the PDF file.
@@ -458,6 +516,8 @@ def parse_pdf(
             the active TTS language via ``ocr_path.tesseract_lang_for``.
         ocr_cache_dir: When given, OCR'd PDFs are persisted here keyed
             by source-content hash. When None, the OS temp dir is used.
+        ocr: False never runs OCR, which can take minutes. For estimates and
+            anything on the UI thread.
 
     Returns:
         ParsedBook with metadata and chapters.
@@ -479,18 +539,19 @@ def parse_pdf(
         raise ValueError(f"Cannot open PDF: {file_path}") from exc
 
     metadata = _extract_metadata(doc, file_path)
-    pages_text, empty_pages = _extract_pages(doc)
+    pages_text, unread = _extract_pages(doc)
     doc.close()
 
-    if empty_pages:
-        ocr_pdf = _run_ocr_fallback(file_path, ocr_language, ocr_cache_dir)
+    if ocr and (unread or not pages_text):
+        ocr_pdf = _run_ocr_fallback(
+            file_path, ocr_language, ocr_cache_dir, unread)
         if ocr_pdf is not None:
             with fitz.open(str(ocr_pdf)) as ocr_doc:
-                pages_text, _ = _extract_pages(ocr_doc)
+                pages_text, unread = _extract_pages(ocr_doc)
 
     chapters = _split_into_chapters(pages_text)
 
-    book = ParsedBook(metadata=metadata, chapters=chapters)
+    book = ParsedBook(metadata=metadata, chapters=chapters, unread_pages=unread)
     if book.total_chars == 0:
         raise EmptyPDFError(
             f"PDF contains no extractable text ({metadata.num_pages} pages). "

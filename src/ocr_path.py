@@ -5,7 +5,10 @@ Resolves Tesseract and Ghostscript paths for the OCR-fallback flow in
 pdf_parser.py.
 
 Frozen .exe builds bundle tesseract.exe, eng.traineddata, fin.traineddata,
-and gswin64c.exe next to ffmpeg.exe (see audiobookmaker.spec). Dev mode
+and gswin64c.exe in an ``ocr`` folder of their own (see audiobookmaker.spec).
+They must not share a folder with the rest of the app: pygame ships other
+versions of libpng, freetype and zlib under the same file names, and with
+those next to it tesseract.exe does not start at all. Dev mode
 expects them on PATH (user-installed). When unavailable, ``is_ocr_available()``
 returns False and the OCR fallback degrades gracefully — scanned PDFs still
 fail, but with the existing EmptyPDFError ("may be scanned — try OCR first")
@@ -34,7 +37,7 @@ def _candidate_dirs() -> list[str]:
     """
     dirs: list[str] = []
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        dirs.append(sys._MEIPASS)  # type: ignore[attr-defined]
+        dirs.append(os.path.join(sys._MEIPASS, "ocr"))  # type: ignore[attr-defined]
     dirs.append(str(Path(sys.executable).parent))
     repo_root = Path(__file__).resolve().parent.parent
     dirs.append(str(repo_root / "dist" / "ocr"))
@@ -124,22 +127,21 @@ def setup_ocr_path() -> None:
     """Prepend bundled OCR binaries to PATH and export TESSDATA_PREFIX.
 
     Idempotent. Safe to call when nothing is bundled — silently no-ops.
+    Call it before ``setup_ffmpeg_path`` so that the app's own folder comes
+    first and pygame never picks up Tesseract's DLLs.
     """
     tesseract = get_tesseract_exe()
     if tesseract is None:
         return
 
-    bin_dir = str(Path(tesseract).parent)
-    current_path = os.environ.get("PATH", "")
-    if bin_dir not in current_path:
-        os.environ["PATH"] = bin_dir + os.pathsep + current_path
+    for exe in (tesseract, get_ghostscript_exe()):
+        folder = str(Path(exe).parent) if exe else None
+        path = os.environ.get("PATH", "")
+        if folder and folder not in path.split(os.pathsep):
+            os.environ["PATH"] = folder + os.pathsep + path
 
-    gs = get_ghostscript_exe()
-    if gs is not None:
-        gs_dir = str(Path(gs).parent)
-        if gs_dir not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = gs_dir + os.pathsep + os.environ.get("PATH", "")
-
+    # The bundled program reads the bundled data, even when the user has set
+    # the variable for a Tesseract of their own.
     tessdata = get_tessdata_dir()
-    if tessdata is not None and not os.environ.get("TESSDATA_PREFIX"):
+    if tessdata is not None:
         os.environ["TESSDATA_PREFIX"] = tessdata

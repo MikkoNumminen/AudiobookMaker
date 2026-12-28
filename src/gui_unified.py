@@ -52,12 +52,20 @@ from src.gui_synth_mixin import SynthMixin
 from src.gui_update_mixin import UpdateMixin
 from src.ffmpeg_path import get_ffmpeg_dir, setup_ffmpeg_path
 from src.launcher_bridge import ChatterboxRunner, ProgressEvent
-from src.pdf_parser import parse_pdf, BookMetadata, Chapter, ParsedBook
+from src.ocr_path import tesseract_lang_for
+from src.pdf_parser import (
+    BookMetadata,
+    Chapter,
+    EmptyPDFError,
+    ParsedBook,
+    parse_pdf,
+)
 from src.epub_parser import parse_epub
 from src.synthesis_orchestrator import (
     InprocessRequest,
     chapters_output_dir,
     default_output_dir,
+    needs_ocr,
     next_available_numbered_path,
     parse_book,
     run_inprocess_synthesis,
@@ -332,6 +340,8 @@ _STRINGS = {
         "disk_space_msg": "Levytilaa ei riitä tulostekansiossa.\n\nVapaa: {free} MB\nTarvitaan: ~{need} MB\n\nVapauta tilaa tai valitse toinen tallennuspaikka.",
         "pdf_selected": "PDF valittu.",
         "chatterbox_venv_missing": "Chatterbox-moottoria ei ole asennettu. Asenna se ikkunan oikeasta yläkulmasta löytyvällä \"Asenna moottoreita…\" -painikkeella.",
+        "ocr_reading": "Luetaan skannattuja sivuja. Tämä voi kestää useita minuutteja.",
+        "ocr_failed": "Skannatusta PDF:stä ei saatu luettua tekstiä.",
         "epub_parse_failed": "EPUB-tiedoston lukeminen epäonnistui. Tiedosto voi olla vioittunut tai kopiosuojattu.",
         "output_missing": "Muunnos valmistui, mutta äänikirjaa ei löytynyt. Tiedostot ovat kansiossa {folder}.",
         "docx_parse_failed": "Word-tiedoston (.docx) lukeminen epäonnistui. Tiedosto voi olla vioittunut tai salasanasuojattu.",
@@ -495,6 +505,8 @@ _STRINGS = {
         "disk_space_msg": "Not enough disk space at the output path.\n\nFree: {free} MB\nNeeded: ~{need} MB\n\nFree some space or pick a different save location.",
         "pdf_selected": "PDF selected.",
         "chatterbox_venv_missing": "Chatterbox engine is not installed. Install it via the \"Install engines…\" button in the top-right corner of the main window.",
+        "ocr_reading": "Reading scanned pages. This can take several minutes.",
+        "ocr_failed": "Could not read any text from the scanned PDF.",
         "epub_parse_failed": "Could not read the EPUB file. It may be damaged or copy-protected.",
         "output_missing": "The conversion finished, but the audiobook was not found. Its files are in {folder}.",
         "docx_parse_failed": "Could not read the Word (.docx) file. It may be corrupted or password-protected.",
@@ -1747,24 +1759,6 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._auto_output_path()
         self._update_action_buttons_state()
 
-    def _get_input_text(self) -> str:
-        """Return the text to synthesize based on the active input tab."""
-        if self._input_mode == "pdf":
-            if not self._pdf_path:
-                raise ValueError(self._s("no_pdf"))
-            from src.ocr_path import tesseract_lang_for
-            book = parse_book(
-                self._pdf_path,
-                ocr_language=tesseract_lang_for(self._current_language()),
-            )
-            if not book.full_text.strip():
-                raise ValueError(self._s("pdf_no_text"))
-            return book.full_text
-        else:
-            if self._text_has_placeholder:
-                return ""
-            return self._text_widget.get("1.0", tk.END).strip()
-
     # ------------------------------------------------------------------
     # Engine change
     # ------------------------------------------------------------------
@@ -2051,7 +2045,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """
         def _worker() -> None:
             try:
-                book = parse_book(path)
+                book = parse_book(path, ocr=False)
                 chars = sum(len(ch.content) for ch in book.chapters)
             except Exception:
                 return  # Silent: strip stays in its previous state.
@@ -3192,11 +3186,6 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         suffix, so the user can A/B compare across engines without
         polluting their Documents folder.
         """
-        from src.sample_helpers import (
-            compute_sample_output_path,
-            extract_sample_text,
-        )
-
         if self._synth_running:
             return
 
@@ -3232,7 +3221,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # fast enough that blocking briefly is fine).
         if self._input_mode == "pdf":
             try:
-                source_text = parse_book(self._pdf_path).full_text
+                source_text = parse_book(self._pdf_path, ocr=False).full_text
+            except EmptyPDFError as exc:
+                if not needs_ocr(self._pdf_path):
+                    self._append_log_error(str(exc))
+                    messagebox.showerror(self._s("error"), str(exc))
+                    return
+                self._sample_after_ocr()
+                return
             except Exception as exc:
                 # Same as the Listen path: a thrown parse error is a real
                 # failure and must reach the exported error log.
@@ -3242,6 +3238,46 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 return
         else:
             source_text = self._text_widget.get("1.0", tk.END).strip()
+        self._start_sample(source_text)
+
+    def _sample_after_ocr(self) -> None:
+        """Make sample for a scanned PDF: read it off the UI thread first."""
+        path = self._pdf_path
+        lang = tesseract_lang_for(self._current_language())
+        self._sample_btn.configure(state="disabled")
+        self._convert_btn.configure(state="disabled")
+        self._append_log(self._s("ocr_reading"))
+        self._status_label_val.configure(text=self._s("ocr_reading"))
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["text"] = parse_book(path, ocr_language=lang).full_text
+            except Exception as exc:
+                logger.exception("Make sample: OCR failed")
+                result["error"] = str(exc)
+
+        def done() -> None:
+            self._sample_btn.configure(state="normal")
+            self._convert_btn.configure(state="normal")
+            self._status_label_val.configure(text="")
+            if self._synth_running or self._pdf_path != path:
+                return
+            if "error" in result:
+                self._append_log_error(result["error"])
+                messagebox.showerror(self._s("error"), result["error"])
+                return
+            self._start_sample(result["text"])
+
+        self._run_off_thread(work, done)
+
+    def _start_sample(self, source_text: str) -> None:
+        """Check the settings and make a sample of the start of the text."""
+        from src.sample_helpers import (
+            compute_sample_output_path,
+            extract_sample_text,
+        )
+
         sample_text = extract_sample_text(source_text)
         if not sample_text:
             messagebox.showerror(self._s("error"), self._s("no_text"))
@@ -3370,7 +3406,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             from src.system_checks import check_output_disk_space
             if self._input_mode == "pdf":
                 try:
-                    text_len = len(parse_book(self._pdf_path).full_text)
+                    text_len = len(
+                        parse_book(self._pdf_path, ocr=False).full_text)
                 except Exception:
                     text_len = 0
             else:

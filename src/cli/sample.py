@@ -184,8 +184,15 @@ def _run_sample_from_path(args: argparse.Namespace, *, input_path: str) -> int:
 
     # Read and extract the sample text from the input file.
     try:
+        from src.app_config import load as load_config
+        from src.cli._common import resolve_str
+        from src.ocr_path import tesseract_lang_for
         from src.synthesis_orchestrator import parse_book
-        book = parse_book(input_path)
+        language = resolve_str(
+            getattr(args, "language", None), "AUDIOBOOKMAKER_LANGUAGE",
+            load_config().language, "fi",
+        )
+        book = parse_book(input_path, ocr_language=tesseract_lang_for(language))
         full_text = book.full_text
     except Exception as exc:
         print(f"Error reading input file: {exc}", file=sys.stderr)

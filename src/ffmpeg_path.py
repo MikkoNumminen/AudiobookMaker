@@ -116,7 +116,7 @@ def setup_ffmpeg_path() -> None:
 
     # Update PATH for subprocess calls.
     current_path = os.environ.get('PATH', '')
-    if ffmpeg_dir not in current_path:
+    if ffmpeg_dir not in current_path.split(os.pathsep):
         os.environ['PATH'] = ffmpeg_dir + os.pathsep + current_path
 
     # Explicitly tell pydub where ffmpeg and ffprobe are.

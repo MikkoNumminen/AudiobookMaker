@@ -323,6 +323,18 @@ jobs:
         if: github.event_name == 'push'
         run: pyinstaller audiobookmaker.spec
 
+      # Runs the finished program once. A module missing from the bundle does
+      # not fail the build by itself: Piper and OCR were broken in every
+      # release for months without anything noticing (src/bundle_check.py).
+      - name: Check the built exe
+        if: github.event_name == 'push'
+        run: |
+          $p = Start-Process dist/AudiobookMaker/AudiobookMaker.exe -ArgumentList '--check-bundle', 'bundle_gui.txt' -PassThru -Wait
+          Get-Content bundle_gui.txt
+          if ($p.ExitCode -ne 0) { Write-Error "The built exe is missing something, see above."; exit 1 }
+        shell: pwsh
+        timeout-minutes: 10
+
       - name: Install Inno Setup
         if: github.event_name == 'push'
         run: choco install innosetup --yes --no-progress
@@ -378,6 +390,17 @@ jobs:
       - name: Build CLI exe with PyInstaller
         if: github.event_name == 'push'
         run: pyinstaller audiobookmaker_cli.spec
+
+      - name: Check the built CLI exe
+        if: github.event_name == 'push'
+        run: |
+          $exe = Get-ChildItem dist/audiobookmaker_cli/*.exe | Where-Object Name -like 'audiobookmaker*' | Select-Object -First 1
+          & $exe.FullName --check-bundle bundle_cli.txt
+          $code = $LASTEXITCODE
+          Get-Content bundle_cli.txt
+          if ($code -ne 0) { Write-Error "The built CLI exe is missing something, see above."; exit 1 }
+        shell: pwsh
+        timeout-minutes: 10
 
       - name: Package CLI zip
         if: github.event_name == 'push'

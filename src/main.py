@@ -28,6 +28,14 @@ def _close_splash() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["--check-bundle"] and len(sys.argv) == 3:
+        # The release build runs the finished exe this way (bundle_check.py).
+        _close_splash()
+        setup_ocr_path()
+        setup_ffmpeg_path()
+        from src import bundle_check
+        sys.exit(bundle_check.run(sys.argv[2]))
+
     # Install diagnostic logging FIRST so any failure from here on — including
     # the ffmpeg/OCR setup and the GUI import — lands in a file the user can
     # send us. Best-effort: install() never raises.
@@ -48,15 +56,15 @@ def main() -> None:
         _close_splash()
         sys.exit(0)
 
+    # Make bundled tesseract.exe + gswin64c.exe discoverable to ocrmypdf, and
+    # export TESSDATA_PREFIX. Safe to call when nothing is bundled — no-ops
+    # cleanly in that case (dev installs that haven't set up OCR locally just
+    # see is_ocr_available() return False later).
+    setup_ocr_path()
+
     # Must be called before any pydub import (e.g. tts_engine.py) so that
     # ffmpeg.exe is on PATH when pydub initialises its converter lookup.
     setup_ffmpeg_path()
-
-    # Same shape: make bundled tesseract.exe + gswin64c.exe discoverable
-    # to ocrmypdf, and export TESSDATA_PREFIX. Safe to call when nothing
-    # is bundled — no-ops cleanly in that case (dev installs that haven't
-    # set up OCR locally just see is_ocr_available() return False later).
-    setup_ocr_path()
 
     cfg = app_config.load()
     # The splash stays above other windows and would cover the question that

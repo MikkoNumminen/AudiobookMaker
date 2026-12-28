@@ -16,6 +16,7 @@ from src.synthesis_orchestrator import (
     ChatterboxBuildError,
     ChatterboxRequest,
     build_chatterbox_runner,
+    needs_ocr,
 )
 
 logger = logging.getLogger(__name__)
@@ -257,14 +258,78 @@ class SynthMixin(_Base):
         from src.synthesis_orchestrator import default_output_dir
         default_out_dir = default_output_dir()
 
-        try:
-            plan = build_chatterbox_runner(
-                request, runner_script, default_out_dir,
-            )
-        except ChatterboxBuildError as err:
-            self._fail(self._s(err.kind))
+        scanned = (text_override is None and request.input_mode == "pdf"
+                   and needs_ocr(request.pdf_path))
+        if not scanned:
+            try:
+                plan = build_chatterbox_runner(
+                    request, runner_script, default_out_dir,
+                )
+            except ChatterboxBuildError as err:
+                self._fail(self._s(err.kind))
+                return
+            self._launch_chatterbox(plan, runner_script)
             return
 
+        # Scanned pages are read first, on a thread: it can take minutes.
+        self._append_log(self._s("ocr_reading"))
+        self._status_label_val.configure(text=self._s("ocr_reading"))
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                result["plan"] = build_chatterbox_runner(
+                    request, runner_script, default_out_dir)
+            except ChatterboxBuildError as err:
+                logger.exception("could not read the scanned PDF")
+                result["error"] = self._s(err.kind)
+            except Exception as exc:
+                logger.exception("could not start the conversion")
+                result["error"] = str(exc)
+            if "abandoned" in result and "plan" in result:
+                result["plan"].cleanup()
+
+        def done() -> None:
+            plan = result.get("plan")
+            if plan is None:
+                self._fail(result["error"])
+            else:
+                self._launch_chatterbox(plan, runner_script)
+
+        def cancelled() -> None:
+            # The page being read cannot be interrupted. Let the thread end
+            # by itself; the pages it finishes are kept for the next time.
+            result["abandoned"] = True
+            if "plan" in result:
+                result["plan"].cleanup()
+            self._set_idle_state()
+            self._status_label_val.configure(text=self._s("cancelled"))
+
+        self._run_off_thread(work, done, cancelled)
+
+    def _run_off_thread(
+        self, work: Callable[[], None], done: Callable[[], None],
+        cancelled: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Run *work* on a thread, then *done* on the UI thread.
+
+        With *cancelled*, Cancel calls that at once instead of *done*.
+        """
+        thread = threading.Thread(target=work, daemon=True, name="ocr")
+        thread.start()
+
+        def poll() -> None:
+            if cancelled is not None and self._cancel_requested:
+                cancelled()
+            elif thread.is_alive():
+                self.after(self.POLL_INTERVAL_MS, poll)
+            else:
+                done()
+
+        self.after(self.POLL_INTERVAL_MS, poll)
+
+    def _launch_chatterbox(self, plan, runner_script) -> None:
+        """Start the runner of a finished *plan*. UI thread only."""
         self._chatterbox_runner = plan.runner
         # Chunks this run gives up on (runner "[skipped]" lines), repeated
         # under the success line when it finishes.
@@ -274,6 +339,8 @@ class SynthMixin(_Base):
         self._chatterbox_plan = plan
         self._append_log(f"Input: {plan.input_label}")
         self._append_log(f"Output: {plan.out_dir}")
+        for note in plan.notes:
+            self._append_log_warning(note)
         self._append_log("Engine: chatterbox_grandmom")
         # Diagnostic provenance: WHICH script file and WHICH venv python this
         # run uses. A stale runner script, or a second venv (repair fixes one

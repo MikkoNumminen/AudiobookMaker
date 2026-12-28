@@ -34,7 +34,15 @@ from src.launcher_bridge import (
     ProgressEvent,
     resolve_chatterbox_python,
 )
-from src.pdf_parser import BookMetadata, Chapter, ParsedBook, parse_pdf
+from src.ocr_path import is_ocr_available, tesseract_lang_for
+from src.pdf_parser import (
+    BookMetadata,
+    Chapter,
+    ParsedBook,
+    parse_pdf,
+    scanned_pages,
+    unread_pages_note,
+)
 from src.tts_base import get_engine
 
 
@@ -71,6 +79,7 @@ def parse_book(
     *,
     ocr_language: str = "",
     ocr_cache_dir: Path | None = None,
+    ocr: bool = True,
 ) -> ParsedBook:
     """Route a book-shaped file to the right parser by extension.
 
@@ -86,6 +95,8 @@ def parse_book(
     forwarded to ``parse_pdf`` for scanned-PDF fallback. Use
     ``src.ocr_path.tesseract_lang_for(cfg.language)`` to derive it from
     the TTS book language at the boundary. EPUB / TXT ignore it.
+    ``ocr=False`` skips OCR, which can take minutes: use it for estimates and
+    on the UI thread.
     """
     ext = Path(file_path).suffix.lower()
     if ext == ".pdf":
@@ -93,6 +104,7 @@ def parse_book(
             file_path,
             ocr_language=ocr_language,
             ocr_cache_dir=ocr_cache_dir,
+            ocr=ocr,
         )
     if ext == ".epub":
         return parse_epub(file_path)
@@ -121,6 +133,7 @@ def parse_book(
         file_path,
         ocr_language=ocr_language,
         ocr_cache_dir=ocr_cache_dir,
+        ocr=ocr,
     )
 
 
@@ -310,8 +323,14 @@ def run_inprocess_synthesis(
         if request.input_mode == "pdf":
             if request.pdf_path is None:
                 raise ValueError("pdf input_mode requires pdf_path.")
-            book = parse_book(request.pdf_path)
+            book = parse_book(
+                request.pdf_path,
+                ocr_language=tesseract_lang_for(request.language),
+            )
             text = book.full_text
+            if book.unread_pages:
+                on_event(ProgressEvent(
+                    kind="log", raw_line=unread_pages_note(book.unread_pages)))
         else:
             book = None
             text = request.input_text or ""
@@ -497,6 +516,7 @@ class ChatterboxBuildError(Exception):
       - ``chatterbox_venv_missing``: chatterbox venv or runner script not found
       - ``docx_parse_failed`` / ``epub_parse_failed``: the input could not be
         parsed to text
+      - ``ocr_failed``: OCR found no text in a scanned PDF
     """
 
     def __init__(self, kind: str) -> None:
@@ -524,6 +544,7 @@ class ChatterboxPlan:
     out_dir: Path
     input_label: str
     cleanup_files: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # log lines for the user
 
     def cleanup(self) -> None:
         """Delete every path in :attr:`cleanup_files`, swallowing errors.
@@ -598,6 +619,20 @@ def stable_text_name(source_path: str, text: str) -> str:
     return f"{stem}_{digest}.txt"
 
 
+def needs_ocr(path: Optional[str]) -> bool:
+    """True for a PDF with scanned pages that this app is able to read.
+
+    :func:`build_chatterbox_runner` then runs OCR, which can take minutes, so
+    a GUI must call it on a worker thread.
+    """
+    return bool(
+        path
+        and Path(path).suffix.lower() == ".pdf"
+        and is_ocr_available()
+        and scanned_pages(path)
+    )
+
+
 def build_chatterbox_runner(
     request: ChatterboxRequest,
     runner_script: Path,
@@ -629,6 +664,7 @@ def build_chatterbox_runner(
     # is the caller's responsibility to clean up via
     # :meth:`ChatterboxPlan.cleanup`.
     tmp_files: list[str] = []
+    notes: list[str] = []
 
     try:
         if request.text_override is not None:
@@ -684,6 +720,22 @@ def build_chatterbox_runner(
                         stable_text_name(request.pdf_path, text), text)
                     tmp_files.append(text_path)
                     parsed_source = request.pdf_path
+            elif needs_ocr(request.pdf_path):
+                # The engine's own Python has no OCR. Read the scans here.
+                try:
+                    book = parse_book(
+                        request.pdf_path,
+                        ocr_language=tesseract_lang_for(request.language))
+                except Exception as exc:
+                    raise ChatterboxBuildError("ocr_failed") from exc
+                if book.unread_pages:
+                    notes.append(unread_pages_note(book.unread_pages))
+                text_path = _write_run_text(
+                    stable_text_name(request.pdf_path, book.full_text),
+                    book.full_text,
+                )
+                tmp_files.append(text_path)
+                parsed_source = request.pdf_path
             else:
                 pdf_path = request.pdf_path
         else:
@@ -747,4 +799,5 @@ def build_chatterbox_runner(
         out_dir=out_dir,
         input_label=input_label,
         cleanup_files=list(tmp_files),
+        notes=notes,
     )
