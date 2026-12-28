@@ -212,9 +212,9 @@ class ChatterboxLineParser:
         r"^\[chapter (\d+)/(\d+)\] idx=(\d+) title=(.+?) chunks=(\d+)"
     )
     _CHAPTER_WROTE_RE = re.compile(
-        r"^\[chapter (\d+)/(\d+)\] wrote (\S+\.mp3) \(([\d.]+)s\)"
+        r"^\[chapter (\d+)/(\d+)\] wrote (.+\.mp3) \((-?[\d.]+)s\)"
     )
-    _FULL_WROTE_RE = re.compile(r"^\[full\] wrote (\S+\.mp3) \(([\d.]+)s\)")
+    _FULL_WROTE_RE = re.compile(r"^\[full\] wrote (.+\.mp3) \((-?[\d.]+)s\)")
     _DONE_RE = re.compile(r"^\[done\] (\d+)/(\d+) chunks")
     _ERROR_RE = re.compile(r"^\[error\]")
     # One chunk could not be synthesized and stands in as silence; the run

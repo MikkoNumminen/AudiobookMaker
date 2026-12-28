@@ -227,7 +227,10 @@ or Windows Update could otherwise send you back to zero.
 What the flags mean:
 
 - **`--epub` / `--pdf` / `--text-file`** — the input. Swap based on
-  format; the script has a dedicated parser for each.
+  format; the script has a dedicated parser for each. `--epub` needs two
+  extra libraries in the engine environment:
+  `.venv-chatterbox\Scripts\python.exe -m pip install ebooklib==0.20 beautifulsoup4==4.14.3`.
+  The app itself does not need them there, because it extracts the text first.
 - **`--out`** — where the final MP3 lands.
 - **`--language fi` or `en`** — which model pipeline to use (see
   next section).

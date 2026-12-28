@@ -43,6 +43,29 @@ from src.tts_base import get_engine
 # ---------------------------------------------------------------------------
 
 
+def read_text_file(path: str | Path) -> str:
+    """Text of a .txt file, whatever encoding Windows saved it in.
+
+    UTF-8 and UTF-16 with a byte order mark, UTF-8 without one, and otherwise
+    Windows ANSI. Reading an ANSI file as UTF-8 lost every "ä" and "ö".
+    """
+    data = Path(path).read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def _is_plain_utf8(path: str | Path) -> bool:
+    data = Path(path).read_bytes()
+    try:
+        return not data.decode("utf-8").startswith("\ufeff")
+    except UnicodeDecodeError:
+        return False
+
+
 def parse_book(
     file_path: str,
     *,
@@ -76,7 +99,7 @@ def parse_book(
     if ext == ".docx":
         return parse_docx(file_path)
     if ext == ".txt":
-        text = Path(file_path).read_text(encoding="utf-8", errors="replace")
+        text = read_text_file(file_path)
         meta = BookMetadata(
             title=Path(file_path).stem.replace("_", " ").title(),
             author="",
@@ -472,7 +495,8 @@ class ChatterboxBuildError(Exception):
       - ``no_pdf``: input_mode=="pdf" but pdf_path is missing
       - ``no_text``: input_mode=="text" but the text is empty/blank
       - ``chatterbox_venv_missing``: chatterbox venv or runner script not found
-      - ``docx_parse_failed``: a .docx input could not be parsed to text
+      - ``docx_parse_failed`` / ``epub_parse_failed``: the input could not be
+        parsed to text
     """
 
     def __init__(self, kind: str) -> None:
@@ -587,16 +611,15 @@ def build_chatterbox_runner(
 
     Ordering of the input branches matches the pre-extraction GUI code:
     a ``text_override`` always wins (sample flow), otherwise ``input_mode``
-    decides which CLI flag the runner gets (``--pdf`` / ``--epub`` /
-    ``--text-file``). A ``.docx`` is parsed here and handed over as
-    ``--text-file`` rather than via a ``--docx`` flag — a separately-updated
-    runner can lag the GUI and reject newer flags, but every runner version
-    understands ``--text-file``.
+    decides which CLI flag the runner gets (``--pdf`` / ``--text-file``). A
+    ``.docx`` or ``.epub`` is parsed here and handed over as ``--text-file``:
+    a separately-updated runner can lag the GUI and reject newer flags, and
+    its Python lacks the EPUB libraries, but every runner version understands
+    ``--text-file``.
     """
     pdf_path: Optional[str] = None
     text_path: Optional[str] = None
-    epub_path: Optional[str] = None
-    docx_source: Optional[str] = None  # original .docx path, for the log label
+    parsed_source: Optional[str] = None  # the user's file, for the log label
 
     # Every tempfile we materialise below gets tracked here so the
     # except-branch can remove them if a later validation step (e.g.
@@ -627,10 +650,8 @@ def build_chatterbox_runner(
             if not request.pdf_path:
                 raise ChatterboxBuildError("no_pdf")
             ext = Path(request.pdf_path).suffix.lower()
-            if ext == ".epub":
-                epub_path = request.pdf_path
-            elif ext == ".docx":
-                # Parse the .docx HERE and feed the runner plain text via
+            if ext in (".docx", ".epub"):
+                # Parse the file HERE and feed the runner plain text via
                 # --text-file, instead of a --docx flag the runner may not
                 # understand. The Chatterbox runner ships as a separately
                 # updated data file next to the app, so an installed runner
@@ -638,22 +659,31 @@ def build_chatterbox_runner(
                 # (field-observed on 3.20.0: "unrecognized arguments:
                 # --docx"). --text-file is understood by every runner
                 # version, and the GUI always carries the current parser.
+                # An .epub goes the same way because the engine's own Python
+                # has no EPUB library: every --epub run failed at once.
                 # Chatterbox renders a single MP3 regardless of chapter
                 # structure, so flattening to text costs nothing on this
                 # path — the in-process engines still get full chapters via
                 # parse_book.
                 try:
-                    book = parse_docx(request.pdf_path)
+                    book = parse_book(request.pdf_path)
                 except Exception as exc:
-                    raise ChatterboxBuildError("docx_parse_failed") from exc
+                    raise ChatterboxBuildError(f"{ext[1:]}_parse_failed") from exc
                 text_path = _write_run_text(
                     stable_text_name(request.pdf_path, book.full_text),
                     book.full_text,
                 )
                 tmp_files.append(text_path)
-                docx_source = request.pdf_path
+                parsed_source = request.pdf_path
             elif ext == ".txt":
                 text_path = request.pdf_path
+                if not _is_plain_utf8(text_path):
+                    # An installed runner may only know UTF-8 without a BOM.
+                    text = read_text_file(text_path)
+                    text_path = _write_run_text(
+                        stable_text_name(request.pdf_path, text), text)
+                    tmp_files.append(text_path)
+                    parsed_source = request.pdf_path
             else:
                 pdf_path = request.pdf_path
         else:
@@ -699,7 +729,6 @@ def build_chatterbox_runner(
             script_path=str(runner_script),
             pdf_path=pdf_path,
             text_path=text_path,
-            epub_path=epub_path,
             out_dir=str(out_dir),
             extra_args=extra_args,
             language=request.language,
@@ -712,7 +741,7 @@ def build_chatterbox_runner(
             _remove_temp_file(path)
         raise
 
-    input_label = pdf_path or epub_path or docx_source or text_path or "text"
+    input_label = pdf_path or parsed_source or text_path or "text"
     return ChatterboxPlan(
         runner=runner,
         out_dir=out_dir,

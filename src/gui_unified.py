@@ -332,6 +332,8 @@ _STRINGS = {
         "disk_space_msg": "Levytilaa ei riitä tulostekansiossa.\n\nVapaa: {free} MB\nTarvitaan: ~{need} MB\n\nVapauta tilaa tai valitse toinen tallennuspaikka.",
         "pdf_selected": "PDF valittu.",
         "chatterbox_venv_missing": "Chatterbox-moottoria ei ole asennettu. Asenna se ikkunan oikeasta yläkulmasta löytyvällä \"Asenna moottoreita…\" -painikkeella.",
+        "epub_parse_failed": "EPUB-tiedoston lukeminen epäonnistui. Tiedosto voi olla vioittunut tai kopiosuojattu.",
+        "output_missing": "Muunnos valmistui, mutta äänikirjaa ei löytynyt. Tiedostot ovat kansiossa {folder}.",
         "docx_parse_failed": "Word-tiedoston (.docx) lukeminen epäonnistui. Tiedosto voi olla vioittunut tai salasanasuojattu.",
         "engine_repair_title": "Moottori vaatii korjauksen",
         "engine_repair_prompt": "Chatterbox-moottoria ei voitu ladata — sen ympäristön versiot ovat todennäköisesti yhteensopimattomat. Avataanko \"Asenna moottoreita…\" ja korjataan se nyt?",
@@ -493,6 +495,8 @@ _STRINGS = {
         "disk_space_msg": "Not enough disk space at the output path.\n\nFree: {free} MB\nNeeded: ~{need} MB\n\nFree some space or pick a different save location.",
         "pdf_selected": "PDF selected.",
         "chatterbox_venv_missing": "Chatterbox engine is not installed. Install it via the \"Install engines…\" button in the top-right corner of the main window.",
+        "epub_parse_failed": "Could not read the EPUB file. It may be damaged or copy-protected.",
+        "output_missing": "The conversion finished, but the audiobook was not found. Its files are in {folder}.",
         "docx_parse_failed": "Could not read the Word (.docx) file. It may be corrupted or password-protected.",
         "engine_repair_title": "Engine needs repair",
         "engine_repair_prompt": "The Chatterbox engine could not load — its environment likely has incompatible package versions. Open \"Install engines…\" and repair it now?",
@@ -3624,6 +3628,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 # If this was Chatterbox, move its output to where the user
                 # asked for it. Chatterbox doesn't honor a --output-file path.
                 self._finalize_chatterbox_output_if_needed()
+                wanted = (self._sample_output_path if self._is_sample_run
+                          else self._output_path)
+                if (self._chatterbox_runner is not None and wanted
+                        and not Path(wanted).exists()):
+                    # Never "Saved" for a file that is not there.
+                    self._fail(self._s("output_missing").format(
+                        folder=self._chatterbox_runner.out_dir))
+                    return
                 if self._is_sample_run:
                     # Sample run: announce the sample path but do NOT
                     # mutate self._output_path — the user's planned full
@@ -3781,7 +3793,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._append_log(f"Saved: {dst_path}")
             self._chatterbox_last_mp3 = ""
         except OSError as exc:
-            self._append_log(f"Could not move output to {dst_path}: {exc}")
+            self._append_log_warning(f"Could not move output to {dst_path}: {exc}")
+            # The audiobook is finished; say where it really is.
+            if self._is_sample_run:
+                self._sample_output_path = str(src_path)
+            else:
+                self._output_path = str(src_path)
             return
 
         # Do not delete the nested Chatterbox folder after a sample run.

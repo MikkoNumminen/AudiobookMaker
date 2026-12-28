@@ -610,6 +610,14 @@ def _run_chatterbox(
         messages = {
             "no_pdf": "No input file provided.",
             "no_text": "No text to synthesize.",
+            "docx_parse_failed": (
+                "Could not read the Word (.docx) file. It may be corrupted "
+                "or password-protected."
+            ),
+            "epub_parse_failed": (
+                "Could not read the EPUB file. It may be damaged or "
+                "copy-protected."
+            ),
             "chatterbox_venv_missing": (
                 "Chatterbox virtual environment not found. "
                 "Install it via the GUI's Engine settings, or set "

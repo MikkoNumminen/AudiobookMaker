@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from src.launcher_bridge import ProgressEvent
+from src.pdf_parser import BookMetadata, Chapter, ParsedBook
 from src.synthesis_orchestrator import (
     chapters_output_dir,
     ChatterboxBuildError,
@@ -643,19 +644,65 @@ def test_build_chatterbox_pdf_extension_routes_to_pdf_flag(
     assert plan.runner.epub_path is None
 
 
-def test_build_chatterbox_epub_extension_routes_to_epub_flag(
+def _book(*texts: str):
+    return ParsedBook(
+        metadata=BookMetadata(title="Story", author="", subject="",
+                              num_pages=1, file_path="story.epub"),
+        chapters=[Chapter(title=f"Chapter {i}", content=t, page_start=1,
+                          page_end=1, index=i) for i, t in enumerate(texts)],
+    )
+
+
+def test_build_chatterbox_epub_extracts_to_text_file(
+    fake_chatterbox_env, tmp_path: Path, monkeypatch
+):
+    # The engine's own Python has no EPUB library, so --epub always failed.
+    runner_script, default_out = fake_chatterbox_env
+    path = tmp_path / "story.epub"
+    path.write_bytes(b"")
+    monkeypatch.setattr("src.synthesis_orchestrator.parse_epub",
+                        lambda p: _book("First chapter.", "Second chapter."))
+
+    plan = build_chatterbox_runner(
+        ChatterboxRequest(input_mode="pdf", pdf_path=str(path)),
+        runner_script, default_out)
+
+    assert plan.runner.epub_path is None and plan.runner.pdf_path is None
+    assert Path(plan.runner.text_path).read_text(encoding="utf-8") == (
+        "First chapter.\n\nSecond chapter.")
+    assert plan.runner.text_path in plan.cleanup_files
+    assert plan.input_label == str(path)
+
+
+def test_build_chatterbox_unreadable_epub_names_the_problem(
     fake_chatterbox_env, tmp_path: Path
 ):
     runner_script, default_out = fake_chatterbox_env
-    book = tmp_path / "story.epub"
-    book.write_bytes(b"")
-    req = ChatterboxRequest(input_mode="pdf", pdf_path=str(book))
+    path = tmp_path / "story.epub"
+    path.write_bytes(b"not a zip")
+    with pytest.raises(ChatterboxBuildError) as exc_info:
+        build_chatterbox_runner(
+            ChatterboxRequest(input_mode="pdf", pdf_path=str(path)),
+            runner_script, default_out)
+    assert exc_info.value.kind == "epub_parse_failed"
 
-    plan = build_chatterbox_runner(req, runner_script, default_out)
 
-    assert plan.runner.epub_path == str(book)
-    assert plan.runner.pdf_path is None
-    assert plan.runner.text_path is None
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252", "utf-16"])
+def test_text_files_keep_their_letters(
+    fake_chatterbox_env, tmp_path: Path, encoding
+):
+    text = "\u00c4iti sy\u00f6 y\u00f6ll\u00e4."
+    path = tmp_path / "story.txt"
+    path.write_bytes(text.encode(encoding))
+    assert parse_book(str(path)).full_text == text
+
+    runner_script, default_out = fake_chatterbox_env
+    plan = build_chatterbox_runner(
+        ChatterboxRequest(input_mode="pdf", pdf_path=str(path)),
+        runner_script, default_out)
+    # What the runner gets is plain UTF-8, which every runner can read.
+    assert Path(plan.runner.text_path).read_bytes() == text.encode("utf-8")
+    assert (plan.runner.text_path == str(path)) == (encoding == "utf-8")
 
 
 def test_build_chatterbox_docx_extracts_to_text_file(

@@ -97,6 +97,7 @@ class SynthMixin(_Base):
         # The run now starting has recorded no job yet. Keeping the last one
         # would let a sample's end delete a failed book's Continue.
         self._job_state = None
+        self._chatterbox_last_mp3 = ""
         # Hosts that render a "done in Xs" strip read this attribute
         # from _update_done_strip; hosts that don't simply ignore it.
         # Setting unconditionally keeps the two run-state paths unified.

@@ -162,7 +162,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-13.7"
+RUNNER_BUILD = "2026-12-28.1"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -309,9 +309,8 @@ MAX_CONSECUTIVE_CHUNK_FAILURES = 3
 LOWPASS_HZ = 7000
 TARGET_DBFS = -20.0
 
-# Chapter skip heuristics.
-MIN_CHAPTER_CHARS = 3000
-MAX_DOT_RATIO = 0.05
+# A section is left out only when it is a table of contents or text a PDF
+# broke into single letters. Never for being short: a prologue is short.
 MAX_SINGLE_LETTER_RATIO = 0.2
 
 # Inter-chapter gap in the full-book concat.
@@ -544,39 +543,31 @@ def _safe_title(title: str) -> str:
     return cleaned[:80] or "chapter"
 
 
-def _trim_to_sentence_start(content: str) -> str:
-    """Slice content so it starts at a fresh sentence boundary.
-
-    Mirrors dev_chatterbox_fi._trim_to_sentence_start: if the first char
-    is already a capital/opening quote, return as-is; otherwise find the
-    first ``[.!?...]\\s+[A-ZAAOAOU]`` boundary and slice from there.
-    """
-    import re
-    if not content:
-        return content
-    if content[0].isupper() or content[0] in "\"'(\u00ab":
-        return content
-    m = re.search(r"[.!?\u2026]\s+([A-Z\u00c5\u00c4\u00d6])", content)
-    if m:
-        return content[m.start(1):]
-    return content
-
-
-def _chapter_is_prose(content: str) -> bool:
-    """Apply the dev-script skip heuristics."""
-    content = content.strip()
-    if len(content) < MIN_CHAPTER_CHARS:
-        return False
-    dot_ratio = content.count(".") / len(content)
-    if dot_ratio > MAX_DOT_RATIO:
-        return False
+def _skip_reason(content: str) -> str | None:
+    """Why a section of a PDF should not be read aloud, or None to read it."""
+    if not any(c.isalnum() for c in content):
+        return "no text"
+    lines = [line for line in content.splitlines() if line.strip()]
+    leaders = sum(1 for line in lines if re.search(r"\.{4,}|(?:\. ){3,}", line))
+    if leaders > len(lines) / 2:
+        return "table of contents"
     words = content[:500].split()
-    if not words:
-        return False
     single = sum(1 for w in words if len(w) == 1 and w.isalpha())
-    if single / len(words) > MAX_SINGLE_LETTER_RATIO:
-        return False
-    return True
+    # A handful of words says nothing: "A B C" can be a heading.
+    if len(words) >= 40 and single / len(words) > MAX_SINGLE_LETTER_RATIO:
+        return "text broken into single letters"
+    return None
+
+
+def _read_text_file(path: Path) -> str:
+    """Text of a .txt file: UTF-8 or UTF-16 with a BOM, UTF-8, else ANSI."""
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
 
 
 def _select_chapters(book, only: set[int] | None):
@@ -586,9 +577,12 @@ def _select_chapters(book, only: set[int] | None):
     """
     selected = []
     for ch in book.chapters:
-        if not _chapter_is_prose(ch.content):
-            continue
         if only is not None and ch.index not in only:
+            continue
+        reason = _skip_reason(ch.content)
+        if reason:
+            print(f"[warn] left out section {ch.title!r} "
+                  f"({len(ch.content)} characters): {reason}", flush=True)
             continue
         selected.append(ch)
     return list(enumerate(selected, start=1))
@@ -612,7 +606,7 @@ def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
         split_into_blocks,
     )
     from src.tts_normalizer import normalize_text
-    raw = _trim_to_sentence_start(chapter.content.strip())
+    raw = chapter.content.strip()
 
     # Headings are classified on the RAW text, then chunked on the normalized
     # text. The classification cannot be done after normalization: its
@@ -683,7 +677,7 @@ def _dry_run(args) -> int:
             print(f"[dry-run] text file not found: {text_path}", flush=True)
             return 2
         print(f"[dry-run] reading {text_path.name}", flush=True)
-        content = text_path.read_text(encoding="utf-8")
+        content = _read_text_file(text_path)
         chapter = SimpleNamespace(
             index=0, title="Text", content=content, page_start=0, page_end=0,
         )
@@ -698,9 +692,12 @@ def _dry_run(args) -> int:
     only = None
     if args.chapters:
         only = {int(x) for x in args.chapters.split(",") if x.strip()}
-    selected = _select_chapters(book, only)
+    if args.text_file:
+        selected = list(enumerate(book.chapters, start=1))
+    else:
+        selected = _select_chapters(book, only)
     if not selected:
-        print("[dry-run] no chapters passed the skip heuristics", flush=True)
+        print("[dry-run] nothing to read aloud in this document", flush=True)
         return 1
 
     total_chars = 0
@@ -2283,6 +2280,7 @@ def _concat_to_full(paths, out_path, gap_after_ms):
     from pydub import AudioSegment
 
     from src.ffmpeg_path import get_ffmpeg_exe, setup_ffmpeg_path
+    from src.tts_audio import _concat_escape
 
     present = [(p, gap_after_ms[i]) for i, p in enumerate(paths) if p.exists()]
     for p in paths:
@@ -2309,9 +2307,9 @@ def _concat_to_full(paths, out_path, gap_after_ms):
         listing = staging / "concat.txt"
         lines = []
         for i, (p, gap_ms) in enumerate(present):
-            lines.append(f"file '{p.as_posix()}'")
+            lines.append(f"file '{_concat_escape(p)}'")
             if gap_ms and i < len(present) - 1:
-                lines.append(f"file '{gap_path.as_posix()}'")
+                lines.append(f"file '{_concat_escape(gap_path)}'")
         listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         # Re-encode rather than -c copy: the inputs came from separate encoder
@@ -2497,8 +2495,9 @@ def _discard_orphaned_chunks(chunks_dir: Path, live_keys) -> int:
     plan-fingerprint wipe at least reclaimed that space; without a sweep here
     the directory grows without bound across edits.
 
-    Only runs when the plan is known to be complete, so a resumed run cannot
-    delete chunks it is about to need.
+    Runs only after a whole document has been converted. Any earlier, and
+    starting the same document with another voice, by mistake or to compare,
+    would throw away hours of finished work in the first one.
     """
     live = {f"chunk_{key}.wav" for key in live_keys}
     removed = 0
@@ -3040,7 +3039,7 @@ def _run() -> int:
             print(f"[error] text file not found: {text_path}", flush=True)
             return 2
         from types import SimpleNamespace
-        content = text_path.read_text(encoding="utf-8")
+        content = _read_text_file(text_path)
         chapter = SimpleNamespace(
             index=0, title="Text", content=content,
             page_start=0, page_end=0,
@@ -3053,7 +3052,15 @@ def _run() -> int:
         source_path = text_path
         print(f"[setup] text file: {text_path.name} ({len(content)} chars)", flush=True)
     elif args.epub:
-        from src.epub_parser import parse_epub
+        try:
+            from src.epub_parser import parse_epub
+        except ImportError as exc:
+            # The app extracts an EPUB's text itself; only --epub by hand
+            # needs the libraries here.
+            print(f"[error] reading an EPUB here needs ebooklib and "
+                  f"beautifulsoup4 in this Python environment ({exc})",
+                  flush=True)
+            return 2
         epub_path = Path(args.epub).expanduser().resolve()
         if not epub_path.is_file():
             print(f"[error] EPUB not found: {epub_path}", flush=True)
@@ -3091,13 +3098,6 @@ def _run() -> int:
     # visible. See _append_chunk_stats.
     chunk_stats_path = out_root / ".chunk_stats.jsonl"
 
-    if not args.resume and chunks_dir.exists():
-        print(f"[setup] --no-resume: wiping {chunks_dir}", flush=True)
-        for p in chunks_dir.glob("*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
     out_root.mkdir(parents=True, exist_ok=True)
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3112,7 +3112,7 @@ def _run() -> int:
     else:
         selected = _select_chapters(book, only)
     if not selected:
-        print("[error] no chapters passed skip heuristics; nothing to do",
+        print("[error] nothing to read aloud in this document",
               flush=True)
         return 1
     print(f"[setup] {len(selected)} chapters selected", flush=True)
@@ -3146,18 +3146,21 @@ def _run() -> int:
         total_chunks += len(chunks)
     print(f"[setup] total chunks to synthesize: {total_chunks}", flush=True)
 
-    # One-time cleanup: chunks named by the old index scheme cannot be
-    # matched to content keys, because their filenames record a position
-    # and the plan that produced those positions was never stored.
-    orphans = _discard_orphaned_chunks(
-        chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
-    )
-    if orphans:
-        print(
-            f"[setup] removed {orphans} cached chunk(s) no longer referenced "
-            f"by this text",
-            flush=True,
-        )
+    # One heavy ML process per machine. Taken before the Ctrl-C handler is
+    # installed so a Ctrl-C while waiting simply ends the run, and before
+    # anything in the output folder changes: the run we wait for may be using
+    # the same folder.
+    global _GPU_TURN
+    _GPU_TURN = _wait_for_gpu_turn()
+
+    if not args.resume:
+        print(f"[setup] --no-resume: wiping {chunks_dir}", flush=True)
+        for p in chunks_dir.glob("*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
     # Chunks that failed last time were cached as silence so that run could
     # finish. Drop those files so this run tries them again. Before adoption,
     # so a chunk adopted below is never deleted again here.
@@ -3188,11 +3191,6 @@ def _run() -> int:
 
     device = _resolve_device(args.device)
     print(f"[setup] device={device}", flush=True)
-
-    # One heavy ML process per machine. Taken before the Ctrl-C handler is
-    # installed so a Ctrl-C while waiting simply ends the run.
-    global _GPU_TURN
-    _GPU_TURN = _wait_for_gpu_turn()
 
     # Ctrl-C handling: finish the current chunk, then exit cleanly.
     stop_flag = {"stop": False}
@@ -3710,6 +3708,13 @@ def _run() -> int:
         for c_pos, c_num, c_text, _key in skipped:
             print(f"[warn]   chapter {c_pos} chunk {c_num}: {c_text[:80]!r}",
                   flush=True)
+    if only is None and not args.chunks_per_chapter:
+        removed = _discard_orphaned_chunks(
+            chunks_dir, {k for _p, _c, _t, _h, ks in plan for k in ks}
+        )
+        if removed:
+            print(f"[full] removed {removed} cached chunk(s) of earlier "
+                  f"versions of this audiobook", flush=True)
     print(f"[done] {total_done}/{total_chunks} chunks, "
           f"{_format_hms(time.time() - wall_start)} wall-clock", flush=True)
     return 0

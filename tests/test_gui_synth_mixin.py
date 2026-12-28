@@ -260,7 +260,7 @@ class TestStartChatterboxSubprocess:
         # The runner must be started and a relay thread spawned.
         assert captured["text_path"] == fake_tmp.name
         assert captured["pdf_path"] is None
-        assert captured["epub_path"] is None
+        assert captured.get("epub_path") is None
         mock_thread.assert_called_once()
 
     def test_chunk_chars_custom_value_appends_cli_flag(self, app, tmp_path):
