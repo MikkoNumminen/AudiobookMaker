@@ -839,6 +839,9 @@ def build_chatterbox_runner(
             out_dir=str(out_dir),
             extra_args=extra_args,
             language=request.language,
+            # Versions up to 3.24 put every book here, whatever Save to said.
+            # The runner looks there for parts that are finished already.
+            extra_env={"ABM_EARLIER_OUTPUT_DIR": str(default_out_dir)},
         )
     except BaseException:
         # Any failure along the build path (ChatterboxBuildError, OSError

@@ -85,16 +85,18 @@ def test_resume_picks_up_chunks_finished_under_an_old_random_name(runner, capsys
     assert _chunk_files(old) == finished_before
 
 
-def test_only_old_random_name_folders_are_searched(runner, capsys):
-    # A neighbouring stable-name run of the same text is its own folder and
-    # must not be raided (it is reused only under its own name).
-    assert runner(_Engine(), name="other_ffffffffffff.txt") == 0
+def test_any_other_folder_with_the_same_chunks_is_used(runner, capsys):
+    # The folder of a Word file is named after its text too, so an update that
+    # reads it better gives the same book another folder.
+    assert runner(_Engine(), name="report_ffffffffffff.txt") == 0
+    before = _chunk_files(runner.out / "report_ffffffffffff")
     capsys.readouterr()
 
     fresh = _Engine()
     assert runner(fresh, name="report_0a1b2c3d4e5f.txt") == 0
-    assert len(fresh.calls) == 4
-    assert "reused" not in capsys.readouterr().out
+    assert fresh.calls == []
+    assert "reused 4 finished chunk(s)" in capsys.readouterr().out
+    assert _chunk_files(runner.out / "report_ffffffffffff") == before
 
 
 def test_adopted_chunk_texts_match_the_new_plan(runner, capsys):
@@ -104,7 +106,6 @@ def test_adopted_chunk_texts_match_the_new_plan(runner, capsys):
         runner(_DiesAfter(3), name="tmpzzzz9999.txt")
     assert runner(_Engine(), name="report_0a1b2c3d4e5f.txt") == 0
     assert runner.assembled[-1] == ["A.", FIRST, "B.", SECOND]
-    assert gca._TEMP_RUN_DIR_RE.match("tmpzzzz9999")
 
 
 def test_rewriting_an_adopted_chunk_leaves_the_old_folder_alone(runner, capsys):

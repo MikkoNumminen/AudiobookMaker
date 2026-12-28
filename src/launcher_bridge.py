@@ -513,7 +513,9 @@ class ChatterboxRunner:
         out_dir: str = "",
         extra_args: Optional[list[str]] = None,
         language: str = "fi",
+        extra_env: Optional[dict[str, str]] = None,
     ) -> None:
+        self.extra_env = extra_env or {}
         self.python_exe = python_exe
         self.script_path = script_path
         self.pdf_path = pdf_path
@@ -566,6 +568,7 @@ class ChatterboxRunner:
         env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         env["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
         env["TQDM_DISABLE"] = "1"
+        env.update(self.extra_env)
 
         creationflags = 0
         if sys.platform == "win32":

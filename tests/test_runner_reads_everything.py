@@ -95,6 +95,7 @@ def test_nothing_is_deleted_while_waiting_for_the_gpu(runner, monkeypatch):
 
 
 def test_a_finished_run_clears_old_chunks_but_a_partial_one_does_not(runner):
+    assert runner(_Engine(), extra=("--chunks-per-chapter", "1")) == 0
     other = _other_chunk(runner)
     assert runner(_Engine(), extra=("--chunks-per-chapter", "1")) == 0
     assert other.exists()

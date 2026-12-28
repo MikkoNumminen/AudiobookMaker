@@ -272,7 +272,7 @@ Status values: `open`, `fixed`, `dropped`.
   folder, and nothing ever removed them. A user who converts long
   documents can have many full-book chunk caches there. The runner now
   hard-links (or copies) any chunk it needs out of those folders
-  (`_adopt_chunks_from_temp_named_runs`) but never deletes them, because
+  (`_adopt_chunks_from_other_runs`) but never deletes them, because
   they may also hold the only copy of finished chapter MP3s.
 - **Fix idea:** an explicit, user-confirmed "remove old conversion caches"
   action, or deleting a `tmp*` folder only once every chunk in it has been
