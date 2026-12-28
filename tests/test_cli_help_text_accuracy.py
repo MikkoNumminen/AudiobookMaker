@@ -179,10 +179,10 @@ class TestJsonHelpDescribesActualShape:
             f"update check --json help should mention version fields; got: {h!r}"
         )
 
-    def test_update_apply_mentions_progress_and_result(self):
+    def test_update_apply_mentions_result_fields(self):
         h = _get_help_string(_build_main_parser(), ["update", "apply"])
-        assert "progress" in h.lower() or "installer_path" in h, (
-            f"update apply --json help should describe progress/result; got: {h!r}"
+        assert "latest_version" in h and "release_url" in h, (
+            f"update apply --json help should describe the result; got: {h!r}"
         )
 
     def test_doctor_mentions_check_object_fields(self):

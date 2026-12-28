@@ -272,7 +272,7 @@ shape — each leaf's `--help` documents its own JSON shape.
 
 ### Confirmation prompts and destructive flags
 
-`packs remove`, `engines remove`, `update apply` all share two rules:
+`packs remove` and `engines remove` share two rules:
 
 1. `--yes` is the only flag that bypasses the interactive prompt; cosmetic
    flags (`--quiet`) must not change destructive behaviour.

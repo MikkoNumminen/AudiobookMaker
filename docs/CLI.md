@@ -230,7 +230,7 @@ the auto-generated detail follows.
 | `config reset` | Reset config (or one field) to defaults |
 | `config path` | Print the path to the config file |
 | `update check` | Query GitHub Releases for a newer version |
-| `update apply` | Download, verify (SHA-256), and install the latest version |
+| `update apply` | Show where to get the latest version and how to install it |
 | `doctor` | Run system health checks and report engine readiness |
 
 > **GPU required for Chatterbox.**
@@ -602,18 +602,17 @@ audiobookmaker-cli update check
 
 ### `audiobookmaker-cli update apply`
 
-Download the latest installer, verify its SHA-256, and run it.
+Say where to download the latest version and how to install it.
 
 | Flag | Description |
 |------|-------------|
-| `--yes` | Skip the confirmation prompt and apply immediately. |
-| `--json` | Emit one progress object per line; the final object reports current_version, latest_version, installer_path, release_url, and status. |
-| `--quiet` | Suppress progress; print only the new version on success. |
+| `--json` | Emit a single object with fields: current_version, latest_version, update_available, release_url, message. |
+| `--quiet` | Print only the download page when an update is available, or nothing when already up to date. |
 
 **Example:**
 
 ```bash
-audiobookmaker-cli update apply --yes
+audiobookmaker-cli update apply
 ```
 
 ---
@@ -662,7 +661,7 @@ Every subcommand follows this table.
 |------|---------|
 | 0 | Success |
 | 1 | Bad input or validation failure |
-| 2 | Missing dependency (engine not installed, ffmpeg absent, SHA-256 mismatch) |
+| 2 | Missing dependency (engine not installed, ffmpeg absent) |
 | 3 | User cancelled (Ctrl-C or answered "N" at a prompt) |
 | 4 | Runtime failure (network, GPU, synthesis error) |
 | 5 | Unexpected internal error |
