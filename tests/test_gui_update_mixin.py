@@ -115,48 +115,25 @@ class TestNoShadowedUpdaterMethods:
             )
 
 
-class TestDownloadFailureClearsPending:
-    """If the download fails, _pending_update must be cleared so the
-    banner doesn't keep pointing at a broken release handle."""
+class TestDownloadFailureKeepsTheOffer:
+    """After a failed download the banner is where the user retries, and
+    where the GitHub link is. Hiding it took both away."""
 
-    def test_update_failed_event_clears_pending(self) -> None:
+    def test_banner_stays_and_update_now_tries_again(self) -> None:
         host = _FakeHost()
-        # Simulate a successful check that set the handle.
-        host._pending_update = _make_update_info()
-
-        # Worker surfaced a failure.
+        host._pending_update = host._updating = _make_update_info()
         host._update_events.put(
             ProgressEvent(kind="update_failed", raw_line="Download failed: 404")
         )
-
-        # Patch tkinter.messagebox so the error popup doesn't try to
-        # open a real window in the test process.
-        fake_messagebox = MagicMock()
-        with patch.dict(
-            "sys.modules", {"tkinter": MagicMock(messagebox=fake_messagebox)}
-        ):
+        with patch("tkinter.messagebox.showerror") as error:
             host._pump_update_download()
+        error.assert_called_once()
+        assert {"grid_remove": True} not in host._update_banner.calls
+        assert host._update_btn.calls[-1] == {"state": "normal", "text": "update_now"}
 
-        assert host._pending_update is None, (
-            "Pending update handle must be cleared after download failure"
-        )
-        # User got the error dialog.
-        fake_messagebox.showerror.assert_called_once()
-
-    def test_update_failed_hides_dead_banner(self) -> None:
-        # With the pending handle cleared, the Update button is a no-op, so the
-        # banner must be hidden — otherwise the user is left with a dead
-        # "Update now" button until the next periodic check.
-        host = _FakeHost()
-        host._pending_update = _make_update_info()
-        host._update_events.put(
-            ProgressEvent(kind="update_failed", raw_line="boom")
-        )
-        with patch.dict(
-            "sys.modules", {"tkinter": MagicMock(messagebox=MagicMock())}
-        ):
-            host._pump_update_download()
-        assert {"grid_remove": True} in host._update_banner.calls
+        with patch("src.gui_update_mixin.threading.Thread") as thread:
+            host._on_update_click()
+        thread.assert_called_once()
 
     def test_download_failure_logs_for_the_diagnostic_file(
         self, caplog: Any

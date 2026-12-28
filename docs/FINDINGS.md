@@ -429,9 +429,6 @@ Status values: `open`, `fixed`, `dropped`.
     after the checks would close that window.
   - `run_installer_visibly`, the fallback after a failed silent install,
     starts the downloaded installer without checking its SHA-256 again.
-  - A failed download hides the whole update banner, so "Open in browser"
-    goes away exactly when it is needed. The banner returns at the next
-    periodic check.
   - When an antivirus holds the downloaded file, the rename after the hash
     check fails with a raw Windows error message.
 - **Fix idea:** the first needs a decision, because it changes the release
