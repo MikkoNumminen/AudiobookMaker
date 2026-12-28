@@ -273,7 +273,7 @@ Convert a book file (PDF, EPUB, TXT, or DOCX) to an MP3 audiobook.
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
 | `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
-| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
+| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; 100 to 450, default: the one set in the app, 300 at first). |
 | `--dry-run` | Print what would happen without synthesizing. |
 | `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks. 'skip': exit 0 immediately if the finished audiobook exists; nothing is synthesized. Useful in batch loops. 'fresh': make every chunk again instead of reusing cached ones; overwrite the output file. With one MP3 per chapter, a run that was cut off goes on after its last finished chapter, unless 'fresh' is given. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
@@ -306,7 +306,7 @@ Convert the first ~500 characters of a book to MP3 as a quick quality check befo
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
 | `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
-| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
+| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; 100 to 450, default: the one set in the app, 300 at first). |
 | `--dry-run` | Print what would happen without synthesizing. |
 | `--overwrite MODE` | What to do when the sample output already exists. 'replace' (default): overwrite. 'skip': exit 0 immediately without synthesizing. 'fresh': make every chunk again. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |

@@ -74,6 +74,7 @@ class JobState:
     # Its content: the runner's chunk cache is keyed on the recording, not on
     # its path, so a file replaced in place starts the book over.
     reference_sha256: str = ""
+    voice_pack_sha256: str = ""  # the same for the pack
     chunk_chars: int = 300
     engine_id: str = ""
     text_chars: int = 0  # length of the text, 0 when it was not known
@@ -129,6 +130,21 @@ def file_sha256(path: Optional[str]) -> str:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError:
         return ""
+
+
+def folder_sha256(path: Optional[str]) -> str:
+    """Hex digest of the files in a folder, "" when it cannot be read."""
+    if not path or not os.path.isdir(path):
+        return ""
+    whole = hashlib.sha256()
+    try:
+        for file in sorted(p for p in Path(path).rglob("*") if p.is_file()):
+            whole.update(file.relative_to(path).as_posix().encode("utf-8"))
+            with open(file, "rb") as content:
+                whole.update(hashlib.file_digest(content, "sha256").digest())
+    except OSError:
+        return ""
+    return whole.hexdigest()
 
 
 def _file_of(state: JobState) -> Path:

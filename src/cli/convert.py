@@ -115,7 +115,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="N",
         type=int,
         default=None,
-        help="Characters per synthesis chunk (Chatterbox only; default 300, at most 450).",
+        help="Characters per synthesis chunk (Chatterbox only; 100 to 450, default: the one set in the app, 300 at first).",
     )
     p.add_argument(
         "--dry-run",
@@ -389,6 +389,9 @@ def _run_inner(
         print(f"Error: unknown engine '{engine_id}'.", file=sys.stderr)
         print("Run 'audiobookmaker engines list' to see available engines.", file=sys.stderr)
         return EXIT_BAD_INPUT
+
+    if chunk_chars is None and engine.uses_subprocess and cfg.chunk_chars != 300:
+        chunk_chars = cfg.chunk_chars
 
     problem = language_problem(engine, language)
     if problem:

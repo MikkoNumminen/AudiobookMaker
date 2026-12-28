@@ -55,9 +55,9 @@ class ChatterboxEngine(TTSEngine):
     """
 
     id = "chatterbox_grandmom"
-    display_name = "Chatterbox — Isoäiti + Grandmom (paras laatu, NVIDIA)"
+    display_name = "Chatterbox: Isoäiti + Grandmom (best quality, NVIDIA)"
     description = (
-        "Offline, paras laatu. Kesto ~1–2 h NVIDIA-koneella."
+        "Offline, best quality. Needs an NVIDIA graphics card."
     )
     requires_gpu = True
     requires_internet = False

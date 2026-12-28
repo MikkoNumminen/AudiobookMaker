@@ -265,6 +265,8 @@ class UpdateMixin(_Base):
         Re-enable the button and surface the error so the user can retry,
         mirroring the download-failure path above.
         """
+        # This process ends in there, without closing the window first.
+        self._save_changed_choices()
         try:
             apply_update(installer_path, expected)
         except Exception as exc:  # noqa: BLE001 — any hand-off failure must show

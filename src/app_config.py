@@ -64,6 +64,9 @@ class UserConfig:
     """Free-text description of the desired voice for engines that
     support it (e.g. VoxCPM2). Ignored by engines that don't."""
 
+    chunk_chars: int = 300
+    """Length of the parts Chatterbox makes, 100 to 450 characters."""
+
     input_mode: str = "pdf"
     """Last used input mode: 'pdf' or 'text'."""
 
@@ -97,6 +100,8 @@ def is_valid(key: str, value: object) -> bool:
     default = UserConfig.__dataclass_fields__[key].default
     if type(value) is not type(default):
         return False
+    if key == "chunk_chars":
+        return 100 <= value <= 450  # type: ignore[operator]
     pattern = _VALID_VALUES.get(key)
     return pattern is None or pattern.fullmatch(value) is not None  # type: ignore[arg-type]
 

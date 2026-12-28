@@ -73,6 +73,9 @@ class _FakeHost(UpdateMixin):
     def _engine_install_in_progress(self) -> bool:
         return self._installing_engine
 
+    def _save_changed_choices(self) -> None:
+        self.saved = True
+
     def _s(self, key: str) -> str:
         return key
 

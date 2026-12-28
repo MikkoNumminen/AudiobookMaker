@@ -42,7 +42,7 @@ def app(_shared_app, tmp_path, monkeypatch):
     app._is_sample_run = False
     app._resume_cache_valid = False
     app._pending_ready_chars = None
-    app._input_nb.set("Kirja")
+    app._show_tab("pdf")
     app._populate_engine_list()
     app._refresh_voice_list()
     yield app

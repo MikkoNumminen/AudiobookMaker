@@ -334,7 +334,7 @@ class TestStartChatterboxSubprocess:
         # _input_mode is a read-only property that maps the active
         # notebook tab to 'pdf' or 'text'; switching to the Kirja tab
         # is how the real app enters PDF mode.
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app.update_idletasks()
         assert app._input_mode == "pdf"
         app._pdf_path = None

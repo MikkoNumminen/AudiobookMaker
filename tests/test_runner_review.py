@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import json
 import types
 
@@ -232,3 +233,17 @@ def test_a_line_without_words_costs_no_pause_and_is_not_said(language, extra):
     chunks, headings = gca._prepare_chapter_chunks(chapter, 300, 0, language)
     assert len(headings) >= 2
     assert all(any(c.isalnum() for c in chunk) for chunk in chunks)
+
+
+def test_the_voice_recording_is_read_from_a_copy(tmp_path):
+    """A pack replaced in the middle of a run must not change the narrator."""
+    clip = tmp_path / "pack" / "reference.wav"
+    clip.parent.mkdir()
+    clip.write_bytes(b"one")
+    out = tmp_path / "out"
+    out.mkdir()
+    copy = Path(gca._own_copy(str(clip), out))
+    clip.write_bytes(b"two")
+    assert copy.parent == out and copy.read_bytes() == b"one"
+    assert gca._own_copy(None, out) is None
+    assert gca._own_copy(str(clip), tmp_path / "missing") == str(clip)

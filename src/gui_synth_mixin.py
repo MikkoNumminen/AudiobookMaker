@@ -239,6 +239,32 @@ class SynthMixin(_Base):
                 default_output_dir())
             return
 
+        request = self._chatterbox_request(
+            text_override, output_basename_override)
+        if request is None:
+            return
+        if text_override is None:
+            self._starting_job = self._describe_job()
+        self._run_chatterbox(request)
+
+    def _run_chatterbox(self, request: ChatterboxRequest) -> None:
+        from src.gui_unified import _REPO_ROOT
+        from src.synthesis_orchestrator import default_output_dir
+
+        self._build_and_launch(
+            request, _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py",
+            default_output_dir())
+
+    def _chatterbox_request(
+        self,
+        text_override: Optional[str] = None,
+        output_basename_override: Optional[str] = None,
+    ) -> Optional[ChatterboxRequest]:
+        """What the window shows now, as a job for the Chatterbox runner.
+
+        None when the selected voice pack cannot be found; the run has then
+        been ended with a message.
+        """
         # Gather widget state before handing off.
         content: Optional[str] = None
         if text_override is None and self._input_mode == "text":
@@ -259,29 +285,27 @@ class SynthMixin(_Base):
         # re-derivation _current_voice relies on, which could miss and silently
         # synthesize in the default voice: the field bug where an imported pack
         # came out sounding like Grandmom).
-        voice_pack_path: Optional[str] = None
-        selector = getattr(self, "_selected_voice_pack", None)
-        if selector is not None:
-            pack = selector()
-            if pack is not None:
-                voice_pack_path = str(pack.root)
+        # A reference recording takes the place of the pack.
+        reference = self._ref_audio_var.get() or None
+        find_pack = getattr(self, "_pack_for_run", None)
+        voice_pack_path: Optional[str] = find_pack() if find_pack else None
 
         # Non-silent guard: a pack IS selected but couldn't be resolved to a
         # directory — never degrade to a Grandmom run that looks fine but is the
         # wrong voice. Surface it so the user can re-import the pack.
         pack_selected = getattr(self, "_selection_is_voice_pack", lambda: False)()
-        if pack_selected and voice_pack_path is None:
+        if pack_selected and voice_pack_path is None and not reference:
             self._fail(self._s("voice_pack_unresolved"))
-            return
+            return None
 
-        request = ChatterboxRequest(
+        return ChatterboxRequest(
             input_mode=self._input_mode,
             pdf_path=self._pdf_path,
             input_text=content,
             text_override=text_override,
             output_basename_override=output_basename_override,
             output_path_hint=output_path_hint,
-            reference_audio=self._ref_audio_var.get() or None,
+            reference_audio=reference,
             chunk_chars=self._chunk_chars(),
             # Language routing: EN -> base multilingual model + bundled ref
             # clip. FI -> Finnish T3 finetune.
@@ -289,13 +313,6 @@ class SynthMixin(_Base):
             language=self._current_language(),
             voice_pack_path=voice_pack_path,
         )
-
-        if text_override is None:
-            self._starting_job = self._describe_job()
-
-        self._build_and_launch(
-            request, _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py",
-            default_output_dir())
 
     def _build_and_launch(
         self, request: ChatterboxRequest, runner_script: Path,

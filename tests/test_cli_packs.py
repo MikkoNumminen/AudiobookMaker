@@ -569,3 +569,14 @@ class TestPacksExport:
         rc, out, err = _run(target_root, "list", "--quiet")
         assert rc == 0
         assert "rt_voice" in out
+
+
+def test_no_pack_is_replaced_during_a_conversion(tmp_path):
+    source = _make_fake_pack(tmp_path / "src", "voice")
+    packs = tmp_path / "packs"
+    assert _run(packs, "import", str(source))[0] == 0
+    with mock.patch("src.cli.packs.any_process_busy", return_value=True):
+        rc, _, err = _run(packs, "import", str(source), "--replace")
+    assert rc == 4 and "conversion" in err
+    with mock.patch("src.cli.packs.any_process_busy", return_value=False):
+        assert _run(packs, "import", str(source), "--replace")[0] == 0

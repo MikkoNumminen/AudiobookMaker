@@ -438,22 +438,19 @@ class TestReviewRegressions:
         assert "tallennettu teksti" in app._text_widget.get("1.0", "end")
         assert app._text_has_placeholder is False
 
-    def test_a_changed_chunk_size_blocks_the_resume(self, app, tmp_path):
-        """The cache key is the chunk INDEX, so re-chunking at a different size
-        reuses every old WAV for different words, silently."""
-        _saved_job(tmp_path, chunk_chars=300)
-        var = getattr(app, "_chunk_chars_var", None)
-        if var is None:
-            pytest.skip("no chunk-size control on this build")
-        var.set(200)
+    def test_the_part_length_comes_from_the_unfinished_job(self, app, tmp_path):
+        """The parts were cut with it. The box shows another number after a
+        restart of an older version, or when the user has changed it."""
+        _saved_job(tmp_path, chunk_chars=200)
+        app._chunk_chars_var.set(300)
         try:
             with patch.object(app, "_on_convert_click") as convert, \
                     patch("src.gui_unified.messagebox.showerror") as err:
                 app._on_continue_click()
-            assert convert.call_count == 0
-            assert err.call_count == 1
+            assert convert.call_count == 1 and err.call_count == 0
+            assert app._chunk_chars() == 200
         finally:
-            var.set(300)
+            app._chunk_chars_var.set(300)
 
     def test_the_hint_never_shows_a_raw_string_key(self, app, tmp_path):
         """`text_tab` is not a key; _s() falls back to returning the key."""

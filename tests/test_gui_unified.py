@@ -113,7 +113,7 @@ class TestRunningFlagNoOps:
         # Deliberately arrange invalid state so that any real validation
         # path would fire an error — the running-flag guard must short
         # circuit before we reach any of those branches.
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -128,7 +128,7 @@ class TestRunningFlagNoOps:
         self, mock_info, mock_error, app,
     ):
         app._synth_running = True
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -143,7 +143,7 @@ class TestRunningFlagNoOps:
         self, mock_info, mock_error, app,
     ):
         app._listening = True
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -158,7 +158,7 @@ class TestRunningFlagNoOps:
         self, mock_info, mock_error, app,
     ):
         app._synth_running = True
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -178,7 +178,7 @@ class TestSampleValidationGaps:
     @patch("tkinter.messagebox.showerror")
     def test_sample_placeholder_text_counts_as_empty(self, mock_error, app):
         """Placeholder text in text mode must be treated as empty input."""
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app._text_has_placeholder = True
         app.update_idletasks()
 
@@ -208,7 +208,7 @@ class TestSampleValidationGaps:
                 break
         app.update_idletasks()
 
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Riittävän pitkä näyteteksti testiä varten.")
@@ -243,11 +243,12 @@ class TestSampleTruncation:
         class _FakeEngine:
             display_name = "Fake"
             uses_subprocess = False
+            supports_voice_cloning = False
 
             def check_status(self):
                 return EngineStatus(available=True)
 
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         long_text = (
             ("alku " * 30)
@@ -263,11 +264,11 @@ class TestSampleTruncation:
              patch.object(app, "_current_engine", return_value=_FakeEngine()), \
              patch.object(app, "_current_voice", return_value=fake_voice), \
              patch.object(app, "_save_current_config"), \
-             patch.object(app, "_start_inprocess_engine") as mock_start:
+             patch.object(app, "_run_inprocess") as mock_start:
             app._on_sample_click()
 
         mock_start.assert_called_once()
-        text_override = mock_start.call_args.kwargs["text_override"]
+        text_override = mock_start.call_args.args[0].input_text
         assert 0 < len(text_override) <= 500, (
             f"Expected 1..500 chars, got {len(text_override)}"
         )
@@ -291,7 +292,7 @@ class TestConvertTextModeBypassesPdfCheck:
         'no_pdf' error — the PDF check is only active when the Kirja
         tab is selected.
         """
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app._pdf_path = None
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Jokin mielekäs teksti muunnosta varten.")
@@ -344,7 +345,7 @@ class TestSampleRunFlag:
         app._sample_output_path = "leftover.mp3"
 
         # Arrange a failing path so we exit quickly after the reset.
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -365,11 +366,12 @@ class TestSampleRunFlag:
         class _FakeEngine:
             display_name = "Fake"
             uses_subprocess = False
+            supports_voice_cloning = False
 
             def check_status(self):
                 return EngineStatus(available=True)
 
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert(
@@ -384,7 +386,7 @@ class TestSampleRunFlag:
              patch.object(app, "_current_voice", return_value=fake_voice), \
              patch.object(app, "_save_current_config"), \
              patch.object(app, "_set_running_state"), \
-             patch.object(app, "_start_inprocess_engine"):
+             patch.object(app, "_run_inprocess"):
             app._on_sample_click()
 
         assert app._is_sample_run is True
@@ -878,7 +880,7 @@ class TestConvertBlockedDuringInstall:
     def test_convert_blocked_while_engine_installing(self, app, tmp_path):
         # Valid text input + the default selected engine so the install guard
         # (which sits after engine resolution) is actually reached.
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Riittävän pitkä testiteksti muunnosta varten.")

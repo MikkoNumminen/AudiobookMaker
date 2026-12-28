@@ -158,11 +158,14 @@ def _coerce_value(key: str, raw: str):
         raw = SPEED_KEYWORD_TO_RATE.get(raw.lower(), sanitize_rate(raw, default=raw))
     if key in ("language", "ui_language", "input_mode"):
         raw = raw.lower()
+    value: str | int = raw
+    if key == "chunk_chars" and raw.isdecimal():
+        value = int(raw)
 
     from src.app_config import is_valid
-    if not is_valid(key, raw):
+    if not is_valid(key, value):
         raise ValueError(f"'{raw}' is not a valid {key}. Use {_EXPECTED[key]}.")
-    return raw
+    return value
 
 
 _EXPECTED = {
@@ -170,6 +173,7 @@ _EXPECTED = {
     "ui_language": "fi or en",
     "input_mode": "pdf or text",
     "output_mode": "single or per-chapter",
+    "chunk_chars": "a number from 100 to 450",
     "speed": "slow, normal, fast, xfast, or a change such as +10%",
 }
 

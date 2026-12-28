@@ -52,6 +52,7 @@ scripts/chatterbox_cloud_runbook.md.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import hashlib
 import itertools
@@ -59,6 +60,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -1599,6 +1601,24 @@ def _too_short_for_analyzer(engine, text: str, language: str) -> bool:
     return n is not None and n < ANALYZER_MIN_TEXT_TOKENS
 
 
+def _own_copy(clip, folder: Path):
+    """Copy the voice's recording for this run.
+
+    The library reads it again for every part. A voice pack that is replaced
+    in the middle of a book must not change the narrator.
+    """
+    if not clip:
+        return clip
+    copy = folder / f".voice{Path(clip).suffix}"
+    try:
+        shutil.copyfile(clip, copy)
+        atexit.register(copy.unlink, missing_ok=True)
+        return str(copy)
+    except OSError as exc:
+        print(f"[tts] using the recording where it is: {exc}", flush=True)
+        return clip
+
+
 def _generate_chunk(engine, text: str, language: str, ref_wav_path,
                     *, alignment_check: bool = True):
     """One generation with the project's fixed sampling settings.
@@ -2316,8 +2336,6 @@ def _move_into_place(part: Path, target: Path) -> Path:
     and otherwise the file is kept under the next free name: an MP3 that took
     hours to make must not be lost to a name.
     """
-    import shutil
-
     for attempt in range(5):
         try:
             os.replace(part, target)
@@ -2419,7 +2437,6 @@ def _concat_to_full(paths, out_path, gap_after_ms):
     already low-passed and gain-normalized before it was written, so the old
     code applied both a second time to the concatenation.
     """
-    import shutil
     import subprocess as sp
     import tempfile
 
@@ -2788,8 +2805,6 @@ def _adopt_chunks_from_other_runs(out_root: Path, chunks_dir: Path, live_keys,
     disk space), or copied where links are not possible. Returns ``(chunks
     adopted, folders they came from)``.
     """
-    import shutil
-
     old_keys = old_keys or {}
     missing = {k for k in live_keys
                if not _chunk_cache_path(chunks_dir, k).exists()}
@@ -3589,6 +3604,7 @@ def _run() -> int:
     engine, ref_wav_path = _load_engine(device, args.ref_audio,
                                          language=args.language,
                                          voice_pack_dir=voice_pack_dir)
+    ref_wav_path = _own_copy(ref_wav_path, out_root)
     if device == "cuda":
         # The library's token loop is bound by Python, not the GPU; this
         # replays each token as one CUDA graph instead. It falls back to the

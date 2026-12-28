@@ -22,12 +22,14 @@ import shutil
 import sys
 from pathlib import Path
 
+from src.process_lock import any_process_busy
 from src.cli._common import (
     EXIT_BAD_INPUT,
     EXIT_CANCELLED,
     EXIT_INTERNAL,
     EXIT_MISSING_DEP,
     EXIT_OK,
+    EXIT_RUNTIME,
     add_output_mode_flags,
 )
 
@@ -208,9 +210,14 @@ def _run_import(args: argparse.Namespace) -> int:
                 for issue in issues:
                     print(f"  - {issue}", file=sys.stderr)
             return EXIT_BAD_INPUT
+    replace = getattr(args, "replace", False)
+    if replace and any_process_busy():
+        return _err(
+            json_mode,
+            "A conversion may be using the voice pack. Try again when it has "
+            "finished.", EXIT_RUNTIME)
     try:
-        installed = install_pack_source(
-            source, _packs_dir(), overwrite=getattr(args, "replace", False))
+        installed = install_pack_source(source, _packs_dir(), overwrite=replace)
     except FileExistsError as exc:
         return _err(json_mode, f"{exc} (use --replace to replace it)",
                     EXIT_BAD_INPUT)
