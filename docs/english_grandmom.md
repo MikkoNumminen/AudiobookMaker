@@ -219,8 +219,11 @@ autoregressive run with no chunk boundaries to defend.
 
 ```powershell
 audiobookmaker-cli convert short_text.txt --engine chatterbox_grandmom `
-  --language en --chunk-chars 500
+  --language en --chunk-chars 450
 ```
+
+450 is the largest value the runner accepts. The engine stops after 40
+seconds of speech, so a longer chunk would lose its end.
 
 This eliminates *chunk-boundary* hallucinations (where the model
 cold-starts on chunk N+1 and improvises tokens). It does not fix

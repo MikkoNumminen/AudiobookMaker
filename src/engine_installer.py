@@ -533,10 +533,12 @@ def _download_file(
                             )
                         )
 
-        # Atomic rename.
-        if dest.exists():
-            dest.unlink()
-        tmp.rename(dest)
+        if total_bytes and downloaded != total_bytes:
+            # A server that closes early raises nothing by itself.
+            raise RuntimeError(
+                f"The download of {dest.name} stopped at {downloaded} of "
+                f"{total_bytes} bytes. Try again.")
+        os.replace(tmp, dest)
 
     except InterruptedError:
         if tmp.exists():
@@ -652,7 +654,6 @@ PIPER_VOICE_BASE_URL = (
     "b710b0ba0740da88dc36e1ab8fa6b310d43a3a48/"
     "fi/fi_FI/harri/medium/"
 )
-PIPER_VOICE_DIR_NAME = "fi_FI-harri-medium"
 
 
 class PiperInstaller(EngineInstaller):
@@ -662,12 +663,9 @@ class PiperInstaller(EngineInstaller):
     display_name = "Piper (offline)"
 
     def __init__(self) -> None:
-        self._voice_dir = (
-            Path.home()
-            / ".audiobookmaker"
-            / "piper_voices"
-            / PIPER_VOICE_DIR_NAME
-        )
+        # The folder the engine reads, not one of our own.
+        from src.tts_piper import _cache_dir
+        self._voice_dir = _cache_dir()
 
     def check_prerequisites(self, ui_lang: str = "fi") -> list[str]:
         issues = []
@@ -693,11 +691,13 @@ class PiperInstaller(EngineInstaller):
 
     def remove(self) -> bool:
         """Delete the installed voice files. Returns True if anything was removed."""
-        import shutil as _shutil
-        if self._voice_dir.exists():
-            _shutil.rmtree(self._voice_dir, ignore_errors=False)
-            return True
-        return False
+        removed = False
+        for name in PIPER_VOICE_FILES:  # other voices share the folder
+            path = self._voice_dir / name
+            if path.exists():
+                path.unlink()
+                removed = True
+        return removed
 
     def install(
         self,

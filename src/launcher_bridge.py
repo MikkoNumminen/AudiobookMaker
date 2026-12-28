@@ -559,8 +559,8 @@ class ChatterboxRunner:
 
         creationflags = 0
         if sys.platform == "win32":
-            # CREATE_NEW_PROCESS_GROUP: so CTRL_C_EVENT can target the child
-            # without killing the launcher. See cancel() below.
+            # CREATE_NEW_PROCESS_GROUP: Ctrl+C in the command-line tool's
+            # console must reach only the tool, which then calls cancel().
             # CREATE_NO_WINDOW: hide the console window that would otherwise
             # flash when the subprocess spawns ffmpeg, ffprobe, etc.
             creationflags = (
@@ -611,8 +611,16 @@ class ChatterboxRunner:
             raise
 
     def cancel(self) -> None:
-        """Send a clean cancel signal. The runner finishes the current chunk
-        then exits with code 0 and a ``[signal]`` marker."""
+        """Stop the runner. Never raises.
+
+        Finished chunks are on disk, each moved into place when complete, so
+        stopping at any moment loses the chunk being made and nothing else.
+
+        Windows has no clean signal for this: a console-less program cannot
+        send Ctrl+C, and a child in its own process group ignores it. The
+        runner is ended there. Elsewhere it gets SIGINT, finishes its chunk
+        and exits with code 0 and a ``[signal]`` marker.
+        """
         proc = self._state.proc
         if proc is None or proc.poll() is not None:
             return
@@ -621,13 +629,11 @@ class ChatterboxRunner:
         self._state.cancel_requested.set()
         try:
             if sys.platform == "win32":
-                # CTRL_C_EVENT is the only way to raise SIGINT in the child
-                # process group on Windows.
-                proc.send_signal(signal.CTRL_C_EVENT)  # type: ignore[attr-defined]
+                proc.terminate()
             else:
                 proc.send_signal(signal.SIGINT)
-        except (OSError, ProcessLookupError):
-            pass
+        except (OSError, ValueError):
+            logger.warning("could not signal the runner", exc_info=True)
 
     def poll_event(self, timeout: float = 0.0) -> Optional[ProgressEvent]:
         """Return the next queued event or ``None`` if nothing available."""
@@ -759,6 +765,8 @@ class ChatterboxRunner:
     # Poll slice while waiting for natural completion — small enough that a
     # cancel request is honoured promptly, large enough to be free.
     _POLL_INTERVAL_S: float = 1.0
+    # Two polls this far apart mean the computer was asleep in between.
+    _ASLEEP_GAP_S: float = 30.0
 
     def _waiter_loop(self) -> None:
         proc = self._state.proc
@@ -811,7 +819,7 @@ class ChatterboxRunner:
         runner prints a line per chunk: prolonged silence is the actual signal
         that it has stopped working.
         """
-        start = time.monotonic()
+        start = previous = time.monotonic()
         while True:
             try:
                 return proc.wait(timeout=self._POLL_INTERVAL_S)
@@ -820,6 +828,14 @@ class ChatterboxRunner:
             if self._state.cancel_requested.is_set():
                 return self._escalate_shutdown(proc)
             now = time.monotonic()
+            gap = now - previous
+            previous = now
+            if gap > self._ASLEEP_GAP_S:
+                # The computer slept, and the runner with it. The clock went
+                # on, so take that time out of both limits.
+                start += gap
+                self._state.last_output_at = min(
+                    now, self._state.last_output_at + gap)
             if now - self._state.last_output_at > self._MAX_IDLE_S:
                 logger.warning(
                     "runner produced no output for %.0f s; treating as wedged",

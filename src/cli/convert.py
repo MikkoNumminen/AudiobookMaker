@@ -104,7 +104,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="N",
         type=int,
         default=None,
-        help="Characters per synthesis chunk (Chatterbox only; default 300).",
+        help="Characters per synthesis chunk (Chatterbox only; default 300, at most 450).",
     )
     p.add_argument(
         "--dry-run",

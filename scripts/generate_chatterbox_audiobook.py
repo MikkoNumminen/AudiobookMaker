@@ -323,6 +323,13 @@ VAD_MIN_SILENCE_MS = 500
 VAD_HEAD_PAD_MS = 100
 VAD_TAIL_PAD_MS = 500
 
+# The engine stops after 1000 speech tokens, 40 seconds, whatever is left to
+# say. Finnish needs about 0.074 s per character, so text is lost from about
+# 540 characters on. The upper limit leaves room for a slow voice and for a
+# short leftover sentence folded in.
+MAX_CHUNK_CHARS_LIMIT = 450
+MIN_CHUNK_CHARS_LIMIT = 20
+
 # Mid-phrase joins. When a single sentence/clause is longer than chunk_chars
 # the chunker force-splits it between two words, so two adjacent chunks are
 # really one continuous phrase. The generous sentence-end pads above (500ms
@@ -463,7 +470,9 @@ def parse_args() -> argparse.Namespace:
         "--chunk-chars",
         type=int,
         default=300,
-        help="Target characters per chunk (upstream-consensus sweet spot).",
+        help="Target characters per chunk (upstream-consensus sweet spot). "
+             f"At most {MAX_CHUNK_CHARS_LIMIT}: the engine cannot speak more "
+             "than 40 seconds in one go.",
     )
     p.add_argument(
         "--selftest",
@@ -1148,13 +1157,20 @@ def _voice_pack_max_chunk_chars(voice_pack_dir: Path) -> int:
 
 
 def _apply_pack_chunk_limit(args) -> None:
-    """Apply the voice pack's declared chunk limit to ``args``.
+    """Apply the engine's and the voice pack's chunk limits to ``args``.
 
     Sets ``args.pack_chunk_limit`` (0 = none), which chunking uses as a hard
     ceiling, and lowers ``args.chunk_chars`` to it. The ceiling matters on
     its own: short leftover sentences are normally folded into a neighbour
     even past ``--chunk-chars``.
     """
+    wanted = args.chunk_chars
+    args.chunk_chars = max(
+        MIN_CHUNK_CHARS_LIMIT, min(MAX_CHUNK_CHARS_LIMIT, wanted))
+    if args.chunk_chars != wanted:
+        print(f"[setup] --chunk-chars {wanted} is outside "
+              f"{MIN_CHUNK_CHARS_LIMIT}-{MAX_CHUNK_CHARS_LIMIT}; "
+              f"using {args.chunk_chars}", flush=True)
     args.pack_chunk_limit = 0
     if not getattr(args, "voice_pack", None):
         return
@@ -2244,7 +2260,11 @@ def _assemble_chapter_parts(
             headings=headings,
         )
         combined = _postprocess(combined)
-        combined.export(str(out_path), format="mp3", bitrate="128k")
+        # Under another name until complete: a failed encode must not destroy
+        # the good file of an earlier run.
+        part_path = out_path.with_name(out_path.name + ".part")
+        combined.export(str(part_path), format="mp3", bitrate="128k")
+        os.replace(part_path, out_path)
         written.append((out_path, len(combined)))
         # Drop the reference before building the next part, so two parts'
         # buffers never coexist.
@@ -2295,6 +2315,7 @@ def _concat_to_full(paths, out_path, gap_after_ms):
         raise FileNotFoundError("ffmpeg not found; cannot build the full book")
 
     staging = Path(tempfile.mkdtemp(prefix="abm_full_"))
+    part_path = out_path.with_name(out_path.name + ".part")
     try:
         # One silence file, referenced as many times as needed, so a long book
         # does not write N copies of the same gap to disk.
@@ -2319,15 +2340,16 @@ def _concat_to_full(paths, out_path, gap_after_ms):
                 ffmpeg_exe, "-y", "-f", "concat", "-safe", "0",
                 "-i", str(listing),
                 "-c:a", "libmp3lame", "-b:a", "128k",
-                str(out_path),
+                "-f", "mp3", str(part_path),
             ],
-            capture_output=True, text=True,
+            capture_output=True, encoding="utf-8", errors="replace",
         )
         if result.returncode != 0:
             tail = (result.stderr or "").strip().splitlines()[-3:]
             raise RuntimeError(
                 f"ffmpeg concat failed ({result.returncode}): {' | '.join(tail)}"
             )
+        os.replace(part_path, out_path)
         # Read the duration back from the header rather than decoding the file.
         return int(_cached_audio_seconds(out_path) * 1000)
     finally:

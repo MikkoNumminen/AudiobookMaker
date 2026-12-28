@@ -347,6 +347,19 @@ def _cache_dir() -> Path:
     """
     path = Path.home() / ".audiobookmaker" / "piper_voices"
     path.mkdir(parents=True, exist_ok=True)
+    # Up to 3.24.x the Install button put the voice in a subfolder where this
+    # engine never looked. Move it here instead of downloading it again.
+    old = path / "fi_FI-harri-medium"
+    if old.is_dir():
+        try:
+            for file in old.iterdir():
+                if not (path / file.name).exists():
+                    os.replace(file, path / file.name)
+                else:
+                    file.unlink()
+            old.rmdir()
+        except OSError:
+            pass
     return path
 
 
@@ -390,6 +403,11 @@ def _download_file(
                         downloaded += len(chunk)
                         if progress_cb and total:
                             progress_cb(downloaded, total, label)
+                if total and downloaded != total:
+                    # A server that closes early raises nothing by itself.
+                    raise RuntimeError(
+                        f"The download of {destination.name} stopped at "
+                        f"{downloaded} of {total} bytes. Try again.")
                 os.replace(tmp_path, destination)
             finally:
                 if os.path.exists(tmp_path):
@@ -421,13 +439,13 @@ def download_voice(
         spec.build_url(spec.json_filename),
         json_dest,
         progress_cb,
-        f"Ladataan ääntä: {spec.display_name} (config)",
+        f"Downloading voice: {spec.display_name} (config)",
     )
     _download_file(
         spec.build_url(spec.onnx_filename),
         onnx_dest,
         progress_cb,
-        f"Ladataan ääntä: {spec.display_name} (malli)",
+        f"Downloading voice: {spec.display_name} (model)",
     )
 
 
@@ -572,7 +590,7 @@ class PiperTTSEngine(TTSEngine):
         # Ensure the voice is cached.
         if not _is_voice_cached(spec):
             if progress_cb:
-                progress_cb(0, 0, f"Ladataan ääntä: {spec.display_name}…")
+                progress_cb(0, 0, f"Downloading voice: {spec.display_name}...")
             download_voice(spec.id, progress_cb)
 
         cache = _cache_dir()
@@ -594,7 +612,7 @@ class PiperTTSEngine(TTSEngine):
             total = len(chunks)
             for i, chunk in enumerate(chunks):
                 if progress_cb:
-                    progress_cb(i, total, f"Syntetisoidaan pala {i + 1}/{total}…")
+                    progress_cb(i, total, f"Synthesizing chunk {i + 1}/{total}...")
                 chunk_path = os.path.join(tmp_dir, f"chunk_{i:04d}.wav")
                 import wave
 
@@ -603,8 +621,8 @@ class PiperTTSEngine(TTSEngine):
                 chunk_paths.append(chunk_path)
 
             if progress_cb:
-                progress_cb(total, total, "Yhdistetään äänitiedostot…")
+                progress_cb(total, total, "Joining the audio files...")
             combine_audio_files(chunk_paths, output_path)
 
         if progress_cb:
-            progress_cb(total, total, "Valmis!")
+            progress_cb(total, total, "Done!")

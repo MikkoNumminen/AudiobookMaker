@@ -702,16 +702,14 @@ class TestPiperInstallerRemove:
         assert not target.exists()
         assert inst.remove() is False
 
-    def test_returns_true_and_deletes_dir(self, tmp_path, monkeypatch) -> None:
+    def test_deletes_only_its_own_voice(self, tmp_path, monkeypatch) -> None:
         inst = PiperInstaller()
-        target = tmp_path / "piper_voices_real"
-        target.mkdir()
-        # Drop a sentinel file so we can assert the whole subtree is gone.
-        (target / "harri.onnx").write_bytes(b"")
-        monkeypatch.setattr(inst, "_voice_dir", target, raising=True)
+        (tmp_path / "fi_FI-harri-medium.onnx").write_bytes(b"")
+        (tmp_path / "en_US-other.onnx").write_bytes(b"")
+        monkeypatch.setattr(inst, "_voice_dir", tmp_path, raising=True)
 
         assert inst.remove() is True
-        assert not target.exists()
+        assert [p.name for p in tmp_path.iterdir()] == ["en_US-other.onnx"]
 
 
 class TestChatterboxInstallerRemove:

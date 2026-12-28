@@ -178,7 +178,7 @@ def build_engine_bar(host: "UnifiedApp", parent: ctk.CTkFrame, row: int) -> None
     host._chunk_chars_var = tk.IntVar(value=300)
     host._chunk_chars_spin = ttk.Spinbox(
         bar,
-        from_=100, to=1000, increment=50,
+        from_=100, to=450, increment=50,
         textvariable=host._chunk_chars_var,
         width=6,
     )

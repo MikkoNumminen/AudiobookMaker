@@ -19,6 +19,7 @@ Later phases will extend the module to own in-process engine dispatch
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -217,7 +218,30 @@ def chapters_output_dir(output_path: str) -> str:
 _TRAILING_NUMBER_RE = re.compile(r"^(.*?)_(\d+)$")
 
 
-def next_available_numbered_path(output_path: str) -> str:
+def reserve_output_path(output_path: str):
+    """Pick the first free name from *output_path* on, and hold it.
+
+    Returns ``(path, lock)``. The file is written at the end of the run, so
+    without the lock two windows would pick the same name and the later one
+    would replace the other's audiobook. Release the lock after the run.
+    """
+    from src.process_lock import LockHeld, single_ml_subprocess_lock
+
+    first = path = next_available_numbered_path(output_path)
+    for _attempt in range(100):
+        key = os.path.normcase(os.path.abspath(path)).encode("utf-8")
+        lock = single_ml_subprocess_lock(
+            "abm_out_" + hashlib.sha256(key).hexdigest()[:20])
+        try:
+            return path, lock.acquire()
+        except LockHeld:
+            path = next_available_numbered_path(path, taken=path)
+    return first, None  # the temp folder cannot be written to
+
+
+def next_available_numbered_path(
+    output_path: str, taken: Optional[str] = None,
+) -> str:
     """Bump ``output_path`` to the next free numbered sibling.
 
     When the file already exists, returns the lowest-numbered sibling that
@@ -229,10 +253,10 @@ def next_available_numbered_path(output_path: str) -> str:
     - ``book_5.mp3`` (exists)         -> ``book_6.mp3``
 
     When the path does *not* exist, it is returned unchanged — no-op is
-    cheap at the call site.
+    cheap at the call site. Unless it is *taken*, by another run.
     """
     target = Path(output_path)
-    if not target.exists():
+    if not target.exists() and output_path != taken:
         return output_path
 
     stem = target.stem
@@ -291,9 +315,14 @@ EventSink = Callable[[ProgressEvent], None]
 ``queue.Queue.put``; tests wire it to a list append."""
 
 
+class SynthesisCancelled(Exception):
+    """The user pressed Cancel. Raised between two chunks."""
+
+
 def run_inprocess_synthesis(
     request: InprocessRequest,
     on_event: EventSink,
+    is_cancelled: Callable[[], bool] = lambda: False,
 ) -> None:
     """Run a TTS synthesis job in-process, emitting ``ProgressEvent``s.
 
@@ -308,11 +337,16 @@ def run_inprocess_synthesis(
       - ``chunk`` — per-chunk progress (``total_done`` / ``total_chunks``)
       - ``done``  — final success with ``output_path`` on the event
       - ``error`` — any exception, with the message on ``raw_line``
+      - ``cancelled`` — *is_cancelled* returned true; asked at every chunk
 
     All exceptions are caught and converted to an error event — callers
     never see an unhandled throw, which matches the previous GUI
     behavior where the worker thread always posted an error event.
     """
+    def stop_if_cancelled() -> None:
+        if is_cancelled():
+            raise SynthesisCancelled
+
     try:
         engine = get_engine(request.engine_id)
         if engine is None:
@@ -346,6 +380,7 @@ def run_inprocess_synthesis(
                     "No voice available for the selected language."
                 )
 
+        stop_if_cancelled()
         on_event(ProgressEvent(
             kind="log",
             raw_line=f"Synthesizing ({len(text)} chars)...",
@@ -391,6 +426,7 @@ def run_inprocess_synthesis(
                     current: int, total: int, msg: str = "",
                     _idx: int = idx, _chapter_total: int = chapter_total,
                 ) -> None:
+                    stop_if_cancelled()
                     on_event(ProgressEvent(
                         kind="chunk",
                         total_done=current,
@@ -450,6 +486,7 @@ def run_inprocess_synthesis(
             out.parent.mkdir(parents=True, exist_ok=True)
 
             def progress_cb(current: int, total: int, msg: str = "") -> None:  # type: ignore[misc]
+                stop_if_cancelled()
                 on_event(ProgressEvent(
                     kind="chunk",
                     total_done=current,
@@ -474,6 +511,8 @@ def run_inprocess_synthesis(
                 raw_line=f"Saved: {out}",
             ))
 
+    except SynthesisCancelled:
+        on_event(ProgressEvent(kind="cancelled", raw_line="Cancelled."))
     except Exception as exc:
         on_event(ProgressEvent(kind="error", raw_line=str(exc)))
 

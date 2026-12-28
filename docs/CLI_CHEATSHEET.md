@@ -160,8 +160,10 @@ spot). For short inputs where you want a single autoregressive run
 with no chunk boundaries — handy when you're hitting boundary
 hallucinations — raise it so the whole text fits in one chunk:
 ```powershell
-audiobookmaker-cli convert short.txt --engine chatterbox_grandmom --chunk-chars 500
+audiobookmaker-cli convert short.txt --engine chatterbox_grandmom --chunk-chars 450
 ```
+450 is the largest value: the engine stops after 40 seconds of speech, and
+anything longer would lose its end.
 Edge-TTS and Piper ignore this flag. See
 [english_grandmom.md](english_grandmom.md) for context on when this
 helps and when it doesn't.

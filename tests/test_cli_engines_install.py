@@ -190,7 +190,7 @@ class TestEnginesRemoveMocked:
             rc = main(["engines", "remove", "--yes", "piper"])
 
         assert rc == 0
-        assert not fake_voice_dir.exists()
+        assert list(fake_voice_dir.iterdir()) == []
 
     def test_remove_without_yes_aborts_on_eof(self):
         """When stdin is closed (non-interactive), the prompt aborts cleanly."""

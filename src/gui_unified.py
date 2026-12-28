@@ -66,7 +66,7 @@ from src.synthesis_orchestrator import (
     chapters_output_dir,
     default_output_dir,
     needs_ocr,
-    next_available_numbered_path,
+    reserve_output_path,
     parse_book,
     run_inprocess_synthesis,
     suggest_output_path,
@@ -656,6 +656,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._synth_running = False
         self._cancel_requested = False
         self._cancel_flag = threading.Event()
+        self._output_lock = None  # holds the name of the file being made
         self._testing_voice = False
         self._listening = False
         self._listen_proc: Optional[subprocess.Popen] = None
@@ -1961,12 +1962,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         overwrites the previous recording.
 
         Pure numbering logic lives in
-        :func:`synthesis_orchestrator.next_available_numbered_path`;
+        :func:`synthesis_orchestrator.reserve_output_path`;
         this method only updates the widget state.
         """
         if not self._output_path:
             return
-        new_path = next_available_numbered_path(self._output_path)
+        self._release_output_name()
+        new_path, self._output_lock = reserve_output_path(self._output_path)
         if new_path == self._output_path:
             return  # Fresh name, nothing to do.
         self._output_path = new_path
@@ -1974,6 +1976,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._out_entry.delete(0, tk.END)
         self._out_entry.insert(0, new_path)
         self._out_entry.configure(state="disabled")
+
+    def _release_output_name(self) -> None:
+        lock, self._output_lock = self._output_lock, None
+        if lock is not None:
+            lock.release()
 
     def _default_output_dir(self) -> Path:
         """Thin wrapper around :func:`synthesis_orchestrator.default_output_dir`."""
@@ -3317,6 +3324,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # right status text and _on_synth_done announces it correctly.
         self._is_sample_run = True
         self._sample_output_path = sample_output_path
+        _audio_player.get_player().release(sample_output_path)
         self._set_running_state()
         self._append_log(f"Sample: {len(sample_text)} chars → {sample_output_path}")
 
@@ -3524,7 +3532,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         threading.Thread(
             target=run_inprocess_synthesis,
-            args=(request, self._event_queue.put),
+            args=(request, self._event_queue.put, self._cancel_flag.is_set),
             daemon=True, name=f"tts-{engine_id}",
         ).start()
 
@@ -3715,6 +3723,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self.update_idletasks()
                 return  # Stop pumping.
 
+            elif ev.kind == "cancelled":
+                self._finish_cancelled()
+                return  # Stop pumping.
+
             elif ev.kind == "error":
                 self._fail(ev.raw_line or "Unknown error")
                 return  # Stop pumping.
@@ -3826,6 +3838,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         try:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
+            _audio_player.get_player().release(dst_path)
             shutil.copy2(src_path, dst_path)
             self._append_log(f"Saved: {dst_path}")
             self._chatterbox_last_mp3 = ""
@@ -3850,16 +3863,6 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
     # toggles all the buttons including Open-folder, and clears the
     # chatterbox_runner on idle, so no override is needed here anymore.
     # ------------------------------------------------------------------
-
-    # ------------------------------------------------------------------
-    # Cancel
-    # ------------------------------------------------------------------
-
-    def _on_cancel_click(self) -> None:
-        if self._chatterbox_runner is not None:
-            self._chatterbox_runner.cancel()
-        self._cancel_requested = True
-        self._cancel_btn.configure(text=self._s("cancelling"), state="disabled")
 
     # ------------------------------------------------------------------
     # Output folder
@@ -4065,13 +4068,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # count — so re-chunking the same text at a different size still finds
         # every old WAV "healthy" and plays the wrong audio for most of the
         # book, silently.
-        chunk_chars = 300
-        chunk_var = getattr(self, "_chunk_chars_var", None)
-        if chunk_var is not None:
-            try:
-                chunk_chars = int(chunk_var.get())
-            except Exception:
-                chunk_chars = 300
+        chunk_chars = self._chunk_chars()
         voice_pack_path = None
         selector = getattr(self, "_selected_voice_pack", None)
         if selector is not None:
@@ -4271,14 +4268,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # the cache. Chunk size changes where the text is cut, so every cached
         # WAV would be reused for different words; a voice pack change is the
         # mid-book narrator swap the language check already guards against.
-        current_chunk = 300
-        chunk_var = getattr(self, "_chunk_chars_var", None)
-        if chunk_var is not None:
-            try:
-                current_chunk = int(chunk_var.get())
-            except Exception:
-                current_chunk = 300
-        if state.chunk_chars and current_chunk != state.chunk_chars:
+        if state.chunk_chars and self._chunk_chars() != state.chunk_chars:
             messagebox.showerror(
                 self._s("error"),
                 self._s("resume_settings_changed").format(saved=state.chunk_chars),
@@ -4421,9 +4411,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # report the user's own Cancel as a failure and then silently relaunch
         # the 14-hour conversion they had just stopped.
         if getattr(self, "_cancel_requested", False):
-            self._record_job_finished("cancelled")
-            self._set_idle_state()
-            self._status_label_val.configure(text=self._s("cancelled"))
+            self._finish_cancelled()
             return
 
         # One silent resume before bothering the user. Returns True when a
@@ -4451,6 +4439,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if detail:
             message = f"{message}\n\n{detail}"
         self._fail(message)
+
+    def _finish_cancelled(self) -> None:
+        self._record_job_finished("cancelled")
+        self._set_idle_state()
+        self._status_label_val.configure(text=self._s("cancelled"))
 
     def _fail(self, message: str) -> None:
         logger.error("Run failed: %s", message)
@@ -4499,6 +4492,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         actually exists, and Convert / Make sample only when input + voice
         are configured. Runs once per run-end."""
         super()._set_idle_state()
+        self._release_output_name()
         self._resuming = False
         self._update_action_buttons_state()
 

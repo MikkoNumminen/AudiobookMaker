@@ -278,7 +278,7 @@ class TestStartChatterboxSubprocess:
         fake_tmp = MagicMock()
         fake_tmp.name = str(tmp_path / "sample.txt")
 
-        app._chunk_chars_var.set(500)
+        app._chunk_chars_var.set(400)
         with patch("src.synthesis_orchestrator.ChatterboxRunner", autospec=True,
                    side_effect=_fake_runner), \
              patch("src.synthesis_orchestrator.resolve_chatterbox_python", autospec=True,
@@ -296,7 +296,7 @@ class TestStartChatterboxSubprocess:
         extra = captured.get("extra_args") or []
         assert "--chunk-chars" in extra, f"expected --chunk-chars in {extra!r}"
         idx = extra.index("--chunk-chars")
-        assert extra[idx + 1] == "500"
+        assert extra[idx + 1] == "400"
 
     def test_chunk_chars_default_omits_cli_flag(self, app, tmp_path):
         # At the default value (300) the mixin must NOT pass the flag,

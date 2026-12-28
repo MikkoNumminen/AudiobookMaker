@@ -77,7 +77,7 @@ class TestIdleTimeout:
         clock = {"t": 0.0}
 
         def fake_monotonic():
-            clock["t"] += 60.0
+            clock["t"] += 5.0
             return clock["t"]
 
         # last_output_at stays at 0.0: the runner never speaks again.
@@ -89,6 +89,28 @@ class TestIdleTimeout:
 
         assert esc.call_count == 1
         assert rc == 7
+
+    def test_time_asleep_is_not_silence(self, runner):
+        """Two hours of sleep between two polls, then the runner goes on."""
+        clock = {"t": 0.0, "polls": 0}
+
+        def fake_monotonic():
+            clock["polls"] += 1
+            clock["t"] += 7200.0 if clock["polls"] == 3 else 1.0
+            return clock["t"]
+
+        class _Finishes(_FakeProc):
+            def wait(self, timeout=None):
+                if clock["polls"] > 6:
+                    return 0
+                return super().wait(timeout)
+
+        runner._state.last_output_at = 0.0
+        with patch("src.launcher_bridge.time.monotonic", fake_monotonic), \
+                patch.object(runner, "_escalate_shutdown", return_value=7) as esc:
+            rc = runner._wait_for_runner_exit(_Finishes())
+
+        assert (rc, esc.call_count) == (0, 0)
 
     def test_idle_budget_is_generous_enough_for_assembly(self):
         """Final MP3 assembly runs for many minutes with no chunk lines.

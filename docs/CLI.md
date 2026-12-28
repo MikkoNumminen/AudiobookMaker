@@ -261,7 +261,7 @@ Convert a book file (PDF, EPUB, TXT, or DOCX) to an MP3 audiobook.
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
 | `--voice-pack PATH` | Path to a voice pack directory (Chatterbox only). |
-| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300). |
+| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
 | `--dry-run` | Print what would happen without synthesizing. |
 | `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks — same as today's behaviour. 'skip': exit 0 immediately if the output file exists; nothing is synthesized. Useful in batch loops. 'fresh': delete the chunk cache before starting so the run begins clean; overwrite the output file. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
@@ -294,7 +294,7 @@ Convert the first ~500 characters of a book to MP3 as a quick quality check befo
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
 | `--voice-pack PATH` | Path to a voice pack directory (Chatterbox only). |
-| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300). |
+| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
 | `--dry-run` | Print what would happen without synthesizing. |
 | `--overwrite MODE` | What to do when the sample output already exists. 'replace' (default): overwrite. 'skip': exit 0 immediately without synthesizing. 'fresh': delete the chunk cache before starting. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |

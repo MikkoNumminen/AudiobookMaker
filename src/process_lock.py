@@ -198,16 +198,26 @@ _BUSY_MUTEX = "AudiobookMaker_Busy"
 
 
 class BusyMark:
-    """Context manager held for the length of a conversion or engine install."""
+    """Context manager held for the length of a conversion or engine install.
+
+    It also keeps Windows from going to sleep by itself, which would stop an
+    overnight conversion after the first idle half hour. The screen may still
+    turn off, and the user can still put the computer to sleep.
+    """
 
     def __init__(self) -> None:
         self._handle: Optional[int] = None
+        self._awake: Optional[int] = None
 
     def hold(self) -> None:
         if self._handle is None and os.name == "nt":
             self._handle = _kernel32().CreateMutexW(None, False, _BUSY_MUTEX)
+            self._awake = _request_awake()
 
     def release(self) -> None:
+        if self._awake:
+            _kernel32().CloseHandle(self._awake)  # also ends the request
+        self._awake = None
         if self._handle:
             _kernel32().CloseHandle(self._handle)
         self._handle = None
@@ -241,6 +251,30 @@ def _mutex_exists(name: str) -> bool:
     return True
 
 
+def _request_awake() -> Optional[int]:
+    """Ask Windows to stay awake until the returned handle is closed."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _ReasonContext(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("Flags", wintypes.DWORD),
+                    ("SimpleReasonString", wintypes.LPWSTR),
+                    # The union's other member is larger than the string.
+                    ("_reserved", ctypes.c_void_p * 3)]
+
+    POWER_REQUEST_CONTEXT_SIMPLE_STRING = 1
+    POWER_REQUEST_SYSTEM_REQUIRED = 1
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    dll = _kernel32()
+    reason = _ReasonContext(
+        0, POWER_REQUEST_CONTEXT_SIMPLE_STRING, "AudiobookMaker is working")
+    handle = dll.PowerCreateRequest(ctypes.byref(reason))
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        return None
+    dll.PowerSetRequest(handle, POWER_REQUEST_SYSTEM_REQUIRED)
+    return handle
+
+
 def _kernel32():
     import ctypes
     from ctypes import wintypes
@@ -251,4 +285,8 @@ def _kernel32():
     dll.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
     dll.OpenMutexW.restype = wintypes.HANDLE
     dll.CloseHandle.argtypes = [wintypes.HANDLE]
+    dll.PowerCreateRequest.argtypes = [ctypes.c_void_p]
+    dll.PowerCreateRequest.restype = wintypes.HANDLE
+    dll.PowerSetRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    dll.PowerSetRequest.restype = wintypes.BOOL
     return dll

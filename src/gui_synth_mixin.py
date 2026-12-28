@@ -108,6 +108,8 @@ class SynthMixin(_Base):
         self._listen_btn.configure(state="disabled")
         self._convert_btn.configure(state="disabled")
         self._sample_btn.configure(state="disabled")
+        # The last run may have left it as a disabled "Cancelling...".
+        self._cancel_btn.configure(text=self._s("cancel"), state="normal")
         self._cancel_btn.grid()
         self._open_folder_btn.configure(state="disabled")
         self._progress_bar.grid()
@@ -174,6 +176,21 @@ class SynthMixin(_Base):
             self._progress_bar.configure(mode="determinate")
             self._progress_indeterminate = False
 
+    def _chunk_chars(self) -> int:
+        """The Chatterbox chunk size to use.
+
+        300 is the runner's own default. The box limits only its arrows, not
+        what is typed into it, and the engine drops speech from a chunk of
+        more than about 540 characters.
+        """
+        chunk_var = getattr(self, "_chunk_chars_var", None)
+        if chunk_var is None:
+            return 300
+        try:
+            return max(100, min(450, int(chunk_var.get())))
+        except (ValueError, tk.TclError):
+            return 300
+
     # ---- Chatterbox subprocess ----------------------------------------
 
     def _start_chatterbox_subprocess(
@@ -206,16 +223,6 @@ class SynthMixin(_Base):
             else None
         )
 
-        # Chatterbox chunk size override. 300 chars is the runner's built-in
-        # default — we only pass the flag when the user dialed it away.
-        chunk_chars = 300
-        chunk_var = getattr(self, "_chunk_chars_var", None)
-        if chunk_var is not None:
-            try:
-                chunk_chars = int(chunk_var.get())
-            except (ValueError, tk.TclError):
-                chunk_chars = 300
-
         # Voice pack root: when the user picked a ``voicepack:<slug>`` voice the
         # subprocess needs --voice-pack <dir> so the runner clones from the
         # pack's clip and loads its LoRA adapter. Resolve it ROBUSTLY (see
@@ -246,7 +253,7 @@ class SynthMixin(_Base):
             output_basename_override=output_basename_override,
             output_path_hint=output_path_hint,
             reference_audio=self._ref_audio_var.get() or None,
-            chunk_chars=chunk_chars,
+            chunk_chars=self._chunk_chars(),
             # Language routing: EN -> base multilingual model + bundled ref
             # clip. FI -> Finnish T3 finetune.
             # See memory/project_english_grandmom.md.

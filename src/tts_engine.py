@@ -18,9 +18,12 @@ focused modules:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
 import os
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -39,6 +42,8 @@ from src.tts_chunking import (  # noqa: F401
 )
 from src.tts_audio import combine_audio_files  # noqa: F401
 from src.tts_normalizer import normalize_text  # noqa: F401
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +238,15 @@ async def _synthesize_chunk(
             f"Edge-TTS timed out after {_EDGE_CHUNK_TIMEOUT}s synthesizing a chunk. "
             "Check your internet connection."
         )
+    # edge-tts ends without an error when the connection drops half way. Its
+    # state counts the audio only when the server says the text is finished.
+    expected = communicate.state["cumulative_audio_bytes"]
+    received = os.path.getsize(output_path)
+    if received != expected:
+        raise RuntimeError(
+            f"The connection to Edge-TTS closed before a chunk was complete "
+            f"({received} bytes received)."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -240,10 +254,17 @@ async def _synthesize_chunk(
 # ---------------------------------------------------------------------------
 
 
+# Waits before the 2nd, 3rd, ... attempt at a chunk that failed. Long enough in
+# total to outlive a router restart or a short outage of the service.
+_RETRY_WAITS_S = (2, 5, 15, 30, 60)
+
+
 def _asyncio_run_with_retry(
     coro_factory: Callable,
     timeout_s: float = 120,
     retries: int = 3,
+    error_waits_s: tuple = _RETRY_WAITS_S,
+    check_cancel: Optional[Callable[[], None]] = None,
 ):
     """Run an async coroutine via ``asyncio.run`` with timeout + retry.
 
@@ -257,10 +278,17 @@ def _asyncio_run_with_retry(
 
     *coro_factory* is a zero-arg callable that returns a NEW coroutine
     each time (coroutine objects are single-use).
+
+    An error from the coroutine, a dropped connection as a rule, is tried
+    again after each wait in *error_waits_s*. *check_cancel* is called during
+    those waits and may raise to give up.
     """
     import threading
+    import time
 
-    for attempt in range(retries):
+    hangs = 0
+    waits = list(error_waits_s)
+    while True:
         result: list = []
         error: list = []
 
@@ -275,15 +303,37 @@ def _asyncio_run_with_retry(
         t.join(timeout=timeout_s)
 
         if t.is_alive():
-            if attempt < retries - 1:
+            hangs += 1
+            if hangs < retries:
                 continue  # retry — abandoned daemon thread leaks a socket, acceptable
             raise RuntimeError(
                 "Edge-TTS synthesis timed out (Windows asyncio socketpair "
                 "flake). Please try again."
             )
-        if error:
-            raise error[0]
-        return result[0]
+        if not error:
+            return result[0]
+        if not waits or isinstance(error[0], (ValueError, TypeError)):
+            raise error[0]  # ValueError: edge-tts refused the settings
+        logger.warning("Edge-TTS chunk failed, trying again: %s", error[0])
+        end = time.monotonic() + waits.pop(0)
+        while time.monotonic() < end:
+            if check_cancel is not None:
+                check_cancel()
+            time.sleep(min(5.0, max(0.0, end - time.monotonic())))
+
+
+def _replace_with_retry(source: str, target: str, attempts: int = 10) -> None:
+    """os.replace that waits out a brief lock on the just-written file."""
+    import time
+
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.3)
 
 
 def _rmtree_with_retry(tmp_dir, attempts: int = 3, delay: float = 0.5) -> bool:
@@ -308,6 +358,65 @@ def _rmtree_with_retry(tmp_dir, attempts: int = 3, delay: float = 0.5) -> bool:
             if attempt < attempts - 1:
                 time.sleep(delay)
     return False
+
+
+# Work folders of the in-process engines, and how long an abandoned one stays.
+# The "finally" clean-up does not run when the app is closed mid-conversion.
+_WORK_DIR_PREFIXES = {
+    "abm_edge_": 14, "abm_tts_": 2, "abm_concat_": 2, "abm_full_": 2, "piper_": 2,
+}
+
+
+def remove_stale_work_dirs() -> None:
+    """Delete what conversions that never ended left in the temp folder."""
+    import shutil
+    import time
+
+    root = Path(tempfile.gettempdir())
+    for prefix, days in _WORK_DIR_PREFIXES.items():
+        for path in root.glob(prefix + "*"):
+            try:
+                if time.time() - path.stat().st_mtime < days * 86400:
+                    continue
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()  # the lock file of an "abm_edge_" folder
+            except OSError:
+                continue
+
+
+@contextmanager
+def _chunk_folder(chunks: list[str], config: "TTSConfig"):
+    """Folder for the chunks of this very text, voice, speed and volume.
+
+    Kept when the conversion fails or is cancelled, so the next try goes on
+    from there. Deleted after a finished one. A second conversion of the same
+    text at the same time gets a folder of its own.
+    """
+    from src.process_lock import LockHeld, single_ml_subprocess_lock
+
+    digest = hashlib.sha256("\0".join(
+        [config.resolved_voice(), config.rate, config.volume, *chunks]
+    ).encode("utf-8")).hexdigest()[:20]
+    name = f"abm_edge_{digest}"
+    lock = single_ml_subprocess_lock(name)
+    try:
+        lock.acquire()
+    except LockHeld:
+        folder = tempfile.mkdtemp(prefix="abm_tts_")
+        try:
+            yield folder
+        finally:
+            _rmtree_with_retry(folder)
+        return
+    try:
+        folder = os.path.join(tempfile.gettempdir(), name)
+        os.makedirs(folder, exist_ok=True)
+        yield folder
+        _rmtree_with_retry(folder)
+    finally:
+        lock.release()
 
 
 # ---------------------------------------------------------------------------
@@ -355,15 +464,19 @@ def text_to_speech(
     if not chunks:
         raise NothingToSpeakError("Text produced no chunks after splitting.")
 
-    tmp_dir = tempfile.mkdtemp(prefix="abm_tts_")
-    try:
+    with _chunk_folder(chunks, config) as tmp_dir:
         voice = config.resolved_voice()
         mp3_files: list[str] = []
         total = len(chunks)
         for i, chunk in enumerate(chunks):
             out_path = os.path.join(tmp_dir, f"chunk_{i:04d}.mp3")
+            message = f"Synthesizing chunk {i + 1}/{total}..."
             if progress_cb:
-                progress_cb(i, total, f"Syntetisoidaan pala {i + 1}/{total}…")
+                progress_cb(i, total, message)
+            if os.path.exists(out_path):
+                mp3_files.append(out_path)  # made by an earlier, broken-off try
+                continue
+            part_path = out_path + ".part"
             # One asyncio.run PER CHUNK. The retry wrapper exists to survive
             # the Windows socketpair-init flake (a per-event-loop init hang),
             # so it must wrap each chunk, not the whole book: a slow chunk then
@@ -373,26 +486,28 @@ def text_to_speech(
             # zero. The budget here only needs to exceed that inner per-chunk
             # timeout enough to let a genuine socketpair hang be retried.
             _asyncio_run_with_retry(
-                lambda c=chunk, p=out_path: _synthesize_chunk(
+                lambda c=chunk, p=part_path: _synthesize_chunk(
                     c, voice, config.rate, config.volume, p
                 ),
                 timeout_s=_EDGE_CHUNK_TIMEOUT + 30,
+                check_cancel=(
+                    (lambda i=i: progress_cb(
+                        i, total,
+                        f"No answer from Edge-TTS. Trying chunk {i + 1} again..."))
+                    if progress_cb else None),
             )
+            _replace_with_retry(part_path, out_path)
             mp3_files.append(out_path)
         if progress_cb:
-            progress_cb(total, total, "Yhdistetään äänitiedostot…")
+            progress_cb(total, total, "Joining the audio files...")
         # On Windows, edge-tts's async transports may hold file handles
         # briefly after asyncio.run() returns. Force GC to release them.
         import gc
         gc.collect()
         combine_audio_files(mp3_files, output_path)
-    finally:
-        # Clean up temp files. On Windows, pydub may hold locks briefly
-        # so we retry with a small delay if deletion fails.
-        _rmtree_with_retry(tmp_dir)
 
     if progress_cb:
-        progress_cb(len(chunks), len(chunks), "Valmis!")
+        progress_cb(len(chunks), len(chunks), "Done!")
 
 
 def chapters_to_speech(

@@ -56,7 +56,7 @@ def test_convert_reads_the_scan_off_the_ui_thread(app, cancel):
         _wait(app, lambda: bool(threads))
         assert threads[0] is not threading.main_thread()
         if cancel:
-            app._on_cancel_click()
+            app._request_cancel()
             _wait(app, lambda: not app._synth_running)   # while still reading
             release.set()
             _wait(app, lambda: plan.cleanup.called)

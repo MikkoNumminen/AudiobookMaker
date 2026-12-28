@@ -9,6 +9,7 @@ when pydub built the combined PCM buffer in RAM).
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -145,6 +146,7 @@ def combine_audio_files(
     import tempfile
 
     staging_dir = Path(tempfile.mkdtemp(prefix="abm_concat_"))
+    part_path = f"{output_path}.{os.getpid()}.part"
     try:
         # Phase 1: trim each chunk and write to staging as WAV. We pick
         # the first chunk's stream parameters as the target for the whole
@@ -206,7 +208,9 @@ def combine_audio_files(
                 if gap_path is not None and i < len(trimmed_paths) - 1:
                     lf.write(f"file '{_concat_escape(gap_path)}'\n")
 
-        # Phase 4: stream-concat to the final MP3.
+        # Phase 4: stream-concat to the final MP3, under another name until
+        # it is complete: a failed encode must not destroy the good file that
+        # is there already, or leave half a one that looks finished.
         cmd = [
             ffmpeg_exe,
             "-y",
@@ -217,7 +221,8 @@ def combine_audio_files(
             "-i", str(list_path),
             "-c:a", "libmp3lame",
             "-b:a", "128k",
-            str(output_path),
+            "-f", "mp3",
+            part_path,
         ]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         # 3 h upper bound: ffmpeg concat is mostly file-copy speed (seconds
@@ -228,14 +233,18 @@ def combine_audio_files(
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             creationflags=creationflags,
             timeout=3 * 60 * 60,
         )
         if proc.returncode != 0:
-            stderr = proc.stderr.strip() or proc.stdout.strip() or "(no output)"
+            stderr = ((proc.stderr or "").strip()
+                      or (proc.stdout or "").strip() or "(no output)")
             raise RuntimeError(
                 f"ffmpeg concat failed (exit {proc.returncode}): {stderr}"
             )
+        os.replace(part_path, output_path)
     finally:
+        Path(part_path).unlink(missing_ok=True)
         shutil.rmtree(staging_dir, ignore_errors=True)

@@ -392,6 +392,7 @@ def _word_split(text: str, max_chars: int) -> list[str]:
     token was emitted as one chunk that violated the "each chunk at most
     max_chars" contract — a downstream TTS engine could then choke on it.
     """
+    max_chars = max(1, max_chars)  # below 1 the hard split never ends
     words = text.split()
     chunks: list[str] = []
     current = ""

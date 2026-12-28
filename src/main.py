@@ -2,6 +2,7 @@
 
 import atexit
 import sys
+import threading
 
 from src import app_config
 from src.ffmpeg_path import setup_ffmpeg_path
@@ -73,6 +74,11 @@ def main() -> None:
     if not check_single_instance(ui_lang=cfg.ui_language):
         sys.exit(0)
     atexit.register(release)
+
+    from src.tts_engine import remove_stale_work_dirs
+    threading.Thread(
+        target=remove_stale_work_dirs, daemon=True, name="temp-cleanup",
+    ).start()
 
     from src.gui_unified import run
     run()
