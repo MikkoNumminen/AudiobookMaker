@@ -3359,7 +3359,8 @@ def _run() -> int:
 
     try:
         for ci_pos, (pos, ch, chunks, headings, keys) in enumerate(plan, start=1):
-            safe = _safe_title(ch.title or f"chapter_{ch.index}")
+            safe = _safe_title(ch.title or (
+                "Alku" if args.language == "fi" else "Beginning"))
             chapter_mp3 = out_root / f"{pos:02d}_{safe}.mp3"
             chapter_mp3_paths.append(chapter_mp3)
             chapter_gap_after.append(INTER_CHAPTER_SILENCE_MS)

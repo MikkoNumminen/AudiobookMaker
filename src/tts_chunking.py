@@ -148,11 +148,7 @@ def _merge_short_chunks(
 # src/tts_normalizer.py writes the same idea as `(?=\r?\n[ \t]*\r?\n)`, and
 # the comment above it warns about exactly this input.
 #
-# COVERAGE, so the next reader is not misled: not every format arrives here
-# with blank lines intact. The EPUB parser flattens a chapter into one
-# space-joined string, and the DOCX no-heading-styles path joins paragraphs
-# with single newlines that the shared cleaner then turns into spaces. Those
-# inputs have no blocks to find and get no heading pauses.
+# Every parser keeps blank lines between paragraphs and around headings.
 _BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n\s*")
 
 # Closing wrappers that can sit AFTER a sentence terminator. Mirrors

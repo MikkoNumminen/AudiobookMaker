@@ -56,6 +56,30 @@ def terminate_paragraphs(text: str) -> str:
     return _UNPUNCTUATED_PARAGRAPH_END_RE.sub(".", text)
 
 
+# An invisible hint that a word may be divided here.
+_SOFT_HYPHEN_RE = re.compile(r"\u00ad\s*\n?\s*")
+# A hyphen (ASCII, U+2010 or U+2011) at a line end, and the next line's word.
+_LINE_END_HYPHEN_RE = re.compile(
+    r"([^\W_])[-\u2010\u2011][ \t]*\r?\n[ \t]*([^\W_]+)")
+# "suomen-\nja ruotsinkielinen": the first half of a pair, not a divided word.
+_PAIR_WORDS = frozenset(
+    "ja tai eli sekä and or och eller und oder".split())
+
+
+def fix_hyphenation(text: str) -> str:
+    """Put together the words that were divided at a line end."""
+
+    def join(m: re.Match[str]) -> str:
+        before, word = m[1], m[2]
+        if word in _PAIR_WORDS:
+            return f"{before}- {word}"
+        if before.isalpha() and word[0].islower():
+            return before + word
+        return f"{before}-{word}"  # "1200-luvulla", "Austro-Hungarian"
+
+    return _LINE_END_HYPHEN_RE.sub(join, _SOFT_HYPHEN_RE.sub("", text))
+
+
 class LanguageMismatchError(ValueError):
     """A per-language normalizer was invoked with the wrong language."""
 
@@ -91,6 +115,9 @@ def normalize_text(
         return text
 
     lang = lang.lower()
+
+    # Text files and pasted text come here with their line ends.
+    text = fix_hyphenation(text)
 
     # Before dispatch: a heading with no terminal punctuation is glued to
     # the body text and read without a pause. See terminate_paragraphs.

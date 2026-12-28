@@ -315,6 +315,11 @@ EventSink = Callable[[ProgressEvent], None]
 ``queue.Queue.put``; tests wire it to a list append."""
 
 
+def untitled_chapter(language: str) -> str:
+    """Name for the text before a book's first heading."""
+    return "Alku" if language == "fi" else "Beginning"
+
+
 class SynthesisCancelled(Exception):
     """The user pressed Cancel. Raised between two chunks."""
 
@@ -400,8 +405,8 @@ def run_inprocess_synthesis(
             # available; fall back to a single synthetic chapter so the
             # per-chapter path works for plain-text input_mode too.
             if book is not None and book.chapters:
-                chapters = [(ch.title or f"Chapter {ch.index + 1}", ch.content)
-                            for ch in book.chapters]
+                chapters = [(ch.title or untitled_chapter(request.language),
+                             ch.content) for ch in book.chapters]
             else:
                 chapters = [("Track 1", text)]
 

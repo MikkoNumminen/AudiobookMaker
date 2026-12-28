@@ -20,6 +20,7 @@ from pathlib import Path
 import fitz  # PyMuPDF
 
 from src.tts_chunking import HEADING_MAX_CHARS as _MAX_HEADING_LEN
+from src.tts_normalizer import fix_hyphenation
 
 logger = logging.getLogger(__name__)
 
@@ -77,16 +78,6 @@ class ParsedBook:
 # Text cleaning helpers
 # ---------------------------------------------------------------------------
 
-# Common page-number patterns: bare numbers, "- 12 -", "Page 12", "Sivu 12"
-_PAGE_NUMBER_RE = re.compile(
-    r"^\s*(?:page|sivu|s\.?|p\.?)?\s*\d+\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-# Lines that look like running headers/footers: short (≤ 60 chars), no sentence
-# punctuation, repeated across many pages – we detect by shortness + no verb
-_SHORT_LINE_RE = re.compile(r"^.{1,60}$")
-
 # Excessive whitespace
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 
@@ -95,26 +86,11 @@ _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 # doesn't insert a pause on every line break.
 _SINGLE_NEWLINE_RE = re.compile(r"(?<!\n)\n(?!\n)")
 
-# Hyphenated line-break (word split across lines): "käsit-\ntely" → "käsittely"
-# Soft hyphen (U+00AD) — typographic hint that a word *may* be broken here.
-# These are invisible in most readers but appear in extracted PDF text.
-# Always strip them, regardless of whether a newline follows.
-_SOFT_HYPHEN_RE = re.compile(r"\u00ad\s*\n?\s*")
-
-# Hard hyphen at end of line (possibly with trailing space).
-# Word-wrap case: letter before the hyphen AND lowercase letter after = remove hyphen
-#   "var- \nhaismoderni" -> "varhaismoderni"
-# Compound case: digit before the hyphen = preserve the hyphen (e.g. "1200-luvulla")
-# Also preserve when the continuation starts with uppercase or a digit.
-_HYPHEN_BREAK_WORDWRAP_RE = re.compile(r"([a-zäöA-ZÄÖ])-[ \t]*\n\s*([a-zäö])")
-_HYPHEN_BREAK_KEEP_RE = re.compile(r"(\w)-[ \t]*\n\s*([A-ZÄÖ0-9a-zäö])")
-
-
 # Invisible zero-width / formatting characters that carry no spoken content
 # but routinely sneak out of PDFs/EPUBs/DOCX: zero-width space, ZW non-joiner,
 # ZW joiner, word joiner, and the BOM / ZW no-break space. Left in, they split
 # a word for the chunker (a ZWSP between letters) or get read as nothing. Soft
-# hyphen (U+00AD) is deliberately NOT here — _fix_hyphenation owns it, since
+# hyphen (U+00AD) is deliberately NOT here — fix_hyphenation owns it, since
 # stripping it needs the line-join semantics. Written with \u escapes so the
 # source stays readable (these glyphs are invisible). Dropped outright.
 _ZERO_WIDTH_RE = re.compile("[​‌‍⁠﻿]")
@@ -133,8 +109,8 @@ def _normalize_unicode_whitespace(text: str) -> str:
     """Fold exotic whitespace to plain ASCII so the rest of the pipeline (and
     the TTS engine) only ever see regular spaces and newlines.
 
-    Runs first in :func:`clean_text` so the page-number, hyphenation and
-    whitespace passes — which assume plain spaces/newlines — behave. A small
+    Runs first in :func:`clean_text` so the hyphenation and whitespace
+    passes — which assume plain spaces/newlines — behave. A small
     set of regex passes (not a per-char ``unicodedata`` loop) keeps it cheap
     on book-length text.
     """
@@ -144,22 +120,6 @@ def _normalize_unicode_whitespace(text: str) -> str:
     # newlines so the paragraph-break logic downstream applies to them too.
     text = text.replace(" ", "\n").replace(" ", "\n\n")
     text = _UNICODE_SPACE_RE.sub(" ", text)
-    return text
-
-
-def _remove_page_numbers(text: str) -> str:
-    return _PAGE_NUMBER_RE.sub("", text)
-
-
-def _fix_hyphenation(text: str) -> str:
-    # 1. Strip soft hyphens entirely (they are typographic hints, not content).
-    text = _SOFT_HYPHEN_RE.sub("", text)
-    # 2. Word-wrap hyphens (letter-hyphen-lowercase) -> join without the hyphen.
-    #    This must run before the KEEP rule so the word-wrap case is consumed first.
-    text = _HYPHEN_BREAK_WORDWRAP_RE.sub(r"\1\2", text)
-    # 3. Everything else (e.g. "1200-\nluvulla", "Austro-\nHungarian") -> keep hyphen,
-    #    drop the newline.
-    text = _HYPHEN_BREAK_KEEP_RE.sub(r"\1-\2", text)
     return text
 
 
@@ -182,12 +142,11 @@ def _normalize_whitespace(text: str) -> str:
 
 def clean_text(raw: str) -> str:
     """Apply all cleaning steps to raw extracted text."""
-    # Fold exotic whitespace / drop zero-width chars FIRST so the page-number,
-    # hyphenation and whitespace passes (which assume plain spaces/newlines)
-    # see normalised input — and so none of it reaches the TTS engine.
+    # Fold exotic whitespace / drop zero-width chars FIRST so the hyphenation
+    # and whitespace passes (which assume plain spaces/newlines) see
+    # normalised input — and so none of it reaches the TTS engine.
     text = _normalize_unicode_whitespace(raw)
-    text = _remove_page_numbers(text)
-    text = _fix_hyphenation(text)
+    text = fix_hyphenation(text)
     text = _normalize_whitespace(text)
     return text
 
@@ -196,18 +155,18 @@ def clean_text(raw: str) -> str:
 # Chapter detection
 # ---------------------------------------------------------------------------
 
-# Heading patterns – Finnish and English
-_CHAPTER_HEADING_RE = re.compile(
-    r"^(?:"
-    r"(?:Luku|Chapter|Osa|Part|Kapitel)\s+\d+"  # numbered: "Luku 3"
-    r"|(?:\d{1,3}[\.\)]\s+\w)"  # "3. Something" or "3) Something" (max 3 digits: rules out years like "1500.")
-    r"|(?:[IVXLC]+[\.\)]\s+\w)"  # Roman numerals: "IV. Something"
-    r")",
-    re.IGNORECASE | re.MULTILINE,
+# "Luku 3", "Chapter 3: The Mill", "Osa 2 Alku". What follows the number must
+# look like a title, or the line is the middle of a sentence ("chapter 3 of
+# this manual").
+_CHAPTER_WORD_RE = re.compile(
+    r"^(?:luku|chapter|osa|part|kapitel)\s+\d+\s*(?:$|[.:)–—-]|(?-i:[^\W\d_a-zäöå]))",
+    re.IGNORECASE,
 )
+# "3. Something", "3) Something", "IV. Something". Three digits at most, which
+# rules out years. A lowercase word makes it a date or an ordinal instead.
+_NUMBERED_RE = re.compile(r"^(?:(\d{1,3})|[IVXLC]+)[.)]\s+(?![a-zäöå])\w")
 
-# Fallback: lines in ALL CAPS or title-case that are short (likely a heading)
-_TITLE_CASE_RE = re.compile(r"^([A-ZÄÖÅ][a-zäöå]+(?: [A-ZÄÖÅ][a-zäöå]+){0,6})$")
+# Fallback: lines in ALL CAPS that are short (likely a heading)
 _ALL_CAPS_RE = re.compile(r"^[A-ZÄÖÅ\s]{4,50}$")
 
 # Upper bound on heading length. Real chapter titles are short; anything longer
@@ -226,15 +185,10 @@ def _looks_like_heading(line: str) -> bool:
     must not be conflated:
 
     * This one decides chapter SPLITTING. A match becomes ``Chapter.title``
-      and is removed from the chapter body — so a heading matched here is
-      never narrated at all, and separation comes from the chapter being its
-      own MP3 with an inter-chapter gap between files.
-    * The chunker's decides whether to PAUSE around a heading that stays in
-      the text. It only ever sees the sub-headings this one did not match.
+      and is also the first paragraph of the chapter's text, so it is heard.
+    * The chunker's decides whether to PAUSE around a heading in the text.
 
-    Between them every heading is handled, by one route or the other. Change
-    either and check what moves between the two: a heading that stops matching
-    here starts being spoken with pauses instead of vanishing into a filename.
+    The lines around a line matter too: see :func:`_heading_positions`.
     """
     line = line.strip()
     if not line:
@@ -253,71 +207,96 @@ def _looks_like_heading(line: str) -> bool:
         after = line.split(".", 1)[1] if "." in line else ""
         if len(after.strip().split()) > 4:
             return False
-    if _CHAPTER_HEADING_RE.match(line):
-        return True
+    if _CHAPTER_WORD_RE.match(line):
+        return line[-1] not in ",;"
+    if _NUMBERED_RE.match(line):
+        return line[-1] not in ".,;:"  # a numbered sentence or step
     if _ALL_CAPS_RE.match(line) and len(line) >= 4:
         return True
     return False
+
+
+def name_only_chapter(chapters: list[Chapter], book_title: str) -> list[Chapter]:
+    """Give the book's title to the one chapter of a book without headings."""
+    if len(chapters) == 1 and not chapters[0].title:
+        chapters[0].title = book_title
+    return chapters
+
+
+def _heading_positions(lines: list[str]) -> set[int]:
+    """Indices of the lines that open a chapter, judged with their neighbours."""
+    found: set[int] = set()
+    lists: set[int] = set()
+    previous = -1  # the last line that is not blank
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        starts_block = (
+            previous < 0 or previous < i - 1 or previous in found
+            or _ends_sentence(lines[previous]))
+        if starts_block and _looks_like_heading(line):
+            found.add(i)
+            if previous in found:
+                # "1. Open the valve" right above "2. Fill the tank" is a list.
+                above = _NUMBERED_RE.match(lines[previous].strip())
+                here = _NUMBERED_RE.match(line.strip())
+                if (above and here and above[1] and here[1]
+                        and int(here[1]) == int(above[1]) + 1):
+                    listed = {previous, i}
+                    found -= listed
+                    lists.update(listed)
+            elif previous in lists and _NUMBERED_RE.match(line.strip()):
+                found.discard(i)
+                lists.add(i)
+        previous = i
+    return found
+
+
+def _ends_sentence(line: str) -> bool:
+    return line.rstrip().rstrip("\"'»”’)]}").endswith((".", "!", "?", ":", "…"))
 
 
 def _split_into_chapters(pages_text: list[tuple[int, str]]) -> list[Chapter]:
     """
     Split a list of (page_number, text) tuples into Chapter objects.
 
-    Strategy:
-    1. Walk lines; when a heading is detected start a new chapter.
-    2. If no headings found, treat the entire book as one chapter.
+    A heading line starts a new chapter, gives it its title and stays in the
+    text as a paragraph of its own. Text before the first heading becomes a
+    chapter with an empty title. Without headings the book is one chapter.
     """
+    pages = [(num, line) for num, text in pages_text for line in text.splitlines()]
+    headings = _heading_positions([line for _num, line in pages])
+
     chapters: list[Chapter] = []
-    current_title = "Alkusanat"
-    current_lines: list[str] = []
-    current_page_start = 1
-    chapter_index = 0
+    title = ""
+    lines: list[str] = []
+    has_body = False
+    page_start = pages_text[0][0] if pages_text else 1
 
     def flush(page_end: int) -> None:
-        nonlocal chapter_index
-        content = clean_text("\n".join(current_lines))
-        if content.strip():
-            chapters.append(
-                Chapter(
-                    title=current_title,
-                    content=content,
-                    page_start=current_page_start,
-                    page_end=page_end,
-                    index=chapter_index,
-                )
-            )
-            chapter_index += 1
+        content = clean_text("\n".join(lines))
+        if content:
+            chapters.append(Chapter(
+                title=title, content=content, page_start=page_start,
+                page_end=page_end, index=len(chapters),
+            ))
 
-    for page_num, page_text in pages_text:
-        for line in page_text.splitlines():
-            if _looks_like_heading(line):
+    for i, (page_num, line) in enumerate(pages):
+        if i in headings and line.strip() != title:
+            if has_body:
                 flush(page_num)
-                current_title = line.strip()
-                current_lines = []
-                current_page_start = page_num
-            else:
-                current_lines.append(line)
-
-    # flush last chapter
+                lines, has_body = [], False
+            # Otherwise only a heading came before: "PART ONE" stays with the
+            # chapter under it.
+            if not lines:
+                page_start = page_num
+            title = line.strip()
+            lines += ["", line, ""]
+        else:
+            lines.append(line)
+            has_body = has_body or bool(line.strip())
     if pages_text:
         flush(pages_text[-1][0])
-
-    # If no chapters were detected, wrap everything in one
-    if not chapters:
-        all_text = clean_text(
-            "\n".join(text for _, text in pages_text)
-        )
-        chapters = [
-            Chapter(
-                title="Kirja",
-                content=all_text,
-                page_start=1,
-                page_end=pages_text[-1][0] if pages_text else 1,
-                index=0,
-            )
-        ]
-
     return chapters
 
 
@@ -350,23 +329,236 @@ def _extract_metadata(doc: fitz.Document, file_path: str) -> BookMetadata:
 _OUTLINED_TEXT_DRAWINGS = 50
 
 
-def _extract_pages(doc) -> tuple[list[tuple[int, str]], list[int]]:
-    """Text of every page, and the numbers of the pages that need OCR.
+@dataclass
+class _Line:
+    """One line of a PDF page with what is needed to tell paragraphs apart."""
+
+    text: str
+    x0: float
+    y0: float
+    x1: float
+    size: float
+    bold: bool
+    block: int
+
+
+# Text options of get_text("text"): ligatures are written out as letters.
+_TEXT_FLAGS = fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP
+_SUPERSCRIPT, _BOLD = 1, 16  # span flags
+
+_SUPERSCRIPTS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+_BEFORE_NOTE_RE = re.compile(r"(?:[^\W\d_]{3}|[.,;:!?\"'»”’)\]]|(?<!\d)(?:1\d|20)\d\d)\s*$")
+
+
+def raised_digits(before: str, digits: str) -> str:
+    """What to read for small raised *digits*: nothing for a note mark.
+
+    A note mark follows a word, a punctuation mark or a year. Read aloud it
+    lands in the middle of the sentence, and "1850" with note 2 became 1852.
+    Anything else is a power or a unit, as in "m²".
+    """
+    if _BEFORE_NOTE_RE.search(before):
+        return ""
+    return digits.strip().translate(_SUPERSCRIPTS)
+
+
+def _page_lines(page) -> list[_Line]:
+    lines: list[_Line] = []
+    for number, block in enumerate(page.get_text("dict", flags=_TEXT_FLAGS)["blocks"]):
+        for line in block.get("lines", ()):
+            text = ""
+            for span in line["spans"]:
+                part = span["text"]
+                if (span["flags"] & _SUPERSCRIPT and part.strip().isdigit()
+                        and text.strip()):
+                    part = raised_digits(text, part)
+                text += part
+            if not text.strip():
+                continue
+            widest = max(line["spans"], key=lambda span: len(span["text"].strip()))
+            x0, y0, x1, _y1 = line["bbox"]
+            lines.append(_Line(
+                text, x0, y0, x1, widest["size"],
+                all(s["flags"] & _BOLD for s in line["spans"] if s["text"].strip()),
+                number,
+            ))
+    return lines
+
+
+# --- Page headers, footers and page numbers -------------------------------
+
+_MARKED_PAGE_NUMBER_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:page|sivu|s\.|p\.)\s*\d+(?:\s*(?:of|/|\()\s*\d+\s*\)?)?"  # Page 12 of 300
+    r"|[-–—]\s*\d+\s*[-–—]|\[\s*\d+\s*\]|\d+\s*(?:/\s*\d+|\(\s*\d+\s*\))"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}
+# A contents line: "The Mill ........ 12".
+_CONTENTS_LINE_RE = re.compile(r"(?:\.{4,}|(?:\. ){3,}|…{2,})[\s.]*\d+\s*$")
+# A line at a page edge is a header or footer when this many pages have it.
+_REPEATS = 3
+
+
+def _roman(text: str) -> int:
+    """Value of a lowercase Roman page number, or 0."""
+    values = [_ROMAN.get(c, 0) for c in text]
+    if not values or 0 in values:
+        return 0
+    return sum(-v if v < max(values[i:]) else v for i, v in enumerate(values))
+
+
+def _edge_keys(text: str, page_num: int) -> list[str]:
+    """What must recur on other pages for a line to be a header or a footer.
+
+    The line itself, or the line with a number that grows with the pages.
+    """
+    text = " ".join(text.split()).casefold()
+    if _roman(text):
+        text = str(_roman(text))
+    keys = [] if text.isdigit() else [text]
+    if not _CHAPTER_WORD_RE.match(text):
+        for m in re.finditer(r"\d+", text):
+            keys.append(f"{text[:m.start()]}<{int(m[0]) - page_num}>{text[m.end():]}")
+    return keys
+
+
+def _drop_page_furniture(pages: list[tuple[int, list[_Line]]]) -> None:
+    """Remove running headers, footers and page numbers from *pages*."""
+    edges: dict[int, list[_Line]] = {}
+    seen: dict[str, list[_Line]] = {}
+    for num, lines in pages:
+        by_height = sorted(lines, key=lambda line: line.y0)
+        edges[num] = by_height[:2] + by_height[2:][-2:]
+        for line in edges[num]:
+            for key in _edge_keys(line.text, num):
+                seen.setdefault(key, []).append(line)
+    for num, lines in pages:
+        for line in edges[num]:
+            text = line.text.strip()
+            if _MARKED_PAGE_NUMBER_RE.match(text) or text == str(num):
+                lines.remove(line)
+                continue
+            for key in _edge_keys(line.text, num):
+                same = seen[key]
+                if len(same) < _REPEATS:
+                    continue
+                # The chapter's own heading, repeated above its later pages.
+                if line is same[0] and line.size > 1.15 * same[-1].size:
+                    continue
+                lines.remove(line)
+                break
+
+
+# --- Paragraphs ------------------------------------------------------------
+
+
+def _is_short(line: _Line, page: list[_Line]) -> bool:
+    """True when *line* ends well before the right edge of its column."""
+    column = [other for other in page if other.x0 < line.x1 and other.x1 > line.x0]
+    ends = sorted(other.x1 for other in column)
+    edge = ends[-(-3 * (len(ends) - 1) // 4)]
+    left = min(other.x0 for other in column)
+    return line.x1 < edge - 0.2 * (edge - left)
+
+
+def _is_new_paragraph(above: _Line, line: _Line, page: list[_Line]) -> bool:
+    """True when *line* starts a paragraph. *page* is the page of *above*."""
+    if line.text.lstrip()[:1].islower():
+        return False  # the sentence goes on
+    same_block = above.block == line.block and above in page and line in page
+    other_style = (above.bold != line.bold
+                   or not 1 / 1.15 < above.size / (line.size or 1) < 1.15)
+    if same_block:
+        if line.x0 >= above.x1 and abs(line.y0 - above.y0) < above.size / 2:
+            return False  # the next cell of a table row
+        if _ends_sentence(above.text):
+            return line.x0 > above.x0 + above.size / 2  # indented
+        return other_style and _is_short(above, page)
+    return _ends_sentence(above.text) or other_style or _is_short(above, page)
+
+
+_NOTE_STARTS = frozenset("0123456789*†‡")
+
+
+def _body_size(pages: list[tuple[int, list[_Line]]]) -> float:
+    """Letter size of most of the book's text."""
+    letters: dict[float, int] = {}
+    for _num, lines in pages:
+        for line in lines:
+            size = round(line.size, 1)
+            letters[size] = letters.get(size, 0) + len(line.text)
+    return max(letters, key=lambda size: letters[size], default=0.0)
+
+
+def _footnote_lines(lines: list[_Line], body_size: float) -> int:
+    """How many lines at the end of a page are footnotes in small print.
+
+    Read where they stand, they cut the sentence that goes on over the page
+    turn. They are read after its paragraph instead.
+    """
+    count = found = 0
+    for line in reversed(lines):
+        if line.size > 0.93 * body_size:
+            break
+        count += 1
+        if line.text.lstrip()[:1] in _NOTE_STARTS:
+            found = count
+    return found if found < len(lines) else 0
+
+
+def _pages_to_text(pages: list[tuple[int, list[_Line]]]) -> list[tuple[int, str]]:
+    """Text of each page: a blank line between paragraphs, "\\n" inside one.
+
+    A page whose first line starts a paragraph starts with a blank line, so
+    a sentence that goes on over the page turn stays in one piece.
+    """
+    _drop_page_furniture(pages)
+    body_size = _body_size(pages)
+    result: list[tuple[int, str]] = []
+    above: _Line | None = None
+    above_page: list[_Line] = []
+    notes: list[str] = []  # footnotes waiting for the paragraph to end
+    for num, lines in pages:
+        out: list[str] = []
+        body_lines = len(lines) - _footnote_lines(lines, body_size)
+        for line in lines[:body_lines]:
+            if _CONTENTS_LINE_RE.search(line.text):
+                continue
+            if above is not None and _is_new_paragraph(above, line, above_page):
+                out += ["", *notes, ""] if notes else [""]
+                notes = []
+            out.append(line.text)
+            above, above_page = line, lines
+        for line in lines[body_lines:]:
+            if notes and line.text.lstrip()[:1] in _NOTE_STARTS:
+                notes.append("")
+            notes.append(line.text)
+        result.append((num, "\n".join(out)))
+    if notes:
+        num, text = result[-1]
+        result[-1] = (num, "\n".join([text, "", *notes]))
+    return result
+
+
+def _extract_pages(doc) -> tuple[list[tuple[int, list[_Line]]], list[int]]:
+    """Lines of every page, and the numbers of the pages that need OCR.
 
     A page needs OCR when it has no text but does show an image. A blank page
     does not: nearly every book has some, and OCR takes seconds per page.
     """
-    pages_text: list[tuple[int, str]] = []
+    pages: list[tuple[int, list[_Line]]] = []
     scanned: list[int] = []
     for page_num in range(len(doc)):
         page = doc[page_num]
-        text = page.get_text("text")
-        if text.strip():
-            pages_text.append((page_num + 1, text))
+        lines = _page_lines(page)
+        if lines:
+            pages.append((page_num + 1, lines))
         elif (page.get_images()
               or len(page.get_drawings()) > _OUTLINED_TEXT_DRAWINGS):
             scanned.append(page_num + 1)
-    return pages_text, scanned
+    return pages, scanned
 
 
 def scanned_pages(file_path: str | Path) -> list[int]:
@@ -539,17 +731,18 @@ def parse_pdf(
         raise ValueError(f"Cannot open PDF: {file_path}") from exc
 
     metadata = _extract_metadata(doc, file_path)
-    pages_text, unread = _extract_pages(doc)
+    pages, unread = _extract_pages(doc)
     doc.close()
 
-    if ocr and (unread or not pages_text):
+    if ocr and (unread or not pages):
         ocr_pdf = _run_ocr_fallback(
             file_path, ocr_language, ocr_cache_dir, unread)
         if ocr_pdf is not None:
             with fitz.open(str(ocr_pdf)) as ocr_doc:
-                pages_text, unread = _extract_pages(ocr_doc)
+                pages, unread = _extract_pages(ocr_doc)
 
-    chapters = _split_into_chapters(pages_text)
+    chapters = name_only_chapter(
+        _split_into_chapters(_pages_to_text(pages)), metadata.title)
 
     book = ParsedBook(metadata=metadata, chapters=chapters, unread_pages=unread)
     if book.total_chars == 0:

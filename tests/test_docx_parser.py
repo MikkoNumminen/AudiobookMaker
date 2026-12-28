@@ -150,7 +150,7 @@ class TestHeadingStyleChapters:
             ]
         )
         book = parse_docx(path)
-        assert book.chapters[0].title == "Alkusanat"
+        assert book.chapters[0].title == ""  # named by the caller, per language
         assert "front matter" in book.chapters[0].content
         assert book.chapters[1].title == "Chapter One"
 
