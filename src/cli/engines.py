@@ -209,8 +209,16 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
 
     installer = get_installer(engine_id)
     if installer is None:
+        from src import engine_registry  # noqa: F401
+        from src.tts_base import get_engine
+        if get_engine(engine_id) is not None:
+            print(f"Engine '{engine_id}' has nothing to {verb.lower()}. "
+                  f"'engines check {engine_id}' says whether it is ready.",
+                  file=sys.stderr)
+            return EXIT_BAD_INPUT
         print(f"Unknown engine id '{engine_id}'. Run 'engines list' to see valid ids.", file=sys.stderr)
         return EXIT_BAD_INPUT
+    installer.ui_lang = "en"
 
     def _emit(message: str) -> None:
         if json_mode:
@@ -273,7 +281,11 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
         print(f"{verb} failed: {error_holder[-1]}", file=sys.stderr)
         return EXIT_MISSING_DEP
 
-    _emit(f"Engine '{engine_id}' {'repaired' if repair else 'installed'} successfully.")
+    result = f"Engine '{engine_id}' {'repaired' if repair else 'installed'} successfully."
+    if quiet and not json_mode:
+        print(result, flush=True)
+    else:
+        _emit(result)
     return EXIT_OK
 
 
@@ -298,9 +310,6 @@ def _run_remove(args: argparse.Namespace) -> int:
     installer = get_installer(engine_id)
     if installer is None:
         return _err(f"Unknown engine id '{engine_id}'.", EXIT_BAD_INPUT)
-
-    if hasattr(installer, "is_installed") and not installer.is_installed():
-        return _err(f"Engine '{engine_id}' is not installed.", EXIT_BAD_INPUT)
 
     # --json bypasses the prompt because JSON consumers can't answer y/N
     # interactively. --quiet alone does NOT bypass it — cosmetic flags must
@@ -385,7 +394,10 @@ def _run_check(args: argparse.Namespace) -> int:
             "available": status.available,
             "reason": status.reason,
         }), flush=True)
-    elif not quiet:
+    elif quiet:
+        if status.available:
+            print("available", flush=True)
+    else:
         avail = "available" if status.available else "not available"
         detail = f"  {status.reason}" if status.reason else ""
         print(f"{engine_id}: {avail}{detail}")

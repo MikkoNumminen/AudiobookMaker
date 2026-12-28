@@ -269,6 +269,9 @@ binaries = _all_onnx[1] + _all_piper[1] + _all_pathvalidate[1] + _all_ocr[1]
 
 datas = []
 
+# The engine's pinned versions, which "doctor" compares an install with.
+datas.append((os.path.join('installer', 'requirements-chatterbox.txt'), 'installer'))
+
 # Bundle ffmpeg.exe and ffprobe.exe so pydub can find them via
 # src/ffmpeg_path.py::setup_ffmpeg_path() at runtime. ffplay is skipped
 # (the CLI has no audio-playback feature; omitting it saves ~50 MB).

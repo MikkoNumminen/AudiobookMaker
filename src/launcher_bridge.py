@@ -208,6 +208,10 @@ class ChatterboxLineParser:
     _GPU_FALLBACK_RE = re.compile(
         r"^\[setup\] gpu fallback: gpu=(.+?); capability=(\S+); torch=(\S+)$"
     )
+    # Where the run's files go. Every runner version prints it, and names its
+    # chapter files relative to it.
+    _OUT_DIR_RE = re.compile(r"^\[setup\] out=(.+)$")
+    _run_dir = ""
     _CHAPTER_START_RE = re.compile(
         r"^\[chapter (\d+)/(\d+)\] idx=(\d+) title=(.+?) chunks=(\d+)"
     )
@@ -324,6 +328,10 @@ class ChatterboxLineParser:
         """Classify one line into a ``ProgressEvent``."""
         line = line.rstrip("\r\n")
 
+        m = self._OUT_DIR_RE.match(line)
+        if m:
+            self._run_dir = m.group(1)
+
         m = self._CHUNK_RE.match(line)
         if m:
             try:
@@ -391,14 +399,16 @@ class ChatterboxLineParser:
                 kind="chapter_done",
                 chapter_idx=int(m.group(1)),
                 chapter_total=int(m.group(2)),
-                output_path=m.group(3),
+                output_path=os.path.join(self._run_dir, m.group(3)),
                 raw_line=line,
             )
 
         m = self._FULL_WROTE_RE.match(line)
         if m:
             return ProgressEvent(
-                kind="full_done", output_path=m.group(1), raw_line=line
+                kind="full_done",
+                output_path=os.path.join(self._run_dir, m.group(1)),
+                raw_line=line,
             )
 
         m = self._DONE_RE.match(line)

@@ -80,9 +80,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--voice-pack",
-        metavar="PATH",
+        metavar="PACK",
         default=None,
-        help="Path to a voice pack directory (Chatterbox only).",
+        help=(
+            "Voice pack: the name from 'packs list', or a pack folder "
+            "(Chatterbox only). Default: the pack chosen in the app."
+        ),
     )
     p.add_argument(
         "--chunk-chars",
@@ -106,7 +109,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
             "What to do when the sample output already exists. "
             "'replace' (default): overwrite. "
             "'skip': exit 0 immediately without synthesizing. "
-            "'fresh': delete the chunk cache before starting."
+            "'fresh': make every chunk again."
         ),
     )
     add_synthesis_output_mode_flag(p)
@@ -185,14 +188,15 @@ def _run_sample_from_path(args: argparse.Namespace, *, input_path: str) -> int:
     # Read and extract the sample text from the input file.
     try:
         from src.app_config import load as load_config
-        from src.cli._common import resolve_str
+        from src.cli._common import default_language, normalize_language, resolve_str
         from src.ocr_path import tesseract_lang_for
         from src.synthesis_orchestrator import parse_book
         language = resolve_str(
             getattr(args, "language", None), "AUDIOBOOKMAKER_LANGUAGE",
-            load_config().language, "fi",
+            load_config().language, default_language(),
         )
-        book = parse_book(input_path, ocr_language=tesseract_lang_for(language))
+        book = parse_book(
+            input_path, ocr_language=tesseract_lang_for(normalize_language(language)))
         full_text = book.full_text
     except Exception as exc:
         print(f"Error reading input file: {exc}", file=sys.stderr)

@@ -3810,24 +3810,6 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             return
 
         src_path = Path(src)
-        if not src_path.is_absolute():
-            # Chatterbox reports relative paths for chapters; resolve
-            # against the out_dir passed to the runner.
-            runner = self._chatterbox_runner
-            if runner is None:
-                return
-            src_path = Path(runner.out_dir) / src_path
-            if not src_path.exists():
-                # Chatterbox nests: {out_dir}/{book_stem}/NN_*.mp3
-                # Try finding the newest .mp3 under out_dir.
-                candidates = sorted(
-                    Path(runner.out_dir).rglob("*.mp3"),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                if candidates:
-                    src_path = candidates[0]
-
         dst_path = Path(target)
         if src_path.resolve() == dst_path.resolve():
             return  # Already at target

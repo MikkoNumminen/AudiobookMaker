@@ -99,12 +99,13 @@ audiobookmaker-cli convert book.txt --engine chatterbox_grandmom --language en
 hear what an engine sounds like without waiting for a full run.
 
 ```bash
-audiobookmaker-cli sample book.pdf --engine edge
-audiobookmaker-cli sample book.pdf --engine piper
+audiobookmaker-cli sample book.pdf --engine edge --output edge.mp3
+audiobookmaker-cli sample book.pdf --engine piper --output piper.mp3
 ```
 
-Each call writes a `*_sample.mp3` next to the full output path. Compare the
-two files in any audio player.
+Each call adds `_sample` to the output name, so this makes `edge_sample.mp3`
+and `piper_sample.mp3`. Without `--output` both calls write the same
+`<book-stem>_sample.mp3`. Compare the two files in any audio player.
 
 ### 3. Switch the default engine via `config set`
 
@@ -147,7 +148,17 @@ Get-ChildItem ~/books -Filter *.epub | ForEach-Object {
 ```
 
 `--quiet` suppresses the per-chunk progress lines and prints only the final
-output path, which makes the batch output readable.
+output path, which makes the batch output readable. Warnings about missing
+speech, and the reason when a run fails, still go to stderr.
+
+Windows PowerShell 5.1 reads a program's output in the console's own code page,
+so a captured path with letters such as ä or ö comes out garbled. The `--json`
+output is safe there:
+
+```powershell
+$done = audiobookmaker-cli convert book.pdf --json | ConvertFrom-Json | Where-Object kind -eq done
+$done.output_path
+```
 
 ### 5. Stream `--json` progress through jq
 
@@ -186,6 +197,7 @@ audiobookmaker-cli convert book.txt --engine chatterbox_grandmom --voice-pack my
 `packs import` copies the pack into the app's pack store and validates its
 metadata. It accepts either a pack folder or a `.abvpack.zip` archive. After
 that, `--voice-pack <name>` selects it by the slug shown in `packs list`.
+Without the flag, a pack you chose as the Voice in the app is used.
 
 To move a voice to another machine, bundle an installed pack into a single
 shareable file with `packs export`:
@@ -260,10 +272,10 @@ Convert a book file (PDF, EPUB, TXT, or DOCX) to an MP3 audiobook.
 | `--voice-description TEXT` | Free-text voice style prompt for engines that support it (e.g. 'a warm baritone elderly male voice'). Ignored by engines that do not support voice descriptions. Default from config (GUI Voice style field). Env: AUDIOBOOKMAKER_VOICE_DESCRIPTION. |
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
-| `--voice-pack PATH` | Path to a voice pack directory (Chatterbox only). |
+| `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
 | `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
 | `--dry-run` | Print what would happen without synthesizing. |
-| `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks — same as today's behaviour. 'skip': exit 0 immediately if the output file exists; nothing is synthesized. Useful in batch loops. 'fresh': delete the chunk cache before starting so the run begins clean; overwrite the output file. |
+| `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks. 'skip': exit 0 immediately if the finished audiobook exists; nothing is synthesized. Useful in batch loops. 'fresh': make every chunk again instead of reusing cached ones; overwrite the output file. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
 | `--json` | Emit one ProgressEvent per line (NDJSON); see docs/CLI.md for the event schema. |
 | `--quiet` | Suppress progress; print only the final output path (or directory in per-chapter mode). |
@@ -293,10 +305,10 @@ Convert the first ~500 characters of a book to MP3 as a quick quality check befo
 | `--voice-description TEXT` | Free-text voice style prompt for engines that support it (e.g. 'a warm baritone elderly male voice'). Ignored by engines that do not support voice descriptions. Default from config (GUI Voice style field). Env: AUDIOBOOKMAKER_VOICE_DESCRIPTION. |
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
-| `--voice-pack PATH` | Path to a voice pack directory (Chatterbox only). |
+| `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
 | `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300, at most 450). |
 | `--dry-run` | Print what would happen without synthesizing. |
-| `--overwrite MODE` | What to do when the sample output already exists. 'replace' (default): overwrite. 'skip': exit 0 immediately without synthesizing. 'fresh': delete the chunk cache before starting. |
+| `--overwrite MODE` | What to do when the sample output already exists. 'replace' (default): overwrite. 'skip': exit 0 immediately without synthesizing. 'fresh': make every chunk again. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
 | `--json` | Emit one ProgressEvent per line (NDJSON); see docs/CLI.md for the event schema. |
 | `--quiet` | Suppress progress; print only the final output path. |
@@ -661,7 +673,7 @@ Every subcommand follows this table.
 |------|---------|
 | 0 | Success |
 | 1 | Bad input or validation failure |
-| 2 | Missing dependency (engine not installed, ffmpeg absent) |
+| 2 | Missing dependency (engine not installed, ffmpeg absent, disk too full), or a command line that could not be understood |
 | 3 | User cancelled (Ctrl-C or answered "N" at a prompt) |
 | 4 | Runtime failure (network, GPU, synthesis error) |
 | 5 | Unexpected internal error |
@@ -716,6 +728,9 @@ in a process supervisor to override config without editing the JSON file.
 | `--language` | `AUDIOBOOKMAKER_LANGUAGE` |
 | `--voice` | `AUDIOBOOKMAKER_VOICE` |
 | `--output` | `AUDIOBOOKMAKER_OUTPUT` |
+| `--output-mode` | `AUDIOBOOKMAKER_OUTPUT_MODE` |
+| `--speed` | `AUDIOBOOKMAKER_SPEED` |
+| `--voice-description` | `AUDIOBOOKMAKER_VOICE_DESCRIPTION` |
 
 ### Precedence
 
@@ -724,7 +739,14 @@ Highest priority wins:
 1. Command-line flag (e.g. `--engine chatterbox_grandmom`)
 2. Environment variable (e.g. `AUDIOBOOKMAKER_ENGINE=chatterbox_grandmom`)
 3. Persisted config (`~/.audiobookmaker/config.json`)
-4. Built-in default (`edge` for engine, `fi` for language)
+4. Built-in default (`edge` for engine; for language, `fi` on a Finnish system
+   and `en` elsewhere, as in the app)
+
+A saved voice is only used with the engine and language it belongs to. With
+`--language en`, a saved Finnish voice gives way to the engine's English default.
+
+`config set` accepts only values the app can use, and refuses to write over a
+`config.json` it cannot read.
 
 This means you can set a global default in config, override it per-session
 with an env var, and override that further with a CLI flag for a single run.

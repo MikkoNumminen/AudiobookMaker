@@ -23,7 +23,7 @@ import json
 import shutil
 import sys
 from importlib import metadata
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 #: Canonical CLI command. The hyphen is load-bearing — see pyproject.toml.
 CANONICAL = "audiobookmaker-cli"
@@ -74,6 +74,19 @@ def _row(name: str, status: str, detail: str) -> dict:
 def diagnose() -> list[dict]:
     """Return advisory check rows about CLI command reachability."""
     checks: list[dict] = []
+
+    if getattr(sys, "frozen", False):
+        # The downloaded tool: no Python, no pip, and its folder is named
+        # after the app. Only its place on PATH can be right or wrong.
+        name = Path(sys.executable).stem
+        found = shutil.which(name)
+        on_path = bool(found) and Path(found).resolve() == Path(sys.executable).resolve()
+        return [_row(
+            "cli:path", "ok" if on_path else "warning",
+            str(sys.executable) if on_path else
+            f"`{name}` starts {found or 'nothing'} here. Add "
+            f"{Path(sys.executable).parent} to PATH to use it by name.",
+        )]
 
     # 1. Is the canonical shim on PATH?
     cli_path = shutil.which(CANONICAL)

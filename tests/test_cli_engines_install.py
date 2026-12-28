@@ -168,7 +168,7 @@ class TestEnginesRemoveMocked:
         from src.engine_installer import PiperInstaller
         from src.cli.__main__ import main
 
-        with mock.patch.object(PiperInstaller, "is_installed", return_value=False):
+        with mock.patch.object(PiperInstaller, "remove", return_value=False):
             rc = main(["engines", "remove", "--yes", "piper"])
         assert rc == 1
 

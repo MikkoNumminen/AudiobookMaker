@@ -269,6 +269,8 @@ if os.path.isdir(_OCR_SRC):
                     datas.append((_cfg, os.path.join('ocr', 'tessdata', 'configs')))
 # Pull piper/onnxruntime/pathvalidate data (includes espeak-ng-data/,
 # onnxruntime config files, etc.) from collect_all().
+# The engine's pinned versions, which "doctor" compares an install with.
+datas.append((os.path.join('installer', 'requirements-chatterbox.txt'), 'installer'))
 datas += _all_onnx[0]
 datas += _all_piper[0]
 datas += _all_pathvalidate[0]

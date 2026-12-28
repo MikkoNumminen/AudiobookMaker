@@ -96,7 +96,7 @@ def _run_list(args: argparse.Namespace) -> int:
     rows = []
     languages_to_query = [lang_filter] if lang_filter else ["fi", "en"]
 
-    seen_ids: set[tuple[str, str]] = set()
+    seen_ids: set[tuple[str, str, str]] = set()
     for eng in engines_to_query:
         for lang in languages_to_query:
             try:
@@ -104,7 +104,8 @@ def _run_list(args: argparse.Namespace) -> int:
             except Exception:
                 voices = []
             for voice in voices:
-                key = (eng.id, voice.id)
+                # One voice can speak both languages; that is two rows.
+                key = (eng.id, voice.id, voice.language or lang)
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)

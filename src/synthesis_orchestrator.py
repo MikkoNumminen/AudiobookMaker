@@ -547,6 +547,7 @@ class ChatterboxRequest:
     chunk_chars: int = 300  # only passed to CLI when != default
     language: str = "fi"
     voice_pack_path: Optional[str] = None  # pack root dir for --voice-pack
+    fresh: bool = False  # make every chunk again (--no-resume)
 
 
 class ChatterboxBuildError(Exception):
@@ -819,6 +820,8 @@ def build_chatterbox_runner(
             extra_args.extend(["--chunk-chars", str(request.chunk_chars)])
         if request.voice_pack_path:
             extra_args.extend(["--voice-pack", request.voice_pack_path])
+        if request.fresh:
+            extra_args.append("--no-resume")  # known to every runner version
 
         runner = ChatterboxRunner(
             python_exe=str(python_exe),

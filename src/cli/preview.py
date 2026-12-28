@@ -21,13 +21,13 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
-import shlex
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Optional
 
+from src.launcher_bridge import ProgressEvent
 from src.cli._common import (
     EXIT_BAD_INPUT,
     EXIT_CANCELLED,
@@ -37,7 +37,13 @@ from src.cli._common import (
     SPEED_KEYWORD_TO_RATE,
     add_common_synthesis_flags,
     add_output_mode_flags,
+    decode_piped_text,
+    default_language,
+    language_problem,
+    normalize_language,
+    print_event,
     resolve_str,
+    saved_voice,
 )
 
 
@@ -107,12 +113,9 @@ def run(args: argparse.Namespace) -> int:
             )
             return EXIT_BAD_INPUT
         try:
-            # Reconfigure stdin to UTF-8 for consistent decoding on all platforms.
-            try:
-                sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-            except (AttributeError, OSError):
-                pass
-            raw_text = sys.stdin.read()
+            buffer = getattr(sys.stdin, "buffer", None)
+            raw_text = (sys.stdin.read() if buffer is None
+                        else decode_piped_text(buffer.read()))
         except Exception as exc:
             print(f"Error reading from stdin: {exc}", file=sys.stderr)
             return EXIT_BAD_INPUT
@@ -154,20 +157,15 @@ def run(args: argparse.Namespace) -> int:
         getattr(args, "language", None),
         "AUDIOBOOKMAKER_LANGUAGE",
         cfg.language,
-        "fi",
+        default_language(),
     )
+    language = normalize_language(language)
     voice_id = resolve_str(
         getattr(args, "voice", None),
         "AUDIOBOOKMAKER_VOICE",
         "",
         "",
     ) or None
-    # A configured voice is engine-specific (e.g. 'grandmom' is a Chatterbox voice
-    # and is invalid for edge). Only inherit cfg.voice_id when the engine was NOT
-    # overridden away from the configured engine; otherwise leave voice_id None so
-    # the resolved engine picks its own default_voice.
-    if voice_id is None and engine_id == cfg.engine_id:
-        voice_id = cfg.voice_id or None
     speed_keyword = resolve_str(
         getattr(args, "speed", None),
         "AUDIOBOOKMAKER_SPEED",
@@ -215,6 +213,13 @@ def run(args: argparse.Namespace) -> int:
         print(f"Error: unknown engine '{engine_id}'.", file=sys.stderr)
         print("Run 'audiobookmaker engines list' to see available engines.", file=sys.stderr)
         return EXIT_BAD_INPUT
+
+    problem = language_problem(engine, language)
+    if problem:
+        print(f"Error: {problem}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    if voice_id is None:
+        voice_id = saved_voice(engine, cfg.voice_id, language)
 
     # Subprocess engines cannot be used in-process for preview.
     if engine.uses_subprocess:
@@ -274,9 +279,12 @@ def run(args: argparse.Namespace) -> int:
 
     if no_play:
         # Hand the file to the caller; they own it.
-        # Shell-quote the path so callers can safely eval/use it even
-        # when the tempdir contains spaces (common on Windows/macOS).
-        print(shlex.quote(str(tmp_path)), flush=True)
+        # The bare path: a captured value would keep any quotes.
+        if json_mode:
+            print_event(ProgressEvent(kind="done", output_path=str(tmp_path)),
+                        json_mode=True, quiet=False)
+        else:
+            print(tmp_path, flush=True)
         return EXIT_OK
 
     # Play the clip and wait for it to finish.
@@ -306,6 +314,8 @@ def run(args: argparse.Namespace) -> int:
     finally:
         _delete_temp(tmp_path)
 
+    if json_mode:
+        print_event(ProgressEvent(kind="done"), json_mode=True, quiet=False)
     return EXIT_OK
 
 

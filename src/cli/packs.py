@@ -183,7 +183,7 @@ def _run_list(args: argparse.Namespace) -> int:
 def _run_import(args: argparse.Namespace) -> int:
     json_mode: bool = getattr(args, "json", False)
     quiet: bool = getattr(args, "quiet", False)
-    source = args.source
+    source = str(Path(args.source).expanduser())
     try:
         from src.voice_pack import VoicePackError, install_pack_source, validate_pack_dir
     except Exception as exc:
@@ -233,7 +233,8 @@ def _run_export(args: argparse.Namespace) -> int:
     if pack_dir is None or not pack_dir.is_dir():
         return _err(json_mode, f"Voice pack not found: {slug}", EXIT_BAD_INPUT)
     try:
-        out = export_pack(pack_dir, args.out)
+        out = export_pack(
+            pack_dir, Path(args.out).expanduser() if args.out else None)
     except VoicePackError as exc:
         return _err(json_mode, str(exc), EXIT_BAD_INPUT)
     except Exception as exc:
@@ -263,7 +264,7 @@ def _run_remove(args: argparse.Namespace) -> int:
         except (EOFError, KeyboardInterrupt):
             print("\nCancelled.", file=sys.stderr)
             return EXIT_CANCELLED
-        if answer != "y":
+        if answer not in ("y", "yes"):
             print("Cancelled.", file=sys.stderr)
             return EXIT_CANCELLED
     try:

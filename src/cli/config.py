@@ -21,7 +21,15 @@ import json
 import sys
 from dataclasses import fields as dataclass_fields
 
-from src.cli._common import EXIT_BAD_INPUT, EXIT_INTERNAL, EXIT_OK, add_output_mode_flags
+from src.cli._common import (
+    EXIT_BAD_INPUT,
+    EXIT_INTERNAL,
+    EXIT_OK,
+    SPEED_KEYWORD_TO_RATE,
+    add_output_mode_flags,
+    normalize_output_mode,
+    sanitize_rate,
+)
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -136,8 +144,44 @@ def _coerce_value(key: str, raw: str):
                 "Accepted: true/false/1/0/yes/no (case-insensitive)."
             )
         return result
-    # All other fields are str
+    if key == "engine_id":
+        from src import engine_registry  # noqa: F401
+        from src.tts_base import canonical_engine_id, get_engine
+        if get_engine(raw) is None:
+            raise ValueError(
+                f"Unknown engine '{raw}'. 'engines list' shows the valid ids.")
+        return canonical_engine_id(raw)
+    if key == "output_mode":
+        # The file's own word is the app's.
+        raw = "chapters" if normalize_output_mode(raw) == "per-chapter" else raw
+    if key == "speed":
+        raw = SPEED_KEYWORD_TO_RATE.get(raw.lower(), sanitize_rate(raw, default=raw))
+    if key in ("language", "ui_language", "input_mode"):
+        raw = raw.lower()
+
+    from src.app_config import is_valid
+    if not is_valid(key, raw):
+        raise ValueError(f"'{raw}' is not a valid {key}. Use {_EXPECTED[key]}.")
     return raw
+
+
+_EXPECTED = {
+    "language": "a language code such as fi or en",
+    "ui_language": "fi or en",
+    "input_mode": "pdf or text",
+    "output_mode": "single or per-chapter",
+    "speed": "slow, normal, fast, xfast, or a change such as +10%",
+}
+
+
+def _save(cfg) -> int:
+    """Write *cfg*; print an error and return a non-zero code on failure."""
+    from src.app_config import CONFIG_FILE, save
+    if save(cfg) is False:
+        print(f"Could not write {CONFIG_FILE}. The setting was not saved.",
+              file=sys.stderr)
+        return EXIT_INTERNAL
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
@@ -205,10 +249,17 @@ def _run_set(args: argparse.Namespace) -> int:
         return EXIT_BAD_INPUT
 
     try:
-        from src.app_config import load, save
+        from src.app_config import CONFIG_FILE, file_problem, load
+        problem = file_problem()
+        if problem:
+            print(f"{CONFIG_FILE} cannot be read ({problem}). Repair it, or "
+                  "start over with 'config reset'.", file=sys.stderr)
+            return EXIT_BAD_INPUT
         cfg = load()
         setattr(cfg, key, value)
-        save(cfg)
+        rc = _save(cfg)
+        if rc != EXIT_OK:
+            return rc
     except Exception as exc:
         print(f"Failed to save config: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
@@ -227,9 +278,11 @@ def _run_reset(args: argparse.Namespace) -> int:
     key: str | None = args.key
 
     try:
-        from src.app_config import UserConfig, save
+        from src.app_config import UserConfig
         if key is None:
-            save(UserConfig())
+            rc = _save(UserConfig())
+            if rc != EXIT_OK:
+                return rc
             if not quiet:
                 msg = "Config reset to defaults."
                 print(json.dumps({"status": msg}) if json_mode else msg, flush=True)
@@ -241,7 +294,9 @@ def _run_reset(args: argparse.Namespace) -> int:
             cfg = load()
             default_val = UserConfig.__dataclass_fields__[key].default
             setattr(cfg, key, default_val)
-            save(cfg)
+            rc = _save(cfg)
+            if rc != EXIT_OK:
+                return rc
             if not quiet:
                 if json_mode:
                     print(json.dumps({"key": key, "value": default_val}), flush=True)

@@ -175,12 +175,15 @@ def check_disk_space(path: str = "") -> DiskInfo:
     if not path:
         path = str(Path.home())
 
-    probe = Path(path)
+    # Absolute: the parent of a bare "book.mp3" is ".", never a drive.
+    probe = Path(path).absolute()
     while not probe.exists():
         parent = probe.parent
         if parent == probe:
             break  # Reached the drive root
         probe = parent
+    if probe.is_file():
+        probe = probe.parent  # Windows has no answer for a file
 
     try:
         usage = shutil.disk_usage(str(probe))

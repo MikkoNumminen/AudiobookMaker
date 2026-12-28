@@ -743,7 +743,7 @@ class TestChatterboxFinalizePreservesNestedCache:
         src_mp3.write_bytes(b"fake mp3")
         dst_flat = tmp_path / "sample_flat.mp3"
 
-        app._chatterbox_last_mp3 = "book_stem/01_Text.mp3"
+        app._chatterbox_last_mp3 = str(src_mp3)
         app._is_sample_run = True
         app._sample_output_path = str(dst_flat)
         app._chatterbox_runner = SimpleNamespace(out_dir=str(out_root))

@@ -44,7 +44,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  engines     List, install, remove, or check TTS engines\n"
             "  packs       Manage installed voice packs\n"
             "  config      Show, set, or reset persistent user config\n"
-            "  update      Check for or install a new app version\n"
+            "  update      Check for a new version and say where to get it\n"
             "  doctor      Check system requirements\n\n"
             "Exit codes:\n"
             "  0  success\n"

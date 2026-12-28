@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Optional, Union
@@ -28,6 +29,8 @@ class AudioPlayer:
     def _ensure_init(self) -> None:
         if self._initialised:
             return
+        # pygame greets on stdout, in the middle of the CLI's --json output.
+        os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
         import pygame  # local import: don't pay the cost at module import time
 
         pygame.mixer.init()

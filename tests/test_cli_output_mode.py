@@ -178,7 +178,7 @@ class TestEngineCompatibilityCheck:
             f"actionable hint not in error: {stderr}"
         )
 
-    def test_edge_per_chapter_does_not_exit_1_at_guard(self):
+    def test_edge_per_chapter_does_not_exit_1_at_guard(self, tmp_path):
         """Edge supports per-chapter — the guard must not reject it."""
         # Edge supports per-chapter, so control falls through to synthesis.
         # We don't care about the synthesis result here — just that the
@@ -212,6 +212,8 @@ class TestEngineCompatibilityCheck:
             available=True, reason=""
         )
 
+        book = tmp_path / "book.txt"
+        book.write_text("Some text.", encoding="utf-8")
         with (
             mock.patch("src.cli.convert.validate_input_path", return_value=(0, "")),
             mock.patch("src.app_config.load", return_value=mock.MagicMock(
@@ -229,7 +231,7 @@ class TestEngineCompatibilityCheck:
             with mock.patch("sys.stderr", buf):
                 code = convert._run_inner(
                     args,
-                    input_path="dummy.txt",
+                    input_path=str(book),
                     sample_text=None,
                     json_mode=False,
                     quiet=False,

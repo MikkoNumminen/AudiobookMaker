@@ -21,8 +21,11 @@ from __future__ import annotations
 
 import argparse
 import json as _json
+import os
 import shutil
 import sys
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -39,13 +42,19 @@ from src.cli._common import (
     STDIN_INPUT_FORMATS,
     add_common_synthesis_flags,
     add_output_mode_flags,
+    VOICE_PACK_PREFIX,
     add_synthesis_output_mode_flag,
     cleanup_stdin_tempfile,
+    default_language,
+    language_problem,
     materialize_stdin_to_tempfile,
+    normalize_language,
     normalize_output_mode,
     print_event,
     resolve_str,
+    resolve_voice_pack,
     runner_script_path,
+    saved_voice,
     validate_input_path,
 )
 
@@ -95,9 +104,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--voice-pack",
-        metavar="PATH",
+        metavar="PACK",
         default=None,
-        help="Path to a voice pack directory (Chatterbox only).",
+        help=(
+            "Voice pack: the name from 'packs list', or a pack folder "
+            "(Chatterbox only). Default: the pack chosen in the app."
+        ),
     )
     p.add_argument(
         "--chunk-chars",
@@ -119,11 +131,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         default="replace",
         help=(
             "What to do when output already exists. "
-            "'replace' (default): overwrite the output file, reuse cached chunks — "
-            "same as today's behaviour. "
-            "'skip': exit 0 immediately if the output file exists; nothing is synthesized. "
-            "Useful in batch loops. "
-            "'fresh': delete the chunk cache before starting so the run begins clean; "
+            "'replace' (default): overwrite the output file, reuse cached chunks. "
+            "'skip': exit 0 immediately if the finished audiobook exists; nothing is "
+            "synthesized. Useful in batch loops. "
+            "'fresh': make every chunk again instead of reusing cached ones; "
             "overwrite the output file."
         ),
     )
@@ -202,6 +213,32 @@ def run(args: argparse.Namespace, *, sample_text: Optional[str] = None) -> int:
         cleanup_stdin_tempfile(stdin_tempfile)
 
 
+def _bad_input(message: str) -> int:
+    print(f"Error: {message}", file=sys.stderr)
+    return EXIT_BAD_INPUT
+
+
+def _is_finished(output_path: str, output_mode: str, input_path: str) -> bool:
+    """Is there a finished audiobook at *output_path*?
+
+    A folder of chapters exists from the first chapter on, so there the
+    chapters are counted.
+    """
+    target = Path(output_path)
+    if output_mode != "per-chapter":
+        return target.is_file() and target.stat().st_size > 0
+    if not target.is_dir():
+        return False
+    try:
+        from src.synthesis_orchestrator import parse_book
+        chapters = parse_book(input_path, ocr=False).chapters
+    except Exception:
+        return False
+    wanted = sum(1 for chapter in chapters if chapter.content.strip())
+    made = sum(1 for f in target.glob("*.mp3") if f.stat().st_size > 0)
+    return 0 < wanted <= made
+
+
 def _run_inner(
     args: argparse.Namespace,
     *,
@@ -235,20 +272,15 @@ def _run_inner(
         getattr(args, "language", None),
         "AUDIOBOOKMAKER_LANGUAGE",
         cfg.language,
-        "fi",
+        default_language(),
     )
+    language = normalize_language(language)
     voice_id = resolve_str(
         getattr(args, "voice", None),
         "AUDIOBOOKMAKER_VOICE",
         "",
         "",
     ) or None
-    # A configured voice is engine-specific (e.g. 'grandmom' is a Chatterbox voice
-    # and is invalid for edge). Only inherit cfg.voice_id when the engine was NOT
-    # overridden away from the configured engine; otherwise leave voice_id None so
-    # the resolved engine picks its own default_voice.
-    if voice_id is None and engine_id == cfg.engine_id:
-        voice_id = cfg.voice_id or None
     speed_keyword = resolve_str(
         getattr(args, "speed", None),
         "AUDIOBOOKMAKER_SPEED",
@@ -294,7 +326,9 @@ def _run_inner(
         "",
         "",
     ) or None
-    output_flag: Optional[str] = str(Path(output_flag_raw).expanduser()) if output_flag_raw else None
+    output_flag: Optional[str] = (
+        os.path.abspath(Path(output_flag_raw).expanduser())
+        if output_flag_raw else None)
 
     # Resolve output_mode: flag > env var > config > built-in default.
     # The config stores "single" / "chapters"; normalise "chapters" to
@@ -307,17 +341,76 @@ def _run_inner(
     )
     # Env var or config could still carry the legacy "chapters" token.
     output_mode = normalize_output_mode(output_mode)
-    if output_mode not in OUTPUT_MODE_CHOICES:
-        output_mode = "single"
+    if output_mode not in OUTPUT_MODE_CHOICES or sample_text is not None:
+        output_mode = "single"  # a sample is one file
+    mode_was_asked_for = bool(
+        getattr(args, "output_mode", None)
+        or os.environ.get("AUDIOBOOKMAKER_OUTPUT_MODE"))
 
     ref_audio_raw: Optional[str] = getattr(args, "ref_audio", None)
     ref_audio: Optional[str] = str(Path(ref_audio_raw).expanduser()) if ref_audio_raw else None
     voice_pack_raw: Optional[str] = getattr(args, "voice_pack", None)
-    voice_pack: Optional[str] = str(Path(voice_pack_raw).expanduser()) if voice_pack_raw else None
+    voice_pack: Optional[str] = None
+    if ref_audio and not Path(ref_audio).is_file():
+        return _bad_input(f"reference audio not found: {ref_audio}")
     chunk_chars: Optional[int] = getattr(args, "chunk_chars", None)
 
     # Resolve overwrite mode (default: replace — preserves legacy behaviour).
     overwrite: str = getattr(args, "overwrite", "replace") or "replace"
+
+    # Look up the engine first: which voice, output and options are possible
+    # depends on it, and a dry run should say what a real run would.
+    try:
+        from src import engine_registry  # noqa: F401
+        from src.tts_base import get_engine
+        engine = get_engine(engine_id)
+    except Exception as exc:
+        print(f"Error loading engine registry: {exc}", file=sys.stderr)
+        return EXIT_INTERNAL
+
+    if engine is None:
+        print(f"Error: unknown engine '{engine_id}'.", file=sys.stderr)
+        print("Run 'audiobookmaker engines list' to see available engines.", file=sys.stderr)
+        return EXIT_BAD_INPUT
+
+    problem = language_problem(engine, language)
+    if problem:
+        return _bad_input(problem)
+    if voice_id is None:
+        voice_id = saved_voice(engine, cfg.voice_id, language)
+
+    # A pack comes from the flag, or from the voice chosen in the app.
+    if voice_pack_raw and not engine.uses_subprocess:
+        return _bad_input(
+            f"--voice-pack needs the Chatterbox engine, not '{engine_id}'. "
+            "Add --engine chatterbox_grandmom.")
+    if not voice_pack_raw and (voice_id or "").startswith(VOICE_PACK_PREFIX):
+        voice_pack_raw = (voice_id or "").removeprefix(VOICE_PACK_PREFIX)
+    if voice_pack_raw:
+        voice_pack, problem = resolve_voice_pack(voice_pack_raw)
+        if voice_pack is None:
+            return _bad_input(problem)
+    if ref_audio and not engine.supports_voice_cloning:
+        return _bad_input(
+            f"--ref-audio needs an engine that copies a voice, not '{engine_id}'.")
+    if (not ref_audio and not voice_pack and engine.supports_voice_cloning
+            and isinstance(cfg.reference_audio, str) and cfg.reference_audio):
+        if Path(cfg.reference_audio).is_file():
+            ref_audio = cfg.reference_audio
+        else:
+            print(f"[config] the saved reference audio is gone: "
+                  f"{cfg.reference_audio}; using the default voice.",
+                  file=sys.stderr)
+
+    if output_mode == "per-chapter" and not engine.supports_per_chapter:
+        if mode_was_asked_for:
+            return _bad_input(
+                f"engine '{engine_id}' does not support per-chapter output. "
+                "Use --output-mode single or switch to edge.")
+        # The app's saved choice, which only some engines can follow.
+        print(f"[config] engine '{engine_id}' makes one MP3, not one per "
+              "chapter.", file=sys.stderr)
+        output_mode = "single"
 
     # Resolve output path. The "pdf" mode here means "file-based input —
     # derive the MP3 name from the file stem"; it applies to every file
@@ -325,18 +418,38 @@ def _run_inner(
     # auto-numbers. The label predates the multi-format input support.
     try:
         from src.synthesis_orchestrator import suggest_output_path
-        output_path = output_flag or suggest_output_path("pdf", input_path)
+        suggested = suggest_output_path("pdf", input_path)
+        if output_mode == "per-chapter":
+            planned = Path(suggested)
+            output_path = output_flag or str(
+                planned.with_name(f"{planned.stem}_chapters"))
+        else:
+            if output_flag_raw and output_flag:
+                # Checked now: ffmpeg would refuse the name after all the
+                # speech has been made.
+                target = Path(output_flag)
+                if target.is_dir() or output_flag_raw.endswith(("/", "\\")):
+                    output_flag = str(target / Path(suggested).name)
+                elif not target.suffix:
+                    output_flag = f"{output_flag}.mp3"
+                elif target.suffix.lower() != ".mp3":
+                    return _bad_input(
+                        f"--output must end in .mp3, not '{target.suffix}'.")
+            output_path = output_flag or suggested
+            if Path(output_path).is_dir():
+                return _bad_input(
+                    f"{output_path} is a folder. Choose another --output.")
         if sample_text is not None:
             # Override stem to add _sample suffix for the sample subcommand.
             from src.sample_helpers import compute_sample_output_path
-            base = output_flag or suggest_output_path("pdf", input_path)
-            output_path = compute_sample_output_path(base)
+            output_path = compute_sample_output_path(output_path)
     except Exception as exc:
         print(f"Error resolving output path: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
 
     # --overwrite skip: bail out early if the output already exists.
-    if overwrite == "skip" and Path(output_path).exists():
+    if overwrite == "skip" and _is_finished(
+            output_path, output_mode, input_path):
         if json_mode:
             print(
                 _json.dumps({"kind": "skipped", "output_path": output_path}),
@@ -347,12 +460,6 @@ def _run_inner(
         else:
             print(output_path, flush=True)
         return EXIT_OK
-
-    # --overwrite fresh: wipe the chunk cache so synthesis starts clean.
-    if overwrite == "fresh":
-        cache_dir = Path(output_path).parent / ".chunks"
-        if cache_dir.is_dir():
-            shutil.rmtree(cache_dir)
 
     if dry_run:
         _print_dry_run(
@@ -370,6 +477,15 @@ def _run_inner(
             is_sample=(sample_text is not None),
             json_mode=json_mode,
         )
+        try:
+            ready = engine.check_status()
+        except Exception as exc:
+            print(f"Error checking engine status: {exc}", file=sys.stderr)
+            return EXIT_INTERNAL
+        if not ready.available:
+            print(f"Warning: engine '{engine_id}' is not available, so a real "
+                  f"run would stop. {ready.reason or ''}".rstrip(),
+                  file=sys.stderr)
         return EXIT_OK
 
     # Disk-space preflight — mirrors the GUI check in gui_unified.py.
@@ -396,18 +512,14 @@ def _run_inner(
             text_chars = len(sample_text)
         else:
             try:
-                from src.synthesis_orchestrator import parse_book
-                text_chars = len(parse_book(input_path, ocr=False).full_text)
+                from src.synthesis_orchestrator import needs_ocr, parse_book
+                text = parse_book(input_path, ocr=False).full_text
+                text_chars = len(text)
+                scanned = not text.strip() and needs_ocr(input_path)
             except Exception as exc:
-                # Parse failed — synthesis will hit the same error and
-                # surface it properly. Skip the preflight loudly so the
-                # user sees that no disk check was performed.
-                print(
-                    f"[preflight] could not estimate disk requirement: {exc}; "
-                    "skipping disk-space check.",
-                    file=sys.stderr,
-                )
-                text_chars = 0
+                return _bad_input(f"could not read {input_path}: {exc}")
+            if not text.strip() and not scanned:
+                return _bad_input(f"there is no text in {input_path}")
         if text_chars > 0:
             ok, free_mb, need_mb = check_output_disk_space(
                 output_path, text_chars, engine_id
@@ -420,20 +532,6 @@ def _run_inner(
                     file=sys.stderr,
                 )
                 return EXIT_MISSING_DEP
-
-    # Load engine registry and look up the engine.
-    try:
-        from src import engine_registry  # noqa: F401
-        from src.tts_base import get_engine
-        engine = get_engine(engine_id)
-    except Exception as exc:
-        print(f"Error loading engine registry: {exc}", file=sys.stderr)
-        return EXIT_INTERNAL
-
-    if engine is None:
-        print(f"Error: unknown engine '{engine_id}'.", file=sys.stderr)
-        print("Run 'audiobookmaker engines list' to see available engines.", file=sys.stderr)
-        return EXIT_BAD_INPUT
 
     # Check engine availability.
     try:
@@ -448,15 +546,6 @@ def _run_inner(
             print(f"  Reason: {status.reason}", file=sys.stderr)
         return EXIT_MISSING_DEP
 
-    # Per-chapter compatibility check — fail fast before any heavy load.
-    if output_mode == "per-chapter" and not engine.supports_per_chapter:
-        print(
-            f"Error: engine '{engine_id}' does not support per-chapter output. "
-            "Use --output-mode single or switch to edge.",
-            file=sys.stderr,
-        )
-        return EXIT_BAD_INPUT
-
     # Dispatch to the right synthesis path.
     if engine.uses_subprocess:
         return _run_chatterbox(
@@ -467,6 +556,7 @@ def _run_inner(
             ref_audio=ref_audio,
             voice_pack=voice_pack,
             chunk_chars=chunk_chars,
+            fresh=(overwrite == "fresh"),
             sample_text=sample_text,
             json_mode=json_mode,
             quiet=quiet,
@@ -566,6 +656,42 @@ def _run_chatterbox(
     ref_audio: Optional[str],
     voice_pack: Optional[str],
     chunk_chars: Optional[int],
+    fresh: bool = False,
+    sample_text: Optional[str],
+    json_mode: bool,
+    quiet: bool,
+) -> int:
+    """Run the Chatterbox subprocess and put its MP3 at *output_path*."""
+    if sample_text is None:
+        return _run_chatterbox_in(
+            str(Path(output_path)), args, input_path=input_path,
+            language=language, output_path=output_path, ref_audio=ref_audio,
+            voice_pack=voice_pack, chunk_chars=chunk_chars, fresh=fresh,
+            sample_text=None, json_mode=json_mode, quiet=quiet)
+    # The runner makes a folder of its own, which a sample has no use for.
+    work = tempfile.mkdtemp(prefix="abm_sample_")
+    try:
+        return _run_chatterbox_in(
+            str(Path(work) / Path(output_path).name), args,
+            input_path=input_path, language=language, output_path=output_path,
+            ref_audio=ref_audio, voice_pack=voice_pack,
+            chunk_chars=chunk_chars, fresh=fresh, sample_text=sample_text,
+            json_mode=json_mode, quiet=quiet)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _run_chatterbox_in(
+    runner_target: str,
+    args: argparse.Namespace,
+    *,
+    input_path: str,
+    language: str,
+    output_path: str,
+    ref_audio: Optional[str],
+    voice_pack: Optional[str],
+    chunk_chars: Optional[int],
+    fresh: bool,
     sample_text: Optional[str],
     json_mode: bool,
     quiet: bool,
@@ -578,29 +704,17 @@ def _run_chatterbox(
         default_output_dir,
     )
 
-    ext = Path(input_path).suffix.lower()
-
-    if sample_text is not None:
-        req = ChatterboxRequest(
-            input_mode="pdf",
-            pdf_path=input_path,
-            text_override=sample_text,
-            output_path_hint=output_path,
-            reference_audio=ref_audio,
-            chunk_chars=chunk_chars or 300,
-            language=language,
-            voice_pack_path=voice_pack,
-        )
-    else:
-        req = ChatterboxRequest(
-            input_mode="pdf",
-            pdf_path=input_path,
-            output_path_hint=output_path,
-            reference_audio=ref_audio,
-            chunk_chars=chunk_chars or 300,
-            language=language,
-            voice_pack_path=voice_pack,
-        )
+    req = ChatterboxRequest(
+        input_mode="pdf",
+        pdf_path=input_path,
+        text_override=sample_text,
+        output_path_hint=runner_target,
+        reference_audio=ref_audio,
+        chunk_chars=chunk_chars or 300,
+        language=language,
+        voice_pack_path=voice_pack,
+        fresh=fresh,
+    )
 
     runner_script = runner_script_path()
     try:
@@ -627,7 +741,8 @@ def _run_chatterbox(
             ),
         }
         print(f"Error: {messages.get(kind, kind)}", file=sys.stderr)
-        return EXIT_MISSING_DEP
+        return (EXIT_MISSING_DEP if kind == "chatterbox_venv_missing"
+                else EXIT_BAD_INPUT)
     except Exception as exc:
         print(f"Error building Chatterbox runner: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
@@ -640,30 +755,58 @@ def _run_chatterbox(
         plan.runner.start()
 
         final_code = EXIT_OK
-        last_error: Optional[str] = None
+        made: Optional[str] = None  # the runner's own MP3, the last one named
+        done_event = None
+
+        def handle(ev) -> None:
+            nonlocal final_code, made, done_event
+            if ev.kind in ("chapter_done", "full_done") and ev.output_path:
+                made = ev.output_path
+            if ev.kind == "error":
+                final_code = EXIT_RUNTIME
+            elif ev.kind == "exit" and ev.returncode not in (0, None):
+                final_code = EXIT_RUNTIME
+            if ev.kind == "done":
+                done_event = ev  # told below, with the finished file's path
+                return
+            print_event(ev, json_mode=json_mode, quiet=quiet)
 
         while not plan.runner.finished:
             ev = plan.runner.poll_event(timeout=0.1)
             if ev is not None:
-                print_event(ev, json_mode=json_mode, quiet=quiet)
-                if ev.kind == "error":
-                    last_error = ev.raw_line
-                    final_code = EXIT_RUNTIME
-                elif ev.kind == "exit":
-                    if ev.returncode not in (0, None):
-                        final_code = EXIT_RUNTIME
+                handle(ev)
 
         # Drain any remaining events.
-        while True:
-            ev = plan.runner.poll_event(timeout=0.0)
-            if ev is None:
-                break
-            print_event(ev, json_mode=json_mode, quiet=quiet)
+        while (ev := plan.runner.poll_event(timeout=0.0)) is not None:
+            handle(ev)
 
         plan.runner.join(timeout=5.0)
-        return final_code
+        if final_code != EXIT_OK:
+            if quiet:
+                for line in plan.runner.tail_lines(15):
+                    print(line, file=sys.stderr)
+            return final_code
+        if made is None or done_event is None:
+            print("Error: the engine finished without making an MP3.",
+                  file=sys.stderr)
+            return EXIT_RUNTIME
+
+        source = Path(made)
+        target = Path(output_path).resolve()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.resolve() != target:
+                shutil.copy2(source, target)
+        except OSError as exc:
+            print(f"Error: the audiobook is at {source}, but it could not be "
+                  f"copied to {output_path}: {exc}", file=sys.stderr)
+            return EXIT_RUNTIME
+        print_event(replace(done_event, output_path=output_path),
+                    json_mode=json_mode, quiet=quiet)
+        return EXIT_OK
 
     except KeyboardInterrupt:
+        print("Cancelling. Finished chunks are kept.", file=sys.stderr)
         plan.runner.cancel()
         try:
             plan.runner.join(timeout=10.0)
