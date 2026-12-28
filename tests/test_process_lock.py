@@ -54,9 +54,10 @@ def test_live_holder_is_refused_then_released_on_death(lock_name: str) -> None:
         # Mutual exclusion: cannot acquire while the child holds it.
         with pytest.raises(LockHeld) as excinfo:
             single_ml_subprocess_lock(lock_name).acquire()
-        # owner_pid is the diagnostic PID read from the file; -1 if it couldn't
-        # be read (tolerated — the LockHeld itself is the load-bearing assertion).
-        assert excinfo.value.owner_pid in (holder.pid, -1)
+        # The runner waits for a known owner and goes ahead without one, so on
+        # Windows an unreadable PID meant two engines on one GPU.
+        assert excinfo.value.owner_pid == holder.pid
+        assert _lock_path(lock_name).stat().st_size < 64
     finally:
         holder.kill()
         holder.wait()

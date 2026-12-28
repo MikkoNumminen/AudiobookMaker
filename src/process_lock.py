@@ -137,6 +137,9 @@ class _MlSubprocessLock:
         # Record our PID in the file purely for the diagnostic message.
         try:
             os.ftruncate(fd, 0)
+            # Taking the lock left the file position at _WIN_LOCK_OFFSET. A
+            # PID written there is one nobody finds, in a file of 1 GiB.
+            os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, str(os.getpid()).encode("ascii"))
         except OSError:
             pass
