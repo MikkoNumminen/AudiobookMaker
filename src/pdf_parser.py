@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import itertools
+import threading
 import os
 import re
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -173,6 +176,8 @@ def _looks_like_heading(line: str) -> bool:
     if _CHAPTER_WORD_RE.match(line):
         return line[-1] not in ",;"
     if _NUMBERED_RE.match(line):
+        if re.match(r"\w+\)", line) and len(line.split()) > 5:
+            return False  # a step, not a title
         return line[-1] not in ".,;:"  # a numbered sentence or step
     if _ALL_CAPS_RE.match(line) and len(line) >= 4:
         return True
@@ -197,7 +202,10 @@ def _heading_positions(lines: list[str]) -> set[int]:
         starts_block = (
             previous < 0 or previous < i - 1 or previous in found
             or _ends_sentence(lines[previous]))
-        if starts_block and _looks_like_heading(line):
+        follows = lines[i + 1].lstrip()[:1] if i + 1 < len(lines) else ""
+        if (starts_block and _looks_like_heading(line)
+                # The sentence goes on: a list item, or first words in capitals.
+                and not (follows.islower() and not _CHAPTER_WORD_RE.match(line.strip()))):
             found.add(i)
             if previous in found:
                 # "1. Open the valve" right above "2. Fill the tank" is a list.
@@ -309,43 +317,109 @@ class _Line:
 _TEXT_FLAGS = fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP
 _SUPERSCRIPT, _BOLD = 1, 16  # span flags
 
-_SUPERSCRIPTS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+_SUPERSCRIPTS = str.maketrans("0123456789-\u2212\u2013", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻⁻")
 _BEFORE_NOTE_RE = re.compile(r"(?:[^\W\d_]{3}|[.,;:!?\"'»”’)\]]|(?<!\d)(?:1\d|20)\d\d)\s*$")
+_BEFORE_POWER_RE = re.compile(r"\b(?:sin|cos|tan|cot|log|sec|yds?)$", re.IGNORECASE)
+_NOTE = r"(?:\d{1,3}|[a-z]|[*†‡]+)"
+# "3", "1,2", "3-5", "[4]", "a", "*".
+NOTE_MARK_RE = re.compile(rf"[\[(]?\s*{_NOTE}(?:\s*[,;–—-]\s*{_NOTE})*\s*[\])]?")
+_POWER_RE = re.compile(r"[-\u2212\u2013]?\d+")
+_FRACTION_SLASHES = "/\u2044\u2215"
 
 
-def raised_digits(before: str, digits: str) -> str:
-    """What to read for small raised *digits*: nothing for a note mark.
+def raised_digits(before: str, raised: str, after: str = "") -> str:
+    """What to read for *raised* small print: nothing for a note mark.
 
     A note mark follows a word, a punctuation mark or a year. Read aloud it
     lands in the middle of the sentence, and "1850" with note 2 became 1852.
-    Anything else is a power or a unit, as in "m²".
+    A number with a slash after it is the top of a fraction. Any other number
+    is a power or a unit, as in "m²".
     """
-    if _BEFORE_NOTE_RE.search(before):
+    mark = raised.strip()
+    if mark.isdigit() and after.lstrip()[:1] and after.lstrip()[0] in _FRACTION_SLASHES:
+        return f" {mark}" if before[-1:].isdigit() else mark
+    power = _POWER_RE.fullmatch(mark)
+    if power and _BEFORE_POWER_RE.search(before):
+        return mark.translate(_SUPERSCRIPTS)
+    if NOTE_MARK_RE.fullmatch(mark) and _BEFORE_NOTE_RE.search(before):
         return ""
-    return digits.strip().translate(_SUPERSCRIPTS)
+    return mark.translate(_SUPERSCRIPTS) if power else raised
 
 
 def _page_lines(page) -> list[_Line]:
     lines: list[_Line] = []
+    directions: list[tuple[int, int]] = []
     for number, block in enumerate(page.get_text("dict", flags=_TEXT_FLAGS)["blocks"]):
         for line in block.get("lines", ()):
             text = ""
-            for span in line["spans"]:
+            spans = line["spans"]
+            for i, span in enumerate(spans):
                 part = span["text"]
-                if (span["flags"] & _SUPERSCRIPT and part.strip().isdigit()
-                        and text.strip()):
-                    part = raised_digits(text, part)
+                if span["flags"] & _SUPERSCRIPT and part.strip() and text.strip():
+                    after = "".join(s["text"] for s in spans[i + 1:i + 3])
+                    part = raised_digits(text, part, after)
                 text += part
+            text = text.replace("\u2044", "/").replace("\u2215", "/")
             if not text.strip():
                 continue
             widest = max(line["spans"], key=lambda span: len(span["text"].strip()))
-            x0, y0, x1, _y1 = line["bbox"]
+            # As the reader sees the page: a page may be stored on its side.
+            x0, y0, x1, _y1 = fitz.Rect(line["bbox"]) * page.rotation_matrix
+            directions.append(tuple(round(d) for d in line["dir"])
+                              if max(map(abs, line["dir"])) > 0.99 else (0, 0))
             lines.append(_Line(
                 text, x0, y0, x1, widest["size"],
                 all(s["flags"] & _BOLD for s in line["spans"] if s["text"].strip()),
                 number,
             ))
+    letters: dict[tuple[int, int], int] = {}
+    for line, direction in zip(lines, directions):
+        letters[direction] = letters.get(direction, 0) + len(line.text)
+    main = max(letters, key=lambda d: letters[d], default=None)
+    # A few lines across the text are a watermark or a mark in the margin. A
+    # whole table printed sideways is not.
+    if 0 < sum(d != main for d in directions) <= 3:
+        lines = [ln for ln, d in zip(lines, directions) if d == main]
     return lines
+
+
+def _join_initials(lines: list[_Line], words: Counter[str]) -> list[_Line]:
+    """Put a large first letter and the word beside it together.
+
+    *words* counts the words of the whole book. They tell "A mill" from
+    "After" where the printer left no space.
+    """
+    joined: list[_Line] = []
+    skip = False
+    for i, line in enumerate(lines):
+        if skip:
+            skip = False
+            continue
+        letter = line.text.strip()
+        beside = [
+            other for other in lines[i + 1:i + 3]
+            if other.x0 > line.x0 + line.size / 4
+            and line.y0 - other.size < other.y0 < line.y0 + line.size
+            and line.size > 1.5 * other.size
+        ]
+        if (len(letter) == 1 and letter.isupper() and beside
+                and beside[0] is lines[i + 1] and beside[0].text[:1].isalpha()):
+            first = beside[0]
+            gap = (first.x0 - beside[1].x0 if len(beside) == 2
+                   else first.x0 - line.x1 - first.size / 4)
+            apart = gap > 0.15 * first.size
+            word = re.match(r"[^\W\d_]+", first.text)[0].lower()
+            if words[letter.lower() + word]:
+                apart = False
+            elif words[word] > 1:
+                apart = True
+            space = " " if letter in "AIO" and apart else ""
+            joined.append(replace(
+                first, text=letter + space + first.text.lstrip(), bold=first.bold))
+            skip = True
+        else:
+            joined.append(line)
+    return joined
 
 
 # --- Page headers, footers and page numbers -------------------------------
@@ -360,8 +434,11 @@ _MARKED_PAGE_NUMBER_RE = re.compile(
 _ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}
 # A contents line: "The Mill ........ 12".
 _CONTENTS_LINE_RE = re.compile(r"(?:\.{4,}|(?:\. ){3,}|…{2,})[\s.]*\d+\s*$")
-# A line at a page edge is a header or footer when this many pages have it.
-_REPEATS = 3
+# A line at a page edge is a header or footer when this many pages near each
+# other have it. A line in larger letters, or one that is not set apart from
+# the text, needs more: "No." starts many pages of a novel.
+_REPEATS, _LARGE_REPEATS, _CLOSE_REPEATS = 3, 5, 8
+_NEAR_PAGES = 6
 
 
 def _roman(text: str) -> int:
@@ -387,31 +464,89 @@ def _edge_keys(text: str, page_num: int) -> list[str]:
     return keys
 
 
+def _rows(lines: list[_Line]) -> list[list[_Line]]:
+    """*lines* from the top down, those at the same height together."""
+    rows: list[list[_Line]] = []
+    for line in sorted(lines, key=lambda line: line.y0):
+        if rows and line.y0 - rows[-1][0].y0 < line.size / 2:
+            rows[-1].append(line)
+        else:
+            rows.append([line])
+    return rows
+
+
+def _edge_lines(
+    lines: list[_Line], body_size: float,
+) -> tuple[list[_Line], list[_Line]]:
+    """The lines at the top and bottom of a page: (set apart, other).
+
+    Set apart means smaller letters than the text, or a gap towards the text
+    that is clearly larger than the page's line distance.
+    """
+    rows = _rows(lines)
+    steps = sorted(b[0].y0 - a[0].y0 for a, b in zip(rows, rows[1:]))
+    usual = steps[len(steps) // 2] if len(steps) >= 6 else 1.5 * body_size
+    apart: list[_Line] = []
+    other: list[_Line] = []
+    for edge in (rows[:5], rows[::-1][:5]):
+        gaps = [abs(b[0].y0 - a[0].y0) for a, b in zip(edge, edge[1:])]
+        cut = 0
+        if gaps and max(gaps) > 1.6 * usual:
+            cut = gaps.index(max(gaps)) + 1
+        while cut < len(edge) and all(ln.size < 0.93 * body_size for ln in edge[cut]):
+            cut += 1
+        for i, row in enumerate(edge):
+            if i < cut:
+                apart += [ln for ln in row if ln not in apart]
+            elif i < 2:
+                other += row
+            if any(ln.size > 1.15 * body_size for ln in row):
+                break  # a title; what follows it belongs to it
+    return apart, [ln for ln in other if ln not in apart]
+
+
 def _drop_page_furniture(pages: list[tuple[int, list[_Line]]]) -> None:
     """Remove running headers, footers and page numbers from *pages*."""
-    edges: dict[int, list[_Line]] = {}
-    seen: dict[str, list[_Line]] = {}
-    for num, lines in pages:
-        by_height = sorted(lines, key=lambda line: line.y0)
-        edges[num] = by_height[:2] + by_height[2:][-2:]
-        for line in edges[num]:
+    body_size = _body_size(pages)
+    letters = {True: 0, False: 0}
+    for _num, lines in pages:
+        for line in lines:
+            letters[line.bold] += len(line.text)
+    bold_text = letters[True] > letters[False]
+    edges = {num: _edge_lines(lines, body_size) for num, lines in pages}
+    seen: dict[str, list[tuple[int, _Line]]] = {}
+    for num, (apart, other) in edges.items():
+        for line in apart + other:
             for key in _edge_keys(line.text, num):
-                seen.setdefault(key, []).append(line)
-    for num, lines in pages:
-        for line in edges[num]:
-            text = line.text.strip()
-            if _MARKED_PAGE_NUMBER_RE.match(text) or text == str(num):
-                lines.remove(line)
+                seen.setdefault(key, []).append((num, line))
+
+    def is_furniture(line: _Line, num: int, is_apart: bool) -> bool:
+        text = " ".join(line.text.split())
+        large = line.size > 1.15 * body_size
+        if _MARKED_PAGE_NUMBER_RE.match(text) or text == str(num):
+            return True
+        if is_apart and text.isdigit() and len(text) <= 3 and not large:
+            return True
+        for key in _edge_keys(text, num):
+            if "<" in key and (large or line.bold and not bold_text):
+                continue  # "Day 3", "Lesson 3": a title that counts too
+            same = seen[key]
+            near = {n for n, _line in same if abs(n - num) <= _NEAR_PAGES}
+            needed = (_CLOSE_REPEATS if not is_apart
+                      else _LARGE_REPEATS if large else _REPEATS)
+            if len(near) < needed:
                 continue
-            for key in _edge_keys(line.text, num):
-                same = seen[key]
-                if len(same) < _REPEATS:
-                    continue
-                # The chapter's own heading, repeated above its later pages.
-                if line is same[0] and line.size > 1.15 * same[-1].size:
-                    continue
-                lines.remove(line)
-                break
+            # The chapter's own heading, repeated above its later pages.
+            if line is same[0][1] and line.size > 1.15 * same[-1][1].size:
+                continue
+            return True
+        return False
+
+    for num, lines in pages:
+        apart, other = edges[num]
+        drop = [ln for ln in apart if is_furniture(ln, num, True)]
+        drop += [ln for ln in other if is_furniture(ln, num, False)]
+        lines[:] = [ln for ln in lines if not any(ln is d for d in drop)]
 
 
 # --- Paragraphs ------------------------------------------------------------
@@ -424,6 +559,17 @@ def _is_short(line: _Line, page: list[_Line]) -> bool:
     edge = ends[-(-3 * (len(ends) - 1) // 4)]
     left = min(other.x0 for other in column)
     return line.x1 < edge - 0.2 * (edge - left)
+
+
+# After these the sentence goes on, whatever the next line starts with.
+_OPEN_END_RE = re.compile(
+    r"(?:\b(?:mr|mrs|ms|dr|prof|st|esim|ks|vrt|nk|ns|ko|ss?|pp?|vol|fig|cf|vs|"
+    r"tri|fil|dos|toim|huom)|\b(?-i:[A-ZÅÄÖ]))\.$", re.IGNORECASE)
+
+
+def _line_distance(page: list[_Line]) -> float:
+    steps = sorted(b.y0 - a.y0 for a, b in zip(page, page[1:]) if b.y0 - a.y0 > 1)
+    return steps[len(steps) // 2] if len(steps) >= 4 else 0.0
 
 
 def _is_new_paragraph(above: _Line, line: _Line, page: list[_Line]) -> bool:
@@ -439,7 +585,15 @@ def _is_new_paragraph(above: _Line, line: _Line, page: list[_Line]) -> bool:
         if _ends_sentence(above.text):
             return line.x0 > above.x0 + above.size / 2  # indented
         return other_style and _is_short(above, page)
-    return _ends_sentence(above.text) or other_style or _is_short(above, page)
+    if other_style or _is_short(above, page):
+        return True
+    if not _ends_sentence(above.text) or _OPEN_END_RE.search(above.text.rstrip()):
+        return False
+    # With wide line spacing every line is a block of its own.
+    if (above in page and line in page
+            and 0 < line.y0 - above.y0 <= 1.1 * _line_distance(page)):
+        return line.x0 > above.x0 + above.size / 2
+    return True
 
 
 _NOTE_STARTS = frozenset("0123456789*†‡")
@@ -455,20 +609,29 @@ def _body_size(pages: list[tuple[int, list[_Line]]]) -> float:
     return max(letters, key=lambda size: letters[size], default=0.0)
 
 
-def _footnote_lines(lines: list[_Line], body_size: float) -> int:
-    """How many lines at the end of a page are footnotes in small print.
+def _split_footnotes(
+    lines: list[_Line], body_size: float,
+) -> tuple[list[_Line], list[_Line]]:
+    """(text, footnotes) of a page. Footnotes are small print that starts with
+    a mark and has text above it, but none below it, in its own column.
 
     Read where they stand, they cut the sentence that goes on over the page
-    turn. They are read after its paragraph instead.
+    turn or in the next column. They are read after its paragraph instead.
     """
-    count = found = 0
-    for line in reversed(lines):
-        if line.size > 0.93 * body_size:
-            break
-        count += 1
-        if line.text.lstrip()[:1] in _NOTE_STARTS:
-            found = count
-    return found if found < len(lines) else 0
+    text: list[_Line] = []
+    notes: list[_Line] = []
+    for small, group in itertools.groupby(
+            lines, key=lambda line: line.size <= 0.93 * body_size):
+        run = list(group)
+        if small and run[0].text.lstrip()[:1] in _NOTE_STARTS:
+            column = [ln for ln in lines if ln.size > 0.93 * body_size
+                      and ln.x0 < run[0].x1 and ln.x1 > run[0].x0]
+            above = sum(ln.y0 < run[0].y0 for ln in column)
+            if above >= 3 and above == len(column):
+                notes += run
+                continue
+        text += run
+    return text, notes
 
 
 def _pages_to_text(pages: list[tuple[int, list[_Line]]]) -> list[tuple[int, str]]:
@@ -485,8 +648,8 @@ def _pages_to_text(pages: list[tuple[int, list[_Line]]]) -> list[tuple[int, str]
     notes: list[str] = []  # footnotes waiting for the paragraph to end
     for num, lines in pages:
         out: list[str] = []
-        body_lines = len(lines) - _footnote_lines(lines, body_size)
-        for line in lines[:body_lines]:
+        text_lines, note_lines = _split_footnotes(lines, body_size)
+        for line in text_lines:
             if _CONTENTS_LINE_RE.search(line.text):
                 continue
             if above is not None and _is_new_paragraph(above, line, above_page):
@@ -494,10 +657,12 @@ def _pages_to_text(pages: list[tuple[int, list[_Line]]]) -> list[tuple[int, str]
                 notes = []
             out.append(line.text)
             above, above_page = line, lines
-        for line in lines[body_lines:]:
+        for line in note_lines:
             if notes and line.text.lstrip()[:1] in _NOTE_STARTS:
                 notes.append("")
-            notes.append(line.text)
+            # The invisible mark keeps "1) See ..." from being taken for a
+            # chapter heading. clean_text removes it.
+            notes.append("\u2060" + line.text)
         result.append((num, "\n".join(out)))
     if notes:
         num, text = result[-1]
@@ -518,10 +683,33 @@ def _extract_pages(doc) -> tuple[list[tuple[int, list[_Line]]], list[int]]:
         lines = _page_lines(page)
         if lines:
             pages.append((page_num + 1, lines))
+            if len(lines) <= 2 and _shows_a_scan(page):
+                scanned.append(page_num + 1)
         elif (page.get_images()
               or len(page.get_drawings()) > _OUTLINED_TEXT_DRAWINGS):
             scanned.append(page_num + 1)
-    return pages, scanned
+    _restore_hyphens(pages)
+    words = Counter(
+        word for _num, lines in pages for line in lines
+        for word in re.findall(r"[^\W\d_]+", line.text.lower()))
+    return [(num, _join_initials(lines, words)) for num, lines in pages], scanned
+
+
+def _shows_a_scan(page) -> bool:
+    """True when one image covers the page. Its few words are only a stamp."""
+    area = abs(page.rect)
+    return any(abs(fitz.Rect(info["bbox"]) & page.rect) > 0.8 * area
+               for info in page.get_image_info())
+
+
+def _restore_hyphens(pages: list[tuple[int, list[_Line]]]) -> None:
+    """Some programs store every printed hyphen as a soft one, which would be
+    dropped: "1939-1945" became one number."""
+    lines = [line for _num, page in pages for line in page]
+    if (any("\u00ad" in line.text for line in lines)
+            and not any("-" in line.text for line in lines)):
+        for line in lines:
+            line.text = line.text.replace("\u00ad", "-")
 
 
 def scanned_pages(file_path: str | Path) -> list[int]:
@@ -583,13 +771,17 @@ def _hide_ocr_console_windows() -> None:
     sp.Popen = functools.partial(subprocess.Popen, creationflags=flags)
 
 
+# ocrmypdf runs one job at a time in a process.
+_OCR_LOCK = threading.Lock()
+
+
 def _run_ocr_fallback(
     source_path: str,
     ocr_language: str,
     cache_dir: Path | None,
     pages: list[int] | None = None,
 ) -> Path | None:
-    """Run ocrmypdf in --skip-text mode. Return the OCR'd PDF path, or None
+    """Run ocrmypdf on *pages*. Return the OCR'd PDF path, or None
     if OCR is unavailable / failed.
 
     Cached results are returned without re-running. ``ocr_language`` is the
@@ -606,7 +798,21 @@ def _run_ocr_fallback(
         return None
     setup_ocr_path()  # the CLI has no start-up step that does this
 
+    # One at a time. After Cancel the reading goes on in the background, and
+    # the next Convert of the same book can use its result.
+    with _OCR_LOCK:
+        return _ocr_pages(source_path, ocr_language, cache_dir, pages)
+
+
+def _ocr_pages(
+    source_path: str, ocr_language: str, cache_dir: Path | None,
+    pages: list[int] | None,
+) -> Path | None:
     output_path = _ocr_cache_path(source_path, cache_dir, ocr_language)
+    if pages:
+        # Other pages than an earlier version read: another result.
+        mark = hashlib.sha256(",".join(map(str, pages)).encode()).hexdigest()[:8]
+        output_path = output_path.with_name(f"{output_path.stem}_{mark}.pdf")
     if output_path.exists():
         logger.info("Using cached OCR'd PDF: %s", output_path)
         return output_path
@@ -621,9 +827,11 @@ def _run_ocr_fallback(
     # Plain PDF output and no optimizing: only the text is used. Threads, as a
     # worker process would start a second copy of the installed app.
     kwargs: dict = {
-        "skip_text": True, "output_type": "pdf", "optimize": 0,
+        "output_type": "pdf", "optimize": 0,
         "progress_bar": False, "use_threads": True,
     }
+    # The listed pages are scans even if a line of text is stamped on them.
+    kwargs["force_ocr" if pages else "skip_text"] = True
     if ocr_language:
         kwargs["language"] = ocr_language
     if pages:
@@ -703,6 +911,8 @@ def parse_pdf(
         if ocr_pdf is not None:
             with fitz.open(str(ocr_pdf)) as ocr_doc:
                 pages, unread = _extract_pages(ocr_doc)
+            readable = {num for num, _lines in pages}
+            unread = [num for num in unread if num not in readable]
 
     chapters = name_only_chapter(
         _split_into_chapters(_pages_to_text(pages)), metadata.title)

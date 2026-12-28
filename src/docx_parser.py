@@ -49,6 +49,7 @@ Strategy:
 from __future__ import annotations
 
 import logging
+import posixpath
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -61,6 +62,7 @@ from src.pdf_parser import (
     _split_into_chapters,
     clean_text,
     name_only_chapter,
+    raised_digits,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,10 +75,17 @@ logger = logging.getLogger(__name__)
 # WordprocessingML + package namespaces. A ``.docx`` always uses these fixed
 # URIs regardless of the authoring application, so hardcoding them is safe.
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _DC = "{http://purl.org/dc/elements/1.1/}"
+# "Strict Open XML Document" in Word's Save as list uses other names for the
+# same things.
+_STRICT_NAMES = (
+    (b"http://purl.oclc.org/ooxml/wordprocessingml/main", _W[1:-1].encode()),
+    (b"http://purl.oclc.org/ooxml/officeDocument/math", _M[1:-1].encode()),
+)
 
-# ZIP members we read. Both are mandated by the OOXML package format; the
-# core-properties part is technically optional, so we tolerate its absence.
+# ZIP members we read, under their usual names. The package says where the
+# first and the last really are, see _linked_part.
 _DOCUMENT_PART = "word/document.xml"
 _CORE_PROPS_PART = "docProps/core.xml"
 _STYLES_PART = "word/styles.xml"
@@ -116,6 +125,30 @@ def _read_part(zf: zipfile.ZipFile, name: str) -> bytes | None:
         return None
 
 
+def _linked_part(zf: zipfile.ZipFile, source: str, kind: str, usual: str) -> str:
+    """Name of the part of *kind* that *source* points to ("" is the package)."""
+    folder, _, name = source.rpartition("/")
+    rels = _read_part(zf, f"{folder}/_rels/{name}.rels".lstrip("/"))
+    try:
+        links = list(ET.fromstring(rels)) if rels else []
+    except ET.ParseError:
+        links = []
+    for link in links:
+        if (link.get("Type") or "").endswith(f"/{kind}"):
+            target = link.get("Target") or ""
+            path = target.lstrip("/") if target.startswith("/") else (
+                posixpath.normpath(posixpath.join(folder, target)))
+            if path in zf.namelist():
+                return path
+    return usual
+
+
+def _is_on(properties: ET.Element | None, name: str) -> bool:
+    """True when the run property *name* is set and not switched off."""
+    node = properties.find(_W + name) if properties is not None else None
+    return node is not None and node.get(_W + "val") not in ("0", "false", "off")
+
+
 def _paragraph_text(paragraph: ET.Element) -> str:
     """Return the visible text of a ``<w:p>`` paragraph.
 
@@ -129,16 +162,40 @@ def _paragraph_text(paragraph: ET.Element) -> str:
     across a tab or break.
 
     The subtrees in ``_NOT_READ`` are skipped, and so is a text box, whose
-    paragraphs :func:`_paragraphs` returns on their own.
+    paragraphs :func:`_paragraphs` returns on their own. Raised numbers go
+    through ``raised_digits`` as in the other formats, and hidden text is not
+    read.
     """
     parts: list[str] = []
+    raised: set[int] = set()  # indices of *parts* set as superscript
 
     def collect(element: ET.Element) -> None:
+        if element.tag == _W + "r":
+            properties = element.find(_W + "rPr")
+            if _is_on(properties, "vanish"):
+                return
+            align = (properties.find(_W + "vertAlign")
+                     if properties is not None else None)
+            if align is not None and align.get(_W + "val") == "superscript":
+                parts.append("".join(t.text or "" for t in element.iter(_W + "t")))
+                raised.add(len(parts) - 1)
+                return
+        elif element.tag == _M + "f":
+            for node in element:
+                if node.tag == _M + "den":
+                    parts.append("/")
+                if node.tag in (_M + "num", _M + "den"):
+                    collect(node)
+            return
+        elif element.tag == _M + "sup":
+            parts.append("".join(t.text or "" for t in element.iter(_M + "t")))
+            raised.add(len(parts) - 1)
+            return
         for node in element:
             tag = node.tag
             if tag in _NOT_READ or tag == _W + "txbxContent":
                 continue
-            if tag == _W + "t":
+            if tag in (_W + "t", _M + "t"):
                 parts.append(node.text or "")
             elif tag == _W + "tab":
                 parts.append("\t")
@@ -149,13 +206,25 @@ def _paragraph_text(paragraph: ET.Element) -> str:
             collect(node)
 
     collect(paragraph)
-    return "".join(parts)
+    text = ""
+    for i, part in enumerate(parts):
+        if i in raised and part.strip() and text.strip():
+            part = raised_digits(text, part, "".join(parts[i + 1:i + 3]))
+        text += part
+    return text.replace("\u2044", "/")
+
+
+def _is_contents_list(block: ET.Element) -> bool:
+    """True for the table of contents Word makes by itself."""
+    return block.tag == _W + "sdt" and any(
+        node.get(_W + "val") == "Table of Contents"
+        for node in block.iterfind(f"{_W}sdtPr/{_W}docPartObj/{_W}docPartGallery"))
 
 
 def _paragraphs(element: ET.Element):
     """Yield every paragraph under *element* once, an outer one first."""
     for child in element:
-        if child.tag in _NOT_READ:
+        if child.tag in _NOT_READ or _is_contents_list(child):
             continue
         if child.tag == _W + "p":
             yield child
@@ -196,23 +265,39 @@ def _heading_style_ids(styles_xml: bytes | None) -> set[str]:
     return ids
 
 
+def _contents_style_ids(styles_xml: bytes | None) -> set[str]:
+    """Ids of the styles for lines of a table of contents, in any language."""
+    names = {f"toc{level}" for level in range(1, 10)} | {"tocheading"}
+    try:
+        root = ET.fromstring(styles_xml) if styles_xml else None
+    except ET.ParseError:
+        root = None
+    if root is None:
+        return names
+    return names | {
+        _normal_name(style.get(_W + "styleId")) for style in root.iter(_W + "style")
+        if (name := style.find(_W + "name")) is not None
+        and _normal_name(name.get(_W + "val")) in names}
+
+
 def _normal_name(name: str | None) -> str:
     return (name or "").lower().replace(" ", "")
 
 
-def _is_heading_paragraph(paragraph: ET.Element, heading_ids: set[str]) -> bool:
-    """True if the paragraph's style id marks it as a heading."""
+def _has_style(paragraph: ET.Element, style_ids: set[str]) -> bool:
+    """True if the paragraph's style is one of *style_ids*."""
     p_pr = paragraph.find(_W + "pPr")
     if p_pr is None:
         return False
     p_style = p_pr.find(_W + "pStyle")
     if p_style is None:
         return False
-    return _normal_name(p_style.get(_W + "val")) in heading_ids
+    return _normal_name(p_style.get(_W + "val")) in style_ids
 
 
 def _extract_paragraphs(
     document_root: ET.Element, heading_ids: set[str],
+    contents_ids: set[str] = frozenset(),
 ) -> list[tuple[str, bool]]:
     """Return ``(text, is_heading)`` for every paragraph in body order.
 
@@ -226,9 +311,11 @@ def _extract_paragraphs(
         return []
     paragraphs: list[tuple[str, bool]] = []
     for paragraph in _paragraphs(body):
+        if _has_style(paragraph, contents_ids):
+            continue
         paragraphs.append((
             _paragraph_text(paragraph),
-            _is_heading_paragraph(paragraph, heading_ids),
+            _has_style(paragraph, heading_ids),
         ))
     return paragraphs
 
@@ -367,9 +454,11 @@ def parse_docx(file_path: str | Path) -> ParsedBook:
 
     try:
         with zipfile.ZipFile(file_path) as zf:
-            document_xml = _read_part(zf, _DOCUMENT_PART)
+            main_part = _linked_part(zf, "", "officeDocument", _DOCUMENT_PART)
+            document_xml = _read_part(zf, main_part)
             core_props_xml = _read_part(zf, _CORE_PROPS_PART)
-            styles_xml = _read_part(zf, _STYLES_PART)
+            styles_xml = _read_part(
+                zf, _linked_part(zf, main_part, "styles", _STYLES_PART))
     except (zipfile.BadZipFile, OSError) as exc:
         # BadZipFile: not a ZIP. OSError (PermissionError, IsADirectoryError,
         # …): the path exists but cannot be opened. Both map to the same
@@ -381,6 +470,9 @@ def parse_docx(file_path: str | Path) -> ParsedBook:
         raise ValueError(
             f"Cannot open DOCX (missing {_DOCUMENT_PART}): {file_path}"
         )
+    for strict, usual in _STRICT_NAMES:
+        document_xml = document_xml.replace(strict, usual)
+        styles_xml = styles_xml.replace(strict, usual) if styles_xml else None
 
     try:
         document_root = ET.fromstring(document_xml)
@@ -388,7 +480,8 @@ def parse_docx(file_path: str | Path) -> ParsedBook:
         raise ValueError(f"Cannot parse DOCX document body: {file_path}") from exc
 
     paragraphs = _extract_paragraphs(
-        document_root, _heading_style_ids(styles_xml))
+        document_root, _heading_style_ids(styles_xml),
+        _contents_style_ids(styles_xml))
     chapters = _build_chapters(paragraphs)
     metadata = _extract_metadata(core_props_xml, file_path, len(chapters))
 

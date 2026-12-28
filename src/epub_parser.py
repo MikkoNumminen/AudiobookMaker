@@ -40,6 +40,7 @@ from src.pdf_parser import (
     EmptyPDFError,
     ParsedBook,
     clean_text,
+    NOTE_MARK_RE,
     raised_digits,
 )
 
@@ -76,13 +77,37 @@ _BLOCK_TAGS = frozenset("""
     thead tr ul
 """.split())
 # "rt" and "rp" hold the pronunciation written above East Asian characters.
-_SKIPPED_TAGS = frozenset("head script style template rt rp".split())
+_SKIPPED_TAGS = frozenset("title script style template rt rp".split())
+
+
+_PAGE_NUMBER_CLASSES = frozenset(
+    "pagenum pageno pagenumber page-number page_number".split())
 
 
 def _is_marker(tag: Tag) -> bool:
     """True for a link to a note and for a printed page's number."""
     kinds = f"{tag.get('epub:type') or ''} {tag.get('role') or ''}"
-    return "noteref" in kinds or "pagebreak" in kinds
+    if "noteref" in kinds or "pagebreak" in kinds:
+        return True
+    classes = tag.get("class") or []
+    return (any(c.lower() in _PAGE_NUMBER_CLASSES for c in classes)
+            and len(tag.get_text("", strip=True)) < 12)
+
+
+def _is_note_link(tag: Tag, before: str) -> bool:
+    """True for a link such as "2" or "[2]" right behind a word or a stop.
+
+    A link with a space before it can be a reference: "see page 12".
+    """
+    text = tag.get_text("", strip=True)
+    if not NOTE_MARK_RE.fullmatch(text):
+        return False
+    if text[0] in "[(" and text[-1] in "])" and text[1:-1].strip().isdigit():
+        return True
+    last = before[-1:]
+    if not (last.isalnum() or last in ".,;:!?\"'\u00bb\u201d\u2019)]") or not last:
+        return False
+    return not any(c.isalpha() for c in text) or raised_digits(before, text) == ""
 
 
 def _paragraphs(root: Tag) -> list[str]:
@@ -98,32 +123,47 @@ def _paragraphs(root: Tag) -> list[str]:
                 paragraphs.append(piece)
         parts.clear()
 
-    def walk(node: Tag) -> None:
-        for child in node.children:
-            if isinstance(child, Tag):
-                name = (child.name or "").lower()
-                if name in _SKIPPED_TAGS or _is_marker(child):
-                    continue
-                if name == "br":
-                    parts.append("\n")
-                elif name in _BLOCK_TAGS:
-                    end_paragraph()
-                    walk(child)
-                    end_paragraph()
-                elif name == "sup" and re.fullmatch(
-                        r"[\[(]?\s*(?:\d{1,3}|[*†‡]+)\s*[\])]?",
-                        child.get_text("", strip=True)):
-                    if not child.find("a") and node.name != "a":
-                        parts.append(raised_digits(
-                            "".join(parts), child.get_text("", strip=True)))
-                else:
-                    walk(child)
-            elif type(child) in (NavigableString, CData):  # not a comment
+    # Not recursive: a page whose tags are never closed is nested as deep as it
+    # has paragraphs.
+    stack = [(iter(root.children), False)]
+    while stack:
+        nodes, is_block = stack[-1]
+        child = next(nodes, None)
+        if child is None:
+            stack.pop()
+            if is_block:
+                end_paragraph()
+            continue
+        if not isinstance(child, Tag):
+            if type(child) in (NavigableString, CData):  # not a comment
                 parts.append(re.sub(r"\s+", " ", str(child)))
-
-    walk(root)
+            continue
+        name = (child.name or "").lower()
+        if name in _SKIPPED_TAGS or _is_marker(child):
+            continue
+        if name == "a" and _is_note_link(child, "".join(parts[-4:])):
+            continue
+        if name == "br":
+            parts.append("\n")
+            continue
+        if name == "sup":
+            text = child.get_text("", strip=True)
+            before = "".join(parts)
+            following = child.next_sibling
+            after = following.get_text() if following is not None else ""
+            read = raised_digits(before, text, after)
+            linked = child.find("a") or (child.parent and child.parent.name == "a")
+            if NOTE_MARK_RE.fullmatch(text) and linked and not any(
+                    c.isalpha() for c in text):
+                continue
+            if read != text:
+                parts.append(read)
+                continue
+        if name in _BLOCK_TAGS:
+            end_paragraph()
+        stack.append((iter(child.children), name in _BLOCK_TAGS))
     end_paragraph()
-    return paragraphs
+    return [p.replace("\u2044", "/") for p in paragraphs]
 
 
 # ---------------------------------------------------------------------------
@@ -241,8 +281,8 @@ def _decode_item(item: epub.EpubItem) -> str:
     """Return the item's HTML content as a ``str``.
 
     The bytes as they are in the file: ebooklib's ``get_content`` assumes
-    UTF-8 and drops the page's head. The declared encoding is used if it
-    fits. Otherwise the page is UTF-8, where stray Windows-1252 bytes from a
+    UTF-8 and drops the page's head. A page that is valid UTF-8 is read as
+    that, then the declared encoding is tried. Stray Windows-1252 bytes from a
     careless publisher are read as such.
     """
     raw = item.content if isinstance(item.content, bytes) else item.get_content()
@@ -250,11 +290,21 @@ def _decode_item(item: epub.EpubItem) -> str:
         return str(raw)
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return raw.decode("utf-16", errors="replace")
+    # Almost nothing else is valid UTF-8 by accident, while old labels are
+    # common on pages that were converted to UTF-8 later.
+    lossy = raw.decode("utf-8-sig", errors="replace")
+    damaged = lossy.count("\ufffd")
+    if not damaged:
+        return lossy
     declared = _DECLARED_ENCODING_RE.search(raw[:1024])
+    if sum(1 for c in lossy if c > "\x7f") - damaged > damaged:
+        declared = None  # UTF-8 with a few stray bytes
     if declared:
         name = declared[1].decode("ascii").lower()
         if name in ("iso-8859-1", "latin-1", "latin1", "us-ascii"):
             name = "cp1252"  # what such files really contain
+        elif name.startswith(("utf-16", "utf-32", "utf16", "utf32")):
+            name = "utf-8"  # the label itself could be read, so it is not
         try:
             return raw.decode(name)
         except (LookupError, UnicodeDecodeError):
@@ -312,6 +362,16 @@ def _encrypted_files(file_path: str) -> set[str]:
     }
 
 
+_PAGE_NAMES = (".xhtml", ".html", ".htm")
+
+
+def _is_page(item: epub.EpubItem) -> bool:
+    """True for a page of the reading order, also under an old type name."""
+    return (item.get_type() == ITEM_DOCUMENT
+            or item.media_type in ("text/html", "text/x-oeb1-document", "application/xml")
+            or (item.file_name or "").lower().endswith(_PAGE_NAMES))
+
+
 def parse_epub(file_path: str | Path) -> ParsedBook:
     """Parse an EPUB file into a :class:`ParsedBook`.
 
@@ -359,9 +419,14 @@ def parse_epub(file_path: str | Path) -> ParsedBook:
         try:
             item_id = entry[0] if isinstance(entry, tuple) else entry
             item = book.get_item_with_id(item_id)
-            if item is not None and item.get_type() == ITEM_DOCUMENT:
+            if item is None:
+                continue
+            if _is_page(item):
                 document_items.append(item)
                 seen_ids.add(item.id)
+            else:
+                logger.warning("EPUB page of an unknown type left out: %s (%s)",
+                               item.file_name, item.media_type)
         except Exception as exc:
             logger.warning(
                 "EPUB spine iteration failed at chapter %d: %s", i, exc
@@ -370,7 +435,9 @@ def parse_epub(file_path: str | Path) -> ParsedBook:
     # Append any documents not in the spine so we don't silently drop
     # valid content (rare, but happens in hand-crafted EPUBs).
     for item in book.get_items():
-        if item.get_type() == ITEM_DOCUMENT and item.id not in seen_ids:
+        if item.id not in seen_ids and (
+                item.get_type() == ITEM_DOCUMENT
+                or (item.file_name or "").lower().endswith(_PAGE_NAMES)):
             document_items.append(item)
     # The table of contents is for the eye, wherever the book keeps it.
     document_items = [
@@ -387,7 +454,7 @@ def parse_epub(file_path: str | Path) -> ParsedBook:
         # U+FFFD marks a character the book's own maker already lost.
         html = _decode_item(item).replace("\ufffd", "")
         soup = BeautifulSoup(html, "html.parser")
-        text = clean_text("\n\n".join(_paragraphs(soup)))
+        text = clean_text("\n\n".join(_paragraphs(soup.body or soup)))
         if not any(c.isalnum() for c in text):
             continue
         waiting.append(text)
