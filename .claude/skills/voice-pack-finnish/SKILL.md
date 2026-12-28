@@ -335,7 +335,7 @@ Package the ref clip directly. No training, no dataset export.
 
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_package.py \
-  --out .local/voice_packs/speaker_00_few_shot \
+  --out .local/voice_packs \
   --name "speaker_00_local" \
   --language fi \
   --tier few_shot \
@@ -405,7 +405,7 @@ on a fully converged run; > 4.0 means under-fit.
 
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_package.py \
-  --out .local/voice_packs/speaker_00_lora \
+  --out .local/voice_packs \
   --name "speaker_00_local" \
   --language fi \
   --tier reduced_lora \
@@ -417,7 +417,8 @@ on a fully converged run; > 4.0 means under-fit.
 
 Required flags (per `voice_pack_package.py --help`):
 
-- `--out` — pack root directory (in `.local/`).
+- `--out` — the folder that holds the packs (in `.local/`). The pack gets
+  a folder of its own in it, named after `--name`.
 - `--name` — display name. Generic per-speaker label, never the target's
   real name.
 - `--tier` — `full_lora` / `reduced_lora` / `few_shot`. Match the tier
@@ -487,7 +488,7 @@ Then synthesize. The command depends on which branch you took in Step 5.
   --text-file .local/voice_runs/test_text.txt \
   --out .local/voice_runs/synth_speaker_00 \
   --ref-audio .local/voice_runs/refs/SPEAKER_00.wav \
-  --voice-pack .local/voice_packs/speaker_00_lora \
+  --voice-pack .local/voice_packs/speaker_00_local \
   --language fi --device cuda --takes 3
 ```
 
@@ -509,7 +510,7 @@ and writes `report.json` with what was heard in every take:
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_say.py \
   --text-file .local/voice_runs/test_text.txt \
-  --voice-pack .local/voice_packs/speaker_00_lora \
+  --voice-pack .local/voice_packs/speaker_00_local \
   --out .local/voice_runs/say_speaker_00 --takes 3
 ```
 

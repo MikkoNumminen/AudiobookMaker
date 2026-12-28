@@ -1257,7 +1257,12 @@ def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
     ensure_alignment_empty_guard()
 
     import torch
-    from generate_chatterbox_audiobook import _load_engine
+    from generate_chatterbox_audiobook import _load_engine, _voice_problem
+
+    problem = _voice_problem(args.voice_pack, args.ref_audio, lang)
+    if problem:
+        print(f"[error] {problem}", file=sys.stderr)
+        return 2
 
     device = args.device
     if device == "auto":

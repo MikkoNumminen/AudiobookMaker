@@ -254,8 +254,11 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as exc:
         print(f"voice_pack_say: {exc}", file=sys.stderr)
         return 2
-    if not args.voice_pack.is_dir():
-        print(f"voice_pack_say: no voice pack at {args.voice_pack}", file=sys.stderr)
+    import generate_chatterbox_audiobook as gca
+
+    problem = gca._voice_problem(args.voice_pack, args.ref_audio, args.language)
+    if problem:
+        print(f"voice_pack_say: {problem}", file=sys.stderr)
         return 2
     (args.out / "takes").mkdir(parents=True, exist_ok=True)
 

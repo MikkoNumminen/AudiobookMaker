@@ -840,7 +840,8 @@ class TestMainEngineLoadFailure:
             ), patch.object(
                 gca, "parse_args",
                 return_value=SimpleNamespace(
-                    dry_run=False, selftest=False, chunk_chars=300),
+                    dry_run=False, selftest=False, chunk_chars=300,
+                    voice_pack=None, ref_audio=None, language="fi"),
             ):
                 code = gca.main()
         finally:

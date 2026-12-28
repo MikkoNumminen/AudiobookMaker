@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -552,6 +553,28 @@ def _safe_title(title: str) -> str:
     return cleaned[:80] or "chapter"
 
 
+# Longest thing a run adds to its folder's path: a chapter MP3 with an 80
+# character title, its number, part number and temporary ending.
+_LONGEST_FILE_IN_FOLDER = 110
+
+
+def _work_folder(out_dir: Path, stem: str) -> Path:
+    """The folder for a book's chapters and cached chunks.
+
+    Named after the book. Windows drops dots and spaces at the end of a folder
+    name, and refuses paths of 260 characters, so such names are changed; a
+    folder an earlier run managed to make keeps its name, and its cache.
+    """
+    name = stem.rstrip(" .") or "book"
+    folder = out_dir / name
+    room = 259 - len(str(out_dir)) - 1 - _LONGEST_FILE_IN_FOLDER
+    if len(name) > max(room, 24) and not (folder / ".chunks").is_dir():
+        mark = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:8]
+        name = f"{name[:max(room, 24) - 9].rstrip(' .')}_{mark}"
+        folder = out_dir / name
+    return folder
+
+
 def _skip_reason(content: str) -> str | None:
     """Why a section of a PDF should not be read aloud, or None to read it."""
     if not any(c.isalnum() for c in content):
@@ -630,9 +653,12 @@ def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
     raw_blocks = split_into_blocks(raw)
     content = normalize_text(raw, language)
     norm_blocks = split_into_blocks(content)
-    if len(norm_blocks) == len(raw_blocks):
-        flags = classify_heading_blocks(raw_blocks)
-    else:
+    flags = classify_heading_blocks(raw_blocks)
+    if len(norm_blocks) != len(raw_blocks):
+        # An ISBN or ornament line normalizes to nothing.
+        flags = [flag for flag, block in zip(flags, raw_blocks)
+                 if normalize_text(block, language).strip()]
+    if len(norm_blocks) != len(flags):
         # Not an error, but it means this chapter gets no heading pauses at
         # all, and a user reporting "the pauses came back on chapter 7" needs
         # something in the log to point at.
@@ -1089,7 +1115,9 @@ def _apply_lora_adapter(engine, voice_pack_dir: Path) -> None:
             # map_location: a pack saved from a CUDA run would otherwise
             # restore onto CUDA even when this run is on the CPU (no GPU, a
             # CPU-only torch, or a GPU this torch build has no kernels for).
-            state = torch.load(str(pt_path), weights_only=False,
+            # weights_only: a plain load would run any code its author put in
+            # the file, and packs are shared between people.
+            state = torch.load(str(pt_path), weights_only=True,
                                map_location="cpu")
 
         # ``set_peft_model_state_dict`` handles the key-name normalization
@@ -1223,6 +1251,47 @@ def _apply_voice_pack_adapter(engine, voice_pack_dir: Path | None) -> None:
             "cloning from the pack's reference clip only",
             flush=True,
         )
+
+
+def _voice_pack_text_field(voice_pack_dir: Path, name: str) -> str:
+    """A one-line text field of the pack's ``meta.yaml``, or ""."""
+    try:
+        text = (voice_pack_dir / "meta.yaml").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+    m = re.search(rf"^{name}:[ \t]*(.*?)[ \t]*$", text, re.MULTILINE)
+    return m.group(1).strip("'\"") if m else ""
+
+
+def _voice_problem(voice_pack: str | None, ref_audio: str | None,
+                   language: str) -> str | None:
+    """Why the chosen voice cannot be used, or None.
+
+    Checked before the engine loads. Going on without the pack or the clip
+    makes hours of audio in a voice nobody asked for.
+    """
+    if ref_audio and not Path(ref_audio).is_file():
+        return f"reference audio not found: {ref_audio}"
+    if not voice_pack:
+        return None
+    pack = Path(voice_pack)
+    if not pack.is_dir():
+        return f"voice pack folder not found: {pack}"
+    has_adapter = _voice_pack_has_adapter(pack)
+    # A folder straight from training has an adapter and no meta.yaml.
+    if not has_adapter and not (pack / "meta.yaml").is_file():
+        return f"{pack} is not a voice pack: it has no meta.yaml"
+    if not has_adapter and _voice_pack_text_field(pack, "tier").endswith("lora"):
+        return f"voice pack {pack} is missing its trained voice (adapter.pt)"
+    if not has_adapter and not ref_audio and _voice_pack_reference(pack) is None:
+        return f"voice pack {pack} has no reference.wav or sample.wav"
+    trained = _voice_pack_text_field(pack, "language")
+    if has_adapter and trained and trained != language:
+        # Its weights belong on that language's model. On the other one,
+        # whole clauses go missing (docs/FINDINGS.md F-001).
+        return (f"voice pack {pack.name} was trained for the language "
+                f"'{trained}' and cannot read '{language}'")
+    return None
 
 
 def _voice_pack_clip_warning(
@@ -1762,6 +1831,8 @@ def _run_median_sweep(
     stats_path=None,
     should_stop=None,
     skip_keys=frozenset(),
+    settled=frozenset(),
+    on_settled=None,
 ) -> int:
     """Re-roll chunks that are short relative to their chapter's median.
 
@@ -1777,7 +1848,9 @@ def _run_median_sweep(
 
     ``skip_keys`` are chunks whose synthesis failed this run and stand in as
     silence: they are not short takes, and another try belongs to the next
-    run.
+    run. ``settled`` are chunks an earlier run already tried to improve; they
+    still count toward the median. ``on_settled`` is called with the key of
+    every chunk this call is done with.
 
     Returns:
         The number of chunks actually replaced.
@@ -1791,6 +1864,7 @@ def _run_median_sweep(
             rates.append((chi, len(text), secs))
 
     median, suspects = _median_sweep_candidates(rates)
+    suspects = [s for s in suspects if keys[s[0]] not in settled]
     if not suspects:
         return 0
 
@@ -1847,10 +1921,14 @@ def _run_median_sweep(
                 f"({secs / max(1, chars):.4f} s/char); keeping the original",
                 flush=True,
             )
+            if on_settled is not None:
+                on_settled(keys[chi])
             continue
 
         cache_path = _chunk_cache_path(chunks_dir, keys[chi])
         _save_chunk_wav(cache_path, best_wav, engine.sr)
+        if on_settled is not None:
+            on_settled(keys[chi])
         replaced += 1
         print(
             f"[sweep] ch{pos:02d} chunk{chi:04d}: {secs:.2f}s -> "
@@ -2365,7 +2443,7 @@ def _postprocess(seg):
     return seg
 
 
-def _fingerprint_path(path_str: str) -> str:
+def _fingerprint_path(path_str: str, *, old_style: bool = False) -> str:
     """Identify a file or directory by its CONTENTS, not just its name.
 
     A voice pack is normally re-trained IN PLACE, writing back to the same
@@ -2374,8 +2452,10 @@ def _fingerprint_path(path_str: str) -> str:
     exact failure the key exists to prevent, arriving through the door marked
     "same voice".
 
-    Size and mtime rather than a full content hash: a pack holds hundreds of
-    megabytes of adapter weights and this runs once per conversion.
+    Size and mtime rather than a full content hash for a folder: a pack holds
+    hundreds of megabytes of adapter weights and this runs once per conversion.
+    A single file is a short clip and is hashed, so it stays the same voice
+    when it is moved. *old_style* gives the key that versions up to 3.24 made.
     """
     if not path_str:
         return ""
@@ -2383,6 +2463,8 @@ def _fingerprint_path(path_str: str) -> str:
     if not target.exists():
         return f"{path_str}|missing"
     if target.is_file():
+        if not old_style:
+            return hashlib.sha256(target.read_bytes()).hexdigest()
         stat = target.stat()
         return f"{path_str}|{stat.st_size}|{int(stat.st_mtime)}"
     parts = []
@@ -2393,7 +2475,7 @@ def _fingerprint_path(path_str: str) -> str:
     return f"{path_str}|" + "|".join(parts)
 
 
-def _voice_key(args) -> str:
+def _voice_key(args, *, old_style: bool = False) -> str:
     """Identity of everything that shapes a chunk's audio besides its text.
 
     Part of the cache key, so none of these can change under a cache that then
@@ -2424,7 +2506,8 @@ def _voice_key(args) -> str:
 
     return "|".join([
         _fingerprint_path(str(getattr(args, "voice_pack", "") or "")),
-        _fingerprint_path(str(getattr(args, "ref_audio", "") or "")),
+        _fingerprint_path(str(getattr(args, "ref_audio", "") or ""),
+                          old_style=old_style),
         f"t={FI_TEMPERATURE}",
         f"e={FI_EXAGGERATION}",
         f"c={FI_CFG_WEIGHT}",
@@ -2434,6 +2517,21 @@ def _voice_key(args) -> str:
         # leaves existing one-take caches valid.
         *([f"takes={args.takes}"] if getattr(args, "takes", 1) > 1 else []),
     ])
+
+
+def _rename_old_style_chunks(args, plan, chunks_dir: Path) -> None:
+    """Give chunks cached by versions up to 3.24 the names they have now."""
+    voice, counter = _voice_key(args, old_style=True), {}
+    for _pos, _ch, chunks, _headings, keys in plan:
+        old = _chunk_keys(chunks, args.language, voice, seen=counter)
+        for old_key, key in zip(old, keys):
+            source = _chunk_cache_path(chunks_dir, old_key)
+            target = _chunk_cache_path(chunks_dir, key)
+            if source.exists() and not target.exists():
+                try:
+                    os.replace(source, target)
+                except OSError:
+                    pass
 
 
 def _chunk_cache_key(
@@ -2451,7 +2549,6 @@ def _chunk_cache_key(
     every chunk's audio, because the audio only depends on what is said, in
     which language, in which voice. All three are in the key.
     """
-    import hashlib
 
     blob = json.dumps(
         [text, language, voice_key, occurrence], ensure_ascii=False
@@ -2654,6 +2751,27 @@ def _discard_legacy_index_cache(chunks_dir: Path) -> int:
 
 
 SKIPPED_CHUNKS_FILE = ".skipped_chunks.json"
+
+
+# Chunks whose best take is outside the usual length for its text, one cache
+# key per line. They had all their tries; without the record, every Continue
+# made them again and could swap in a worse take.
+ACCEPTED_CHUNKS_FILE = ".accepted_chunks.txt"
+
+
+def _read_accepted(path: Path) -> set[str]:
+    try:
+        return set(path.read_text(encoding="utf-8").split())
+    except (OSError, ValueError):
+        return set()
+
+
+def _record_accepted(path: Path, keys: list[str]) -> None:
+    try:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.writelines(f"{key}\n" for key in keys)
+    except OSError as exc:
+        print(f"[warn] could not write {path.name}: {exc}", flush=True)
 
 
 def _record_skipped_chunks(path: Path, skipped) -> bool:
@@ -3008,6 +3126,11 @@ def _run() -> int:
     if args.dry_run:
         return _dry_run(args)
 
+    problem = _voice_problem(args.voice_pack, args.ref_audio, args.language)
+    if problem:
+        print(f"[error] {problem}", flush=True)
+        return 2
+
     # Lazy torch/chatterbox imports with a friendly, actionable error.
     #
     # A drifted venv (e.g. a transformers newer than chatterbox-tts==0.1.7
@@ -3115,7 +3238,7 @@ def _run() -> int:
         source_path = pdf_path
         print(f"[setup] parsing {_document_kind(pdf_path)}: {pdf_path.name}", flush=True)
 
-    out_root = Path(args.out).expanduser().resolve() / input_stem
+    out_root = _work_folder(Path(args.out).expanduser().resolve(), input_stem)
     chunks_dir = out_root / ".chunks"
     progress_path = out_root / ".progress.json"
     # Per-chunk observability log — one JSON object per line. Never
@@ -3170,6 +3293,9 @@ def _run() -> int:
         ))
         total_chunks += len(chunks)
     print(f"[setup] total chunks to synthesize: {total_chunks}", flush=True)
+    if not plan:
+        print("[error] nothing to read aloud in this document", flush=True)
+        return 1
 
     # One heavy ML process per machine. Taken before the Ctrl-C handler is
     # installed so a Ctrl-C while waiting simply ends the run, and before
@@ -3180,11 +3306,14 @@ def _run() -> int:
 
     if not args.resume:
         print(f"[setup] --no-resume: wiping {chunks_dir}", flush=True)
-        for p in chunks_dir.glob("*"):
+        for p in (*chunks_dir.glob("*"), out_root / ACCEPTED_CHUNKS_FILE):
             try:
                 p.unlink()
             except OSError:
                 pass
+
+    if args.ref_audio:
+        _rename_old_style_chunks(args, plan, chunks_dir)
 
     # Chunks that failed last time were cached as silence so that run could
     # finish. Drop those files so this run tries them again. Before adoption,
@@ -3276,6 +3405,20 @@ def _run() -> int:
               f"are off for this run", flush=True)
     vad_model, get_speech_timestamps = _make_vad()
 
+    accepted_path = out_root / ACCEPTED_CHUNKS_FILE
+    settled = _read_accepted(accepted_path) if args.resume else set()
+
+    def _reusable(cache_path: Path, key: str, text: str) -> bool:
+        """Can this chunk's cached audio be used as it is?"""
+        if not cache_path.exists():
+            return False
+        # A --takes chunk was chosen by its transcript; its length is not a
+        # reason to throw it away and render every take again. The same goes
+        # for the best of several tries that an earlier run settled for.
+        if takes > 1 or key in settled:
+            return _cached_audio_seconds(cache_path) > 0
+        return _cached_chunk_healthy(cache_path, len(text))
+
     wall_start = time.time()
     total_done = 0
     # Count already-cached HEALTHY chunks to keep RTF/ETA honest across
@@ -3288,9 +3431,7 @@ def _run() -> int:
             cache_path = _chunk_cache_path(chunks_dir, keys[chi])
             if not cache_path.exists():
                 continue
-            # A --takes chunk was chosen by its transcript; its length is not
-            # a reason to throw it away and render every take again.
-            if takes > 1 or _cached_chunk_healthy(cache_path, len(chunk_text)):
+            if _reusable(cache_path, keys[chi], chunk_text):
                 cached_done += 1
             else:
                 stale_unhealthy += 1
@@ -3320,6 +3461,7 @@ def _run() -> int:
     skipped: list[tuple[int, int, str, str]] = list(still_silent)
     unrecorded_silence: list[Path] = []
     consecutive_failures = 0
+    accepted_now: list[str] = []
 
     def _skip_chunk(exc: Exception | None, *, why: str = "") -> None:
         """Put silence where the current chunk failed, and say which one.
@@ -3357,11 +3499,13 @@ def _run() -> int:
               f"{why}; left as a short silence — "
               f"text: {chunk_text[:80]!r}", flush=True)
 
+    # 007 before 010 before 100, in every file list.
+    number_width = max(2, len(str(len(book.chapters))))
     try:
         for ci_pos, (pos, ch, chunks, headings, keys) in enumerate(plan, start=1):
             safe = _safe_title(ch.title or (
                 "Alku" if args.language == "fi" else "Beginning"))
-            chapter_mp3 = out_root / f"{pos:02d}_{safe}.mp3"
+            chapter_mp3 = out_root / f"{pos:0{number_width}d}_{safe}.mp3"
             chapter_mp3_paths.append(chapter_mp3)
             chapter_gap_after.append(INTER_CHAPTER_SILENCE_MS)
 
@@ -3380,9 +3524,8 @@ def _run() -> int:
                 # its text). A stale truncation is treated as a miss and
                 # re-synthesized; the ta.save at the end of this block
                 # overwrites the bad file.
-                if cache_path.exists() and (takes > 1 or _cached_chunk_healthy(
-                    cache_path, len(chunk_text)
-                )):
+                if _reusable(cache_path, keys[chi], chunk_text):
+                    consecutive_failures = 0
                     continue
 
                 take_scores: list[float] = []
@@ -3490,6 +3633,7 @@ def _run() -> int:
                         f"— text: {chunk_text[:60]!r}",
                         flush=True,
                     )
+                    accepted_now.append(keys[chi])
                 elif not retry_budget and _ratio_badness(
                     best_audio_s, chunk_chars
                 ) > 0.0:
@@ -3545,6 +3689,9 @@ def _run() -> int:
                 })
 
                 _save_chunk_wav(cache_path, wav, engine.sr)
+                if accepted_now:
+                    _record_accepted(accepted_path, accepted_now)
+                    accepted_now.clear()
 
                 # ETA/RTF reporting based on THIS session's synthesis only
                 # (cached chunks aren't timed).
@@ -3592,6 +3739,9 @@ def _run() -> int:
                     stats_path=chunk_stats_path,
                     should_stop=lambda: stop_flag["stop"],
                     skip_keys=frozenset(k for *_r, k in skipped),
+                    settled=settled,
+                    on_settled=lambda key: _record_accepted(
+                        accepted_path, [key]),
                 )
 
             # Concat + trim + postprocess this chapter.
@@ -3726,6 +3876,12 @@ def _run() -> int:
             return 1
         print(f"[full] wrote {full_path} ({total_ms / 1000.0:.1f}s)",
               flush=True)
+    elif only is None:
+        # Another document of the same name may have left its own here.
+        try:
+            (out_root / "00_full.mp3").unlink(missing_ok=True)
+        except OSError:
+            pass
 
     if skipped:
         print(f"[warn] {len(skipped)} chunk(s) could not be synthesized and "

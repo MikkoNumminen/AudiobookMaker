@@ -106,6 +106,8 @@ def test_main_refuses_bad_input_before_touching_the_gpu(tmp_path, monkeypatch, c
     f = _write(tmp_path / "t.txt", "a" * 200 + "\n")
     pack = tmp_path / "pack"
     pack.mkdir()
+    (pack / "meta.yaml").write_text("tier: few_shot\n", encoding="utf-8")
+    (pack / "sample.wav").write_bytes(b"x")
     rc = say.main(["--text-file", str(f), "--voice-pack", str(pack),
                    "--out", str(tmp_path / "o")])
     assert rc == 2
@@ -125,6 +127,8 @@ def test_main_keeps_the_best_take_per_line(tmp_path, monkeypatch):
     f = _write(tmp_path / "t.txt", "yksi kaksi kolme\nneljä viisi\n")
     pack = tmp_path / "pack"
     pack.mkdir()
+    (pack / "meta.yaml").write_text("tier: few_shot\n", encoding="utf-8")
+    (pack / "sample.wav").write_bytes(b"x")
     heard = {(0, 0): "yksi kaksi", (0, 1): "yksi kaksi kolme",
              (1, 0): "neljä viisi", (1, 1): "neljä"}
 
@@ -189,6 +193,8 @@ def test_report_survives_a_failing_join(tmp_path, monkeypatch, capsys):
     f = _write(tmp_path / "t.txt", "yksi kaksi\n")
     pack = tmp_path / "pack"
     pack.mkdir()
+    (pack / "meta.yaml").write_text("tier: few_shot\n", encoding="utf-8")
+    (pack / "sample.wav").write_bytes(b"x")
     monkeypatch.setattr(say, "resolve_device", lambda d: "cpu")
     monkeypatch.setattr(say, "render_takes", lambda lines, out, *, takes, **kw: (
         [say.Take(0, k, f"t{k}.wav") for k in range(takes)], 24000))

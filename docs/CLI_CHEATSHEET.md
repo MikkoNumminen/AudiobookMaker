@@ -87,7 +87,7 @@ Package it as a few-shot voice pack:
 
 ```powershell
 .venv-chatterbox\Scripts\python.exe scripts\voice_pack_package.py `
-  --out .local\voice_packs\myvoice `
+  --out .local\voice_packs `
   --name myvoice `
   --language fi `
   --tier few_shot `
@@ -116,8 +116,9 @@ audiobookmaker-cli convert mybook.pdf --engine chatterbox_grandmom --language fi
 Works with PDF, EPUB, TXT, DOCX. The final MP3 path is printed when synthesis
 finishes.
 
-For English, use `--language en` instead. The voice clone carries across
-both languages.
+For English, use `--language en` instead. A pack made from a reference clip, as
+above, speaks both languages. A trained pack (tier `full_lora` or `reduced_lora`)
+speaks only the language it was trained for.
 
 ---
 
