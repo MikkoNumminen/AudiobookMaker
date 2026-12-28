@@ -29,9 +29,11 @@ def _close_splash() -> None:
 
 
 def main() -> None:
-    if sys.argv[1:2] == ["--check-bundle"] and len(sys.argv) == 3:
+    if sys.argv[1:2] == ["--check-bundle"]:
         # The release build runs the finished exe this way (bundle_check.py).
         _close_splash()
+        if len(sys.argv) != 3:
+            sys.exit(2)  # no result file: never open the app instead
         setup_ocr_path()
         setup_ffmpeg_path()
         from src import bundle_check

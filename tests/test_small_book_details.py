@@ -100,3 +100,12 @@ def test_old_previews_are_removed(tmp_path, monkeypatch):
     os.utime(old, (time.time() - 7200,) * 2)
     new = gui_unified._preview_file("c_")
     assert [Path(p).exists() for p in (old, recent, new)] == [False, True, True]
+
+
+def test_the_bundle_check_without_a_file_does_not_open_the_app(monkeypatch):
+    from src import main
+
+    monkeypatch.setattr(main.sys, "argv", ["AudiobookMaker.exe", "--check-bundle"])
+    with pytest.raises(SystemExit) as stopped:
+        main.main()
+    assert stopped.value.code == 2
