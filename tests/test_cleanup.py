@@ -502,7 +502,26 @@ class TestOnlyThisAccountsInstallsAreRemoved:
         (tmp_path / "AudiobookMaker.exe").write_bytes(b"x")
         if uninstaller:
             (tmp_path / "unins000.exe").write_bytes(b"x")
+            self._log(tmp_path, tmp_path)
         return tmp_path
+
+    @staticmethod
+    def _log(folder: Path, installed_to: Path, lead: bytes = b"log") -> None:
+        (folder / "unins000.dat").write_bytes(
+            lead + f"{installed_to}\\AudiobookMaker.exe".upper().encode("utf-16-le"))
+
+    def test_a_backup_that_has_the_uninstaller_too_is_left_alone(
+        self, tmp_path: Path,
+    ) -> None:
+        """Copying the folder copies its uninstaller and the log beside it."""
+        folder = self._copy(tmp_path)
+        subprocess.run(["icacls", str(folder / "unins000.exe"), "/setowner",
+                        os.environ["USERNAME"]], check=True, capture_output=True)
+        for lead in (b"log", b"even"):
+            self._log(folder, folder, lead)
+            assert self._found(folder)
+        self._log(folder, tmp_path.with_name("AudiobookMaker"))
+        assert self._found(folder) == []
 
     def _found(self, folder: Path) -> list[OldInstall]:
         with patch("src.cleanup._candidate_install_dirs", return_value=[folder]):

@@ -1620,13 +1620,53 @@ class TestAnUpdateThatIsNotFinished:
         assert verify_pending_update("3.0.0") is not None
 
     def test_the_app_stays_out_of_a_running_installers_way(self, monkeypatch) -> None:
-        for running in (True, False):
-            monkeypatch.setattr(auto_updater, "installer_is_running", lambda: running)
-            assert auto_updater.update_is_being_installed() is running
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
+        assert auto_updater.update_is_being_installed() is True
         # An installer the user started by hand: nothing would reopen the app.
         auto_updater.clear_update_result()
         monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
         assert auto_updater.update_is_being_installed() is False
+
+
+    def test_the_seconds_before_the_installer_has_started(self, monkeypatch) -> None:
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: False)
+        written = auto_updater.UPDATE_RESULT.stat().st_mtime
+        for later, busy in ((1, True), (119, True), (121, False), (-60, False)):
+            monkeypatch.setattr(auto_updater.time, "time", lambda: written + later)
+            assert auto_updater.update_is_being_installed() is busy, later
+        monkeypatch.setattr(auto_updater.time, "time", lambda: written + 1)
+        auto_updater.UPDATE_RESULT.write_text('{"exit_code": 0}', encoding="utf-8")
+        assert auto_updater.update_is_being_installed() is False
+
+    def _as_installed(self, monkeypatch, tmp_path, stamp: str | None) -> None:
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+        if stamp is not None:
+            (tmp_path / "build_stamp.txt").write_text(stamp, encoding="utf-8")
+
+    @pytest.mark.parametrize("stamp", ["3.24.4", None])
+    def test_an_update_that_an_older_version_started(
+        self, monkeypatch, tmp_path, stamp,
+    ) -> None:
+        """Its script writes no record until the installer has finished."""
+        auto_updater.UPDATE_RESULT.unlink()
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
+        monkeypatch.setattr(auto_updater, "APP_VERSION", "3.99.0")
+        self._as_installed(monkeypatch, tmp_path, stamp)
+        assert auto_updater.update_is_being_installed() is True
+        self._as_installed(monkeypatch, tmp_path, "3.99.0")  # copied last
+        assert auto_updater.update_is_being_installed() is False
+
+    @pytest.mark.parametrize("record", ['{"running": true}', '{"exit_code": 5}'])
+    def test_a_version_installed_by_hand_afterwards_is_fine(
+        self, monkeypatch, tmp_path, record,
+    ) -> None:
+        auto_updater.UPDATE_RESULT.write_text(record, encoding="utf-8")
+        self._as_installed(monkeypatch, tmp_path, "2.9.0")  # half finished
+        assert verify_pending_update("3.0.0") is not None
+        self._as_installed(monkeypatch, tmp_path, "3.0.0")
+        assert verify_pending_update("3.0.0") is None
+        assert not auto_updater.PENDING_MARKER.exists()
 
 
 class TestInstallerFileOrder:
@@ -1640,6 +1680,17 @@ class TestInstallerFileOrder:
         by_name = {src.rsplit("\\", 1)[1]: rest for src, rest in entries}
         assert "onlyifdoesntexist" in by_name["icon.png"]
         assert entries[-1][0].endswith("build_stamp.txt")
+
+    def test_what_an_unattended_update_needs(self) -> None:
+        folder = Path(__file__).parent.parent / "installer"
+        iss = (folder / "setup.iss").read_text(encoding="utf-8")
+        assert re.search(r"^CloseApplications=force$", iss, re.M)
+        assert re.search(r"^RedirectionGuard=no$", iss, re.M)
+        assert "__pycache__" in iss[iss.index("\n[UninstallDelete]"):]
+        # Both starts happen while the installer's own mutex still exists.
+        assert 'Parameters: "--installed"' in iss
+        assert "'--installed'" in (folder / "keep_install_dir.iss").read_text(
+            encoding="utf-8")
 
     def test_the_app_and_the_installer_agree_on_the_mutex(self) -> None:
         from src import process_lock

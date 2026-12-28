@@ -296,10 +296,14 @@ def _isolate_ml_subprocess_lock():
     fn = process_lock.single_ml_subprocess_lock
     original = fn.__defaults__
     fn.__defaults__ = (f"audiobookmaker-ml-subprocess-test-{os.getpid()}",)
+    # The same for the mark of a running conversion.
+    busy, process_lock._BUSY_MUTEX = (
+        process_lock._BUSY_MUTEX, f"AudiobookMaker_Busy_test_{os.getpid()}")
     try:
         yield
     finally:
         fn.__defaults__ = original
+        process_lock._BUSY_MUTEX = busy
 
 
 @pytest.fixture(autouse=True)

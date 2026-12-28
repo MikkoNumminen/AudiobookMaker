@@ -107,9 +107,17 @@ DisableReadyPage=no
 ; Show an "Installation finished" page at the end.
 DisableFinishedPage=no
 
-; Prompt the user before cancelling if they click the X button mid-install.
-; This prevents accidental aborts.
-CloseApplications=yes
+; End the programs that keep our files open, also without their consent. An
+; engine left behind by an app that was closed during a conversion does not
+; answer a polite request, and the silent install stopped halfway.
+CloseApplications=force
+
+; The person may have moved the app folder and left a junction in its place.
+; Inno Setup 6.7 refuses to pass through one. This installer runs with the
+; person's own rights, so the guard protects nothing here.
+#if Ver >= 0x06070000
+RedirectionGuard=no
+#endif
 
 ; Named mutex used by the app's single-instance guard (src/single_instance.py).
 ; When running with /VERYSILENT, Inno Setup uses this to wait for the app
@@ -238,7 +246,9 @@ Name: "{autodesktop}\AudiobookMaker"; \
 ; Offer to launch AudiobookMaker immediately after installation completes.
 ; The "postinstall" flag adds a checkbox on the final wizard page.
 ; "skipifsilent" skips this step during silent (/SILENT or /VERYSILENT) installs.
+; --installed: open although this installer is still running.
 Filename: "{app}\AudiobookMaker.exe"; \
+  Parameters: "--installed"; \
   Description: "{cm:LaunchProgram,AudiobookMaker}"; \
   Flags: nowait postinstall skipifsilent
 
@@ -280,6 +290,9 @@ Root: HKCU; \
 ; {app} directly and MUST survive uninstall / reinstall.
 Type: files; Name: "{app}\*.log"
 Type: files; Name: "{app}\*.tmp"
+; Written by the engine's Python when it uses the app's modules.
+Type: filesandordirs; Name: "{app}\_internal\src\__pycache__"
+Type: filesandordirs; Name: "{app}\_internal\scripts\__pycache__"
 
 
 ; -----------------------------------------------------------------------------

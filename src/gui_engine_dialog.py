@@ -17,7 +17,7 @@ from typing import Optional
 import customtkinter as ctk
 
 from src import gui_style
-from src.process_lock import BusyMark
+from src.process_lock import BusyMark, any_process_busy
 
 logger = logging.getLogger(__name__)
 
@@ -406,9 +406,10 @@ class EngineManagerView(ctk.CTkFrame):
         """Say no when engine files must not be touched right now."""
         if self.is_installing():
             message = self._s("busy")
-        elif self._host is not None and self._host._synth_running:
-            # pip and the uninstaller cannot replace files the running
-            # conversion has open (the reverse of Convert during an install).
+        elif any_process_busy() or (
+                self._host is not None and self._host._synth_running):
+            # pip and the uninstaller cannot replace files that a conversion
+            # has open, here, in another window or in the command-line tool.
             message = self._s("synth_running_wait")
         else:
             # An app update ends the process and would cut the work short.

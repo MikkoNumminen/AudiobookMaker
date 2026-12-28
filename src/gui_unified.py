@@ -808,13 +808,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
             # Self-heal: if the last in-app update didn't take effect,
             # offer a visible-installer fallback.
-            self.after(800, self._check_pending_update_marker)
-
-            # Detect a partial/inconsistent install — a new .exe sitting on top
-            # of stale bundled data files, which the version check alone can't
-            # catch (the .exe reports the new version). Field-observed on
-            # 3.20.0. Runs after the marker check so we don't double-prompt.
-            self.after(1500, self._check_install_consistency)
+            self.after(800, self._check_last_install)
 
             threading.Thread(
                 target=self._check_update_worker, daemon=True, name="update-check",
@@ -1019,15 +1013,17 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if hasattr(self, "_save_log_btn"):
             self._save_log_btn.configure(text=s("save_error_log"))
 
-        # Update banner.
+        # Update banner. The buttons may be shown later, by the next check. A
+        # running download writes its progress on the first one.
+        if self._updating is None:
+            self._update_btn.configure(text=s("update_now"))
+        self._update_browser_btn.configure(text=s("update_view_on_github"))
         if self._pending_update and self._pending_update.available:
             self._update_label.configure(
                 text=s("update_available").format(
                     version=self._pending_update.latest_version
                 )
             )
-            self._update_btn.configure(text=s("update_now"))
-            self._update_browser_btn.configure(text=s("update_view_on_github"))
             if getattr(self, "_update_whatsnew_toggle", None) is not None:
                 self._update_whatsnew_toggle.configure(text=self._whatsnew_toggle_text())
 
@@ -2502,6 +2498,21 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         except Exception:
             pass  # never break the app over a foreground hint
 
+    def _check_last_install(self) -> None:
+        """Ask about an update that failed, or else about mixed-up files.
+
+        One after the other: an open question does not stop the window's
+        timers, so two checks on timers of their own opened two questions on
+        top of each other.
+        """
+        try:
+            asked = self._check_pending_update_marker()
+        except Exception:
+            logger.exception("The check of the last update failed")
+            asked = False
+        if not asked:
+            self._check_install_consistency()
+
     def _check_install_consistency(self) -> None:
         """Warn + offer a reinstall if the bundle is internally inconsistent.
 
@@ -2540,8 +2551,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if messagebox.askyesno(title, msg):
             self._on_update_browser_click()
 
-    def _check_pending_update_marker(self) -> None:
+    def _check_pending_update_marker(self) -> bool:
         """If the last update failed, offer a visible-installer fallback.
+
+        True when the user was asked something.
 
         apply_update() writes a marker before exiting. On next launch we
         compare our version to the expected one — if we're still old,
@@ -2558,7 +2571,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             # is pending, so any leftover downloaded installers are dead weight.
             from src.auto_updater import prune_old_installers
             prune_old_installers()
-            return  # No marker, or update succeeded — nothing to do.
+            return False  # No marker, or update succeeded — nothing to do.
 
         expected = marker.get("expected_version", "")
         installer_path = Path(marker.get("installer_path", ""))
@@ -2588,7 +2601,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             if messagebox.askyesno(title, msg):
                 self._on_update_browser_click()
             clear_pending_marker()
-            return
+            return True
 
         # Tell the user and offer the visible fallback.
         if self._ui_lang == "fi":
@@ -2632,6 +2645,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 expected, APP_VERSION,
             )
             clear_pending_marker()
+        return True
 
     # ------------------------------------------------------------------
     # Old install / orphan shortcut cleanup
@@ -2728,6 +2742,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             # SHA-256 sidecar is added to the release.
             self._pending_update = info
             self._show_update_banner(info)
+        elif (self._pending_update is not None and self._updating is None
+                and not info.available and not info.error):
+            # The release that was on offer has been withdrawn.
+            self._pending_update = None
+            self._banner_shows = None
+            self._update_banner.grid_remove()
 
         # Result consumed — schedule the next periodic check (frozen only).
         if getattr(sys, "frozen", False):

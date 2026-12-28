@@ -26,7 +26,7 @@ import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from src.cli._common import (
     EXIT_BAD_INPUT,
@@ -661,7 +661,14 @@ def _run_inprocess(
     return result_code
 
 
-def _run_chatterbox(
+def _run_chatterbox(args: argparse.Namespace, **options: Any) -> int:
+    """Run Chatterbox, marked as busy from reading the book to the last copy."""
+    from src.process_lock import BusyMark
+    with BusyMark():
+        return _run_chatterbox_marked(args, **options)
+
+
+def _run_chatterbox_marked(
     args: argparse.Namespace,
     *,
     input_path: str,
@@ -676,7 +683,6 @@ def _run_chatterbox(
     quiet: bool,
 ) -> int:
     """Run the Chatterbox subprocess and put its MP3 at *output_path*."""
-    from src.process_lock import BusyMark
     from src.synthesis_orchestrator import (
         ChatterboxBuildError,
         ChatterboxRequest,
@@ -729,8 +735,6 @@ def _run_chatterbox(
 
     for note in plan.notes:
         print(note, file=sys.stderr)
-    busy = BusyMark()
-    busy.hold()
     try:
         plan.runner.start()
 
@@ -807,7 +811,6 @@ def _run_chatterbox(
         print(f"Unexpected error: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
     finally:
-        busy.release()
         plan.cleanup()
 
 

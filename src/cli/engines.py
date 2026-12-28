@@ -12,6 +12,7 @@ Exit codes:
     1  bad input (unknown engine id, engine not installed)
     2  install/check failure
     3  cancelled by user
+    4  a conversion or another engine install is running
     5  unexpected error
 """
 
@@ -28,7 +29,14 @@ from src.cli._common import (
     EXIT_INTERNAL,
     EXIT_MISSING_DEP,
     EXIT_OK,
+    EXIT_RUNTIME,
     add_output_mode_flags,
+)
+from src.process_lock import BusyMark, any_process_busy
+
+_BUSY_MESSAGE = (
+    "A conversion or an engine install is running in AudiobookMaker. "
+    "Wait until it is finished."
 )
 
 
@@ -240,6 +248,10 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
             print(f"Missing prerequisite: {issue}", file=sys.stderr)
         return EXIT_MISSING_DEP
 
+    if any_process_busy():
+        print(_BUSY_MESSAGE, file=sys.stderr)
+        return EXIT_RUNTIME
+
     _emit(f"{verb_ing} engine '{engine_id}'...")
 
     error_holder: list[str] = []
@@ -269,7 +281,8 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
 
     runner = installer.force_reinstall if repair else installer.install
     try:
-        runner(_progress, cancel_event)
+        with BusyMark():
+            runner(_progress, cancel_event)
     except InterruptedError:
         print(f"{verb} cancelled.", file=sys.stderr)
         return EXIT_CANCELLED
@@ -332,12 +345,16 @@ def _run_remove(args: argparse.Namespace) -> int:
             print("Cancelled.", file=sys.stderr)
             return EXIT_CANCELLED
 
+    if any_process_busy():
+        return _err(_BUSY_MESSAGE, EXIT_RUNTIME)
+
     # Every installer in the registry implements remove() on its class
     # (PiperInstaller, ChatterboxInstaller); the CLI does not reach for
     # private layout details any more.
     try:
         if hasattr(installer, "remove"):
-            removed_any = bool(installer.remove())
+            with BusyMark():
+                removed_any = bool(installer.remove())
         else:
             # Defensive fallback for any installer that predates the public
             # remove() contract — surface as "not installed" rather than

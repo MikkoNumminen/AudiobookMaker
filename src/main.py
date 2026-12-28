@@ -54,8 +54,9 @@ def main() -> None:
     # The app was opened by hand while an update is being installed. Staying
     # open would lock the files the installer is replacing. The update script
     # starts the app when it is done, and its splash is on the screen now.
+    # The installer itself opens the app with --installed when it is done.
     from src.auto_updater import update_is_being_installed
-    if update_is_being_installed():
+    if "--installed" not in sys.argv[1:] and update_is_being_installed():
         _close_splash()
         sys.exit(0)
 
@@ -73,7 +74,8 @@ def main() -> None:
     # The splash stays above other windows and would cover the question that
     # check_single_instance may ask.
     _close_splash()
-    if not check_single_instance(ui_lang=cfg.ui_language):
+    ui_lang = cfg.ui_language or app_config._default_language_from_locale()
+    if not check_single_instance(ui_lang=ui_lang):
         sys.exit(0)
     atexit.register(release)
 

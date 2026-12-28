@@ -109,6 +109,17 @@ def _installed_by_this_account(directory: Path) -> bool:
     uninstaller = directory / "unins000.exe"
     if sys.platform != "win32" or not uninstaller.is_file():
         return False
+    # Copying the folder copies the uninstaller too, but its log still names
+    # the folder that the installer wrote to.
+    try:
+        log = (directory / "unins000.dat").read_bytes()
+    except OSError:
+        return False
+    here = str(directory).rstrip("\\/").lower() + "\\"
+    # UTF-16 text can start at an odd byte.
+    if not any(here in log[start:].decode("utf-16-le", "ignore").lower()
+               for start in (0, 1)):
+        return False
     import ctypes
     from ctypes import wintypes
 

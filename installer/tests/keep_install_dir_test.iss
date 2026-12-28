@@ -14,6 +14,9 @@ PrivilegesRequired=lowest
 OutputBaseFilename=keep_dir_test_setup
 DisableProgramGroupPage=yes
 Compression=none
+#if Ver >= 0x06070000
+RedirectionGuard=no
+#endif
 
 [Files]
 Source: "probe.bat"; DestDir: "{app}"

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -654,7 +655,6 @@ def prune_old_installers(keep: Path | None = None) -> int:
 
 def _write_pending_marker(expected_version: str, installer_path: Path) -> None:
     """Record that an update is in flight so the next launch can verify it."""
-    import time
     # A new update attempt starts now — drop any exit-code result left over
     # from a previous attempt so verify_pending_update can't misread it as
     # this attempt's outcome.
@@ -694,10 +694,30 @@ def read_update_result() -> dict | None:
     return _read_json_dict(UPDATE_RESULT)
 
 
+_INSTALLER_START_LIMIT_S = 120
+
+
 def update_is_being_installed() -> bool:
     """True while an update started from the app is replacing its files."""
-    result = read_update_result()
-    return bool(result) and "running" in result and installer_is_running()
+    running = "running" in (read_update_result() or {})
+    if installer_is_running():
+        # Up to 3.24.4 the update script records nothing before the end. The
+        # new .exe is in place first and the build stamp last, so a marker and
+        # another version on the stamp mean that the files between them are
+        # still being copied.
+        return running or (
+            getattr(sys, "frozen", False)
+            and read_pending_marker() is not None
+            and installed_build_version() != APP_VERSION)
+    if not running:
+        return False
+    # The script waits some seconds before it starts the installer, which
+    # then has to unpack itself. The limit is for a script that was cut off.
+    try:
+        age = time.time() - UPDATE_RESULT.stat().st_mtime
+    except OSError:
+        return False
+    return 0 <= age < _INSTALLER_START_LIMIT_S
 
 
 def clear_update_result() -> None:
@@ -784,7 +804,10 @@ def verify_pending_update(current_version: str) -> dict | None:
 
     expected = marker.get("expected_version", "")
     version_ok = bool(expected) and _version_key(current_version) >= _version_key(expected)
-    if version_ok and not installer_failed:
+    # The installer writes the build stamp last, so an equal one proves a
+    # complete install, also one made by hand after the update had failed.
+    complete = installed_build_version() == current_version
+    if version_ok and (complete or not installer_failed):
         # Update succeeded.
         clear_pending_marker()
         return None
@@ -798,7 +821,6 @@ def verify_pending_update(current_version: str) -> dict | None:
 
     # Ignore stale markers older than 24h — something went very wrong
     # and the user has since done something else.
-    import time
     started = marker.get("started_at", 0)
     if started and (time.time() - started) > 24 * 3600:
         clear_pending_marker()

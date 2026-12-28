@@ -300,6 +300,6 @@ var
   ResultCode: Integer;
 begin
   if KeepDirReroute then
-    Exec(ExpandConstant('{app}\{#AppExeName}'), '', ExpandConstant('{app}'),
+    Exec(ExpandConstant('{app}\{#AppExeName}'), '--installed', ExpandConstant('{app}'),
          SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
