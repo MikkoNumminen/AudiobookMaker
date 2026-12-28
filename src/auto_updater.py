@@ -83,6 +83,7 @@ class UpdateInfo:
     release_notes: str
     asset_size_bytes: int
     sha256: str  # expected SHA-256 hex digest ("" if not provided in release notes)
+    error: str = ""  # why the check failed; "" when GitHub gave a usable answer
 
 
 # ---------------------------------------------------------------------------
@@ -193,8 +194,11 @@ def _assert_bat_safe_path(path: Path, label: str) -> None:
             )
 
 
-def _no_update(current_version: str) -> UpdateInfo:
-    """Return an UpdateInfo indicating no update is available."""
+def _no_update(current_version: str, error: str = "") -> UpdateInfo:
+    """Return an UpdateInfo indicating no update is available.
+
+    *error* is set when that is only because the check failed.
+    """
     return UpdateInfo(
         available=False,
         current_version=current_version,
@@ -203,6 +207,7 @@ def _no_update(current_version: str) -> UpdateInfo:
         release_notes="",
         asset_size_bytes=0,
         sha256="",
+        error=error,
     )
 
 
@@ -387,7 +392,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
     """Check GitHub Releases API for a newer version.
 
     Returns UpdateInfo with ``available=False`` when the app is up to date
-    or when any error occurs.  Never raises.
+    or when any error occurs; ``error`` tells the two apart.  Never raises.
     """
     try:
         req = Request(GITHUB_API_URL)
@@ -406,7 +411,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
                 "GitHub release response was not a JSON object (got %s)",
                 type(release_data).__name__,
             )
-            return _no_update(current_version)
+            return _no_update(current_version, "unexpected answer from GitHub")
 
         # `or ""` (not `.get(k, "")`): a present-but-null field returns None
         # from .get, and None.lstrip(...) would raise.
@@ -414,7 +419,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
         latest_version = tag.lstrip("vV").strip()
         if not latest_version:
             logger.warning("GitHub release has no tag_name")
-            return _no_update(current_version)
+            return _no_update(current_version, "unexpected answer from GitHub")
 
         # Never offer a prerelease as a stable update. ``_parse_version``
         # drops the ``-beta`` / ``-rc1`` suffix, so a prerelease with a higher
@@ -473,17 +478,17 @@ def check_for_update(current_version: str) -> UpdateInfo:
         # / 404 / 5xx is logged with its status code instead of vanishing into
         # the generic branch. Still degrades to "no update" (never raises).
         logger.warning("Update check HTTP %s: %s", exc.code, exc)
-        return _no_update(current_version)
+        return _no_update(current_version, f"HTTP {exc.code}: {exc.reason}")
     except (URLError, OSError, json.JSONDecodeError, KeyError) as exc:
         logger.debug("Update check failed: %s", exc)
-        return _no_update(current_version)
+        return _no_update(current_version, str(exc) or type(exc).__name__)
     except Exception as exc:  # noqa: BLE001
         # Defensive net: check_for_update documents "never raises", and a
         # broken update check must never crash the app or its background
         # thread. Anything unforeseen (a surprise response shape, an
         # attribute/type error) degrades to "no update" with a loud log.
         logger.warning("Update check hit an unexpected error: %s", exc, exc_info=True)
-        return _no_update(current_version)
+        return _no_update(current_version, str(exc) or type(exc).__name__)
 
 
 def download_update(
@@ -608,6 +613,12 @@ def download_update(
         ) from exc
     if file_hash != update.sha256:
         dest_tmp.unlink(missing_ok=True)
+        if done < total:
+            # A dropped connection ends the read loop without an error.
+            raise RuntimeError(
+                f"The download stopped early ({done / 1e6:.0f} of "
+                f"{total / 1e6:.0f} MB). Check the connection and try again."
+            )
         raise IntegrityError(
             f"Integrity check failed: expected SHA-256 {update.sha256[:16]}…, "
             f"got {file_hash[:16]}…. Download may be corrupted."
@@ -677,6 +688,20 @@ def _write_pending_marker(expected_version: str, installer_path: Path) -> None:
         logger.debug("Could not write pending marker: %s", exc)
 
 
+def _read_json_dict(path: Path) -> dict | None:
+    """Read one of the updater's small state files; None if it is unusable.
+
+    These are read on every launch, so a file cut short by a power loss must
+    never stop the app from starting. ValueError covers both bad JSON and
+    bytes that are not UTF-8.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def read_update_result() -> dict | None:
     """Return the silent installer's result dict, or None if absent/unreadable.
 
@@ -684,12 +709,7 @@ def read_update_result() -> dict | None:
     ``{"exit_code": <int>}``. A missing or malformed file degrades to None so
     callers fall back to the version-only check (the pre-result behaviour).
     """
-    if not UPDATE_RESULT.exists():
-        return None
-    try:
-        return json.loads(UPDATE_RESULT.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _read_json_dict(UPDATE_RESULT)
 
 
 def clear_update_result() -> None:
@@ -707,22 +727,14 @@ def read_pending_marker() -> dict | None:
         # was written by a previous version of the app, honor it once so the
         # user still gets the self-heal flow, then remove it.
         if _LEGACY_PENDING_MARKER.exists():
-            try:
-                data = json.loads(
-                    _LEGACY_PENDING_MARKER.read_text(encoding="utf-8")
-                )
-            except (OSError, json.JSONDecodeError):
-                data = None
+            data = _read_json_dict(_LEGACY_PENDING_MARKER)
             try:
                 _LEGACY_PENDING_MARKER.unlink(missing_ok=True)
             except OSError:
                 pass
             return data
         return None
-    try:
-        return json.loads(PENDING_MARKER.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _read_json_dict(PENDING_MARKER)
 
 
 def clear_pending_marker() -> None:

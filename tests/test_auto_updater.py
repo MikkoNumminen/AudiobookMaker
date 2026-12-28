@@ -486,6 +486,34 @@ class TestCheckForUpdateMalformedResponse:
         assert _extract_sha256(None) is None  # type: ignore[arg-type]
 
 
+class TestFailedCheckIsTellable:
+    """available=False alone cannot say "offline", so error does."""
+
+    @pytest.mark.parametrize("failure", [
+        "HTTPError", "URLError", "not json", "a list", "no tag"])
+    @patch("src.auto_updater.urlopen")
+    def test_error_is_set(self, mock_urlopen: MagicMock, failure) -> None:
+        from urllib.error import HTTPError, URLError
+        if failure == "HTTPError":
+            mock_urlopen.side_effect = HTTPError("u", 403, "rate limited", {}, None)
+        elif failure == "URLError":
+            mock_urlopen.side_effect = URLError("offline")
+        elif failure == "no tag":
+            mock_urlopen.return_value = _mock_github_response(tag=None)
+        else:
+            mock_urlopen.return_value = _mock_github_response()
+            mock_urlopen.return_value.read.return_value = (
+                b"<html>" if failure == "not json" else b"[]")
+        info = check_for_update("2.0.0")
+        assert info.available is False
+        assert info.error
+
+    @patch("src.auto_updater.urlopen")
+    def test_up_to_date_is_not_an_error(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _mock_github_response(tag="v2.0.0")
+        assert check_for_update("2.0.0").error == ""
+
+
 class TestSidecarSha256Fallback:
     """When the release body lacks a SHA-256 line, fall back to the
     `.exe.sha256` sidecar asset uploaded by the release pipeline."""
@@ -746,7 +774,7 @@ class TestDownloadUpdate:
             latest_version="3.0.0",
             download_url="https://example.com/dl.exe",
             release_notes="",
-            asset_size_bytes=1000,
+            asset_size_bytes=len(b"fake-installer-bytes"),
             sha256=sha256,
         )
 
@@ -818,6 +846,20 @@ class TestDownloadUpdate:
             # The verified file is promoted from .part — no .part left behind.
             assert not (tmp_path / (dest.name + ".part")).exists()
             dest.unlink(missing_ok=True)
+
+    @patch("src.auto_updater.urlopen")
+    def test_a_dropped_connection_is_not_reported_as_tampering(
+        self, mock_urlopen: MagicMock, tmp_path
+    ) -> None:
+        from src.auto_updater import IntegrityError
+
+        mock_urlopen.return_value = _mock_download_response(b"fake-inst")
+        update = self._make_update_info(sha256="b" * 64)
+        with patch("src.auto_updater.UPDATE_DIR", tmp_path):
+            with pytest.raises(RuntimeError, match="stopped early") as exc:
+                download_update(update)
+        assert not isinstance(exc.value, IntegrityError)
+        assert list(tmp_path.iterdir()) == []
 
     @patch("src.auto_updater.urlopen")
     def test_failure_leaves_no_exe_or_part(
@@ -1156,8 +1198,20 @@ class TestPendingMarker:
         result = tmp_path / "result.json"
         with ctx:
             assert read_update_result() is None  # missing → None
-            result.write_text("not json")
-            assert read_update_result() is None  # corrupt → None (degrade)
+            for junk in (b"not json", b"\xff\xfe\x00", b"[]", b"5"):
+                result.write_bytes(junk)
+                assert read_update_result() is None  # corrupt → None (degrade)
+
+    def test_a_corrupt_marker_never_stops_the_launch(self, tmp_path) -> None:
+        """Read on every start, so a file cut short by a power loss that
+        raised here kept the app from opening at all."""
+        from src.auto_updater import is_post_update_launch
+        ctx, marker = self._patch_marker(tmp_path)
+        with ctx:
+            for junk in (b"", b"\xff\xfe\x00", b"[]", b'"x"'):
+                marker.write_bytes(junk)
+                assert is_post_update_launch("3.0.0") is False
+                assert verify_pending_update("3.0.0") is None
 
     def test_verify_ignores_stale_marker_older_than_24h(self, tmp_path) -> None:
         import json
