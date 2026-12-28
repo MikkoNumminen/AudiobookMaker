@@ -20,11 +20,15 @@ _OCR_WORD = "AUDIOBOOK"
 def _check_piper() -> None:
     import piper.espeakbridge  # noqa: F401  (piper loads it at first use)
 
-    from src.tts_piper import _probe_piper_import
+    from piper.phonemize_espeak import EspeakPhonemizer
+
+    from src.tts_piper import _espeak_data_dir, _probe_piper_import
 
     ok, reason = _probe_piper_import()
     if not ok:
         raise RuntimeError(reason)
+    if not EspeakPhonemizer(_espeak_data_dir()).phonemize("fi", "talo"):
+        raise RuntimeError("espeak-ng said nothing")
 
 
 def _check_ocr() -> None:

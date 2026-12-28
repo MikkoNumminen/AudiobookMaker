@@ -329,9 +329,17 @@ jobs:
       - name: Check the built exe
         if: github.event_name == 'push'
         run: |
-          $p = Start-Process dist/AudiobookMaker/AudiobookMaker.exe -ArgumentList '--check-bundle', 'bundle_gui.txt' -PassThru -Wait
-          Get-Content bundle_gui.txt
-          if ($p.ExitCode -ne 0) { Write-Error "The built exe is missing something, see above."; exit 1 }
+          # Also from a folder like the one a user called Päivi has: the speech
+          # library ended the whole app there.
+          $odd = Join-Path $env:RUNNER_TEMP ("P" + [char]0xE4 + "ivi")
+          Copy-Item dist/AudiobookMaker $odd -Recurse
+          foreach ($folder in 'dist/AudiobookMaker', $odd) {
+            Remove-Item bundle_gui.txt -ErrorAction SilentlyContinue
+            $p = Start-Process (Join-Path $folder 'AudiobookMaker.exe') -ArgumentList '--check-bundle', 'bundle_gui.txt' -PassThru -Wait
+            Get-Content bundle_gui.txt
+            if ($p.ExitCode -ne 0) { Write-Error "The built exe does not work in $folder, see above."; exit 1 }
+          }
+          Remove-Item $odd -Recurse -Force
         shell: pwsh
         timeout-minutes: 10
 

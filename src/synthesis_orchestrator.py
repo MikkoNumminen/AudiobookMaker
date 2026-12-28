@@ -26,6 +26,7 @@ import re
 import shutil
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -47,26 +48,12 @@ from src.pdf_parser import (
     unread_pages_note,
 )
 from src.tts_base import get_engine
+from src.tts_chunking import read_text_file
 
 
 # ---------------------------------------------------------------------------
 # Book loading
 # ---------------------------------------------------------------------------
-
-
-def read_text_file(path: str | Path) -> str:
-    """Text of a .txt file, whatever encoding Windows saved it in.
-
-    UTF-8 and UTF-16 with a byte order mark, UTF-8 without one, and otherwise
-    Windows ANSI. Reading an ANSI file as UTF-8 lost every "ä" and "ö".
-    """
-    data = Path(path).read_bytes()
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16", errors="replace")
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return data.decode("cp1252", errors="replace")
 
 
 def _is_plain_utf8(path: str | Path) -> bool:
@@ -202,12 +189,20 @@ def suggest_output_path(
 
 def can_write_to(folder: str | Path) -> bool:
     """True when a file can be created in *folder* (made if missing)."""
+    # Not tempfile: on Windows it takes "access denied" for a name that is in
+    # use and tries the next one, two thousand million times.
+    probe = os.path.join(folder, f".abm_{uuid.uuid4().hex}.tmp")
     try:
-        Path(folder).mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryFile(dir=folder):
-            return True
+        os.makedirs(folder, exist_ok=True)
+        with open(probe, "xb"):
+            pass
     except OSError:
         return False
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass  # files may be made here but not deleted
+    return True
 
 
 def chapters_output_dir(output_path: str) -> str:
@@ -626,7 +621,7 @@ def _write_run_text(name: str, text: str) -> str:
     root = Path(tempfile.gettempdir()) / _RUN_TEXT_ROOT
     root.mkdir(parents=True, exist_ok=True)
     path = Path(tempfile.mkdtemp(prefix="run_", dir=root)) / name
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     return str(path)
 
 

@@ -519,8 +519,14 @@ def _run_inner(
             text_chars = len(sample_text)
         else:
             try:
+                from src.pdf_parser import EmptyPDFError
                 from src.synthesis_orchestrator import needs_ocr, parse_book
-                text = parse_book(input_path, ocr=False).full_text
+                try:
+                    text = parse_book(input_path, ocr=False).full_text
+                except EmptyPDFError:
+                    text = ""  # nothing but scans; OCR reads them later
+                    if not needs_ocr(input_path):
+                        raise
                 text_chars = len(text)
                 scanned = not text.strip() and needs_ocr(input_path)
             except Exception as exc:

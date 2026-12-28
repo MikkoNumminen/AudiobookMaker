@@ -211,3 +211,18 @@ def test_bundle_check_reports_what_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(bundle_check, "CHECKS", {"a": lambda: None, "b": broken})
     assert bundle_check.run(str(out)) == 1
     assert "ok   a" in out.read_text() and "FAIL b" in out.read_text()
+
+
+def test_the_command_line_converts_a_fully_scanned_pdf(ocr, tmp_path, monkeypatch):
+    from src import system_checks
+    from src.cli import __main__ as cli, convert
+
+    path = _pdf(tmp_path / "scan.pdf", "scan", "scan")
+    monkeypatch.setattr(system_checks, "check_output_disk_space",
+                        lambda *a, **k: (True, 9999.0, 1.0))
+    started = []
+    monkeypatch.setattr(convert, "_run_inprocess",
+                        lambda *a, **k: started.append(1) or 0)
+    code = cli.main(["convert", str(path), "--engine", "edge",
+                     "--output", str(tmp_path / "out.mp3")])
+    assert (code, started) == (0, [1])

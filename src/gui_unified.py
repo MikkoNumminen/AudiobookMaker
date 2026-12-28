@@ -378,6 +378,7 @@ _STRINGS = {
         "preview_ready": "\u2714 Synteesi valmis: {secs} s, {kb} KB",
         "cleanup_install_removed": "Poistettu vanha asennus: {path} ({note})",
         "cleanup_shortcut_removed": "Poistettu rikkinäinen pikakuvake: {name}",
+        "output_dir_away": "Tallennuskansioon {folder} ei saada yhteyttä. Uudet tiedostot menevät sovelluksen omaan kansioon.",
         "cleanup_failed": "Siivous epäonnistui: {error}",
         "resume_replace_text": "Jatkaminen korvaa tekstikentän nykyisen tekstin keskeytyneen muunnoksen tekstillä. Jatketaanko?",
         "resume_input_changed": "Automaattista uudelleenyritystä ei tehty, koska valitsit muuta muunnettavaa. Jatka-painike jatkaa keskeytynyttä muunnosta.",
@@ -564,6 +565,7 @@ _STRINGS = {
         "preview_ready": "\u2714 Preview ready: {secs} s, {kb} KB",
         "cleanup_install_removed": "Removed an old installation: {path} ({note})",
         "cleanup_shortcut_removed": "Removed a broken shortcut: {name}",
+        "output_dir_away": "The folder {folder} cannot be reached. New files go to the app's own folder.",
         "cleanup_failed": "Clean-up failed: {error}",
         "resume_replace_text": "Continuing replaces the text in the text box with the text of the unfinished conversion. Continue?",
         "resume_input_changed": "There was no automatic retry, because you picked something else to convert. Continue carries on with the unfinished conversion.",
@@ -2030,7 +2032,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             getattr(self, "_last_playable_path", None),
             getattr(self, "_output_path", None),
         ):
-            if path and Path(path).is_file():
+            if path and os.path.isfile(path):
                 return True
         return False
 
@@ -2960,7 +2962,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         ]
         for candidate in candidates:
             cand_file = Path(candidate)
-            if cand_file.is_file() and cand_file.suffix.lower() == ".mp3":
+            if os.path.isfile(cand_file) and cand_file.suffix.lower() == ".mp3":
                 self._append_log(self._s("playing_file").format(path=cand_file))
                 try:
                     player.play(str(cand_file))
@@ -3266,8 +3268,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._select_voice_id(cfg.voice_id)
 
         # Save-to folder.
-        if cfg.output_dir and Path(cfg.output_dir).is_dir():
-            self._user_out_dir = Path(cfg.output_dir)
+        if cfg.output_dir:
+            # os.path, not pathlib: Path.is_dir() raises for a locked drive or
+            # a share that is away, and the app would not start.
+            if os.path.isdir(cfg.output_dir):
+                self._user_out_dir = Path(cfg.output_dir)
+            else:
+                self._append_log_warning(
+                    self._s("output_dir_away").format(folder=cfg.output_dir))
 
         # Speed.
         for label, val in SPEED_OPTIONS[self._ui_lang].items():
@@ -3392,7 +3400,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             return refuse(self._s("select_voice"))
         reference = self._ref_audio_var.get().strip()
         if (reference and engine.supports_voice_cloning
-                and not Path(reference).is_file()):
+                and not os.path.isfile(reference)):
             return refuse(self._s("ref_audio_missing").format(path=reference))
         return True
 
@@ -3756,7 +3764,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._finalize_chatterbox_output_if_needed()
                 wanted = self._current_run_target()
                 if (self._chatterbox_runner is not None and wanted
-                        and not Path(wanted).exists()):
+                        and not os.path.exists(wanted)):
                     # Never "Saved" for a file that is not there.
                     self._fail(self._s("output_missing").format(
                         folder=self._chatterbox_runner.out_dir))
@@ -3779,7 +3787,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     self._sample_output_path = None
                 else:
                     self._status_label_val.configure(text=self._s("done"))
-                    if ev.output_path and Path(ev.output_path).is_dir():
+                    if ev.output_path and os.path.isdir(ev.output_path):
                         # One MP3 per chapter: _output_path stays the planned
                         # .mp3 name, and _last_playable_path is chapter 1.
                         self._log_success_summary(ev.output_path)
@@ -3895,11 +3903,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if src_path.resolve() == dst_path.resolve():
             return  # Already at target
 
-        if not src_path.exists():
+        if not os.path.exists(src_path):
             self._append_log(f"Chatterbox output not found: {src_path}")
             return
 
-        if dst_path.exists() and not self._is_sample_run:
+        if os.path.exists(dst_path) and not self._is_sample_run:
             # The name was free when the run started. Somebody used it since.
             dst_path = Path(next_available_numbered_path(str(dst_path)))
             self._run_target = str(dst_path)
@@ -3936,7 +3944,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # files in a folder of their own.
         folder = next(
             (Path(p).parent for p in (self._last_playable_path, self._output_path)
-             if p and Path(p).is_file()),
+             if p and os.path.isfile(p)),
             None,
         )
         if folder is None:
@@ -4271,7 +4279,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         from src import job_state
 
         if state.input_mode == "pdf" and (
-            not state.pdf_path or not Path(state.pdf_path).is_file()
+            not state.pdf_path or not os.path.isfile(state.pdf_path)
         ):
             return self._s("resume_source_missing").format(path=state.pdf_path)
         current_lang = self._current_language() or ""
@@ -4328,9 +4336,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._status_label_val.configure(text=problem)
             else:
                 messagebox.showerror(self._s("error"), problem)
-            if state.input_mode == "pdf" and not (
-                state.pdf_path and Path(state.pdf_path).is_file()
-            ):
+            if state.input_mode == "pdf" and not os.path.isfile(state.pdf_path or "") \
+                    and os.path.isdir(os.path.dirname(state.pdf_path or ".")):
+                # Deleted. On a drive that is only away the job can wait.
                 job_state.clear()
             self._refresh_resume_affordance(reload=True)
             return

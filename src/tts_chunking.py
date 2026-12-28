@@ -8,6 +8,7 @@ requests. Pure text in / list-of-strings out — no synthesis dependencies.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 
 # Clause-boundary punctuation. When a single sentence is too long to fit in a
@@ -39,6 +40,29 @@ _ABBREVIATIONS = {
     "vol", "pp", "p", "ch", "fig", "ed", "al",
 }
 
+
+
+def read_text_file(path: str | Path) -> str:
+    """Text of a .txt file, whatever encoding Windows saved it in.
+
+    UTF-8 and UTF-16 with a byte order mark, UTF-8 without one, and otherwise
+    Windows ANSI. A few damaged bytes do not make a UTF-8 file ANSI: only the
+    damaged letters are lost. Line ends become "\\n", as in text mode: the
+    rules for paragraphs and headings, and the names of cached chunks, depend
+    on it.
+    """
+    data = Path(path).read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("utf-8-sig", errors="replace")
+            damaged = text.count("\ufffd")
+            if sum(1 for c in text if c > "\x7f") - damaged <= damaged:
+                text = data.decode("cp1252", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def split_text_into_chunks(

@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.tts_chunking import read_text_file
+
 from src.launcher_bridge import ChatterboxLineParser
 from tests._runner_harness import _Engine, gca, make_runner
 
@@ -47,7 +49,7 @@ def test_the_opening_is_never_cut(opening):
 def test_text_file_encodings(tmp_path, encoding):
     path = tmp_path / "a.txt"
     path.write_bytes("\u00c4iti sy\u00f6.".encode(encoding))
-    assert gca._read_text_file(path) == "\u00c4iti sy\u00f6."
+    assert read_text_file(path) == "\u00c4iti sy\u00f6."
 
 
 @pytest.fixture

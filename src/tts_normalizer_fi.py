@@ -104,8 +104,11 @@ _FI_CITE_ITEM = (
     r"(?:(?:ks|vrt|esim|mm)\.\s+)?"
     rf"{_FI_AUTHOR}(?:(?:,\s*|\s+(?:ja|sekä|and|&)\s+|\s+){_FI_AUTHOR})*"
     r"(?:,?\s+(?:et\s+al\.?|ym\.|toim\.|\(toim\.\)))?"
-    r",?\s+\d{4}[a-z]?(?:[-–/]\d{2,4})?"
-    r"(?:\s*[,:]?\s*(?:s\.|ss\.|p\.|pp\.)?\s*\d+(?:\s*[-–]\s*\d+)?)*"
+    r",?\s+\d{4}(?!\d)[a-z]?(?:[-–/]\d{2,4}(?!\d))?"
+    # Each page starts with a separator and takes whole numbers. With all of
+    # that optional, a list of ten years took hours to refuse.
+    r"(?:\s*(?:[,:]\s*(?:(?:ss?|pp?)\.\s*)?|\s(?:ss?|pp?)\.\s*)"
+    r"\d+(?!\d)(?:\s*[-–]\s*\d+(?!\d))?)*"
 )
 _FI_CITE_RE = re.compile(rf"{_FI_CITE_ITEM}(?:\s*;\s*{_FI_CITE_ITEM})*\.?")
 # "(Oxford: Oxford University Press, 1996)"

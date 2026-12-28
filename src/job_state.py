@@ -94,7 +94,7 @@ class JobState:
         if self.status in _FINAL_STATES:
             return False
         if self.input_mode == "pdf":
-            if not self.pdf_path or not Path(self.pdf_path).is_file():
+            if not self.pdf_path or not os.path.isfile(self.pdf_path):
                 return False
         elif not (self.input_text or "").strip():
             return False

@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -583,23 +584,18 @@ def _skip_reason(content: str) -> str | None:
     leaders = sum(1 for line in lines if re.search(r"\.{4,}|(?:\. ){3,}", line))
     if leaders > len(lines) / 2:
         return "table of contents"
-    words = content[:500].split()
-    single = sum(1 for w in words if len(w) == 1 and w.isalpha())
+    # Letters in runs of five or more, over the whole section: a title set with
+    # wide letter spacing, or a text full of "I" and "a", is no broken text.
+    words = content.split()
+    single = 0
+    for alone, run in itertools.groupby(
+            words, key=lambda w: len(w) == 1 and w.isalpha()):
+        length = len(list(run))
+        single += length if alone and length >= 5 else 0
     # A handful of words says nothing: "A B C" can be a heading.
     if len(words) >= 40 and single / len(words) > MAX_SINGLE_LETTER_RATIO:
         return "text broken into single letters"
     return None
-
-
-def _read_text_file(path: Path) -> str:
-    """Text of a .txt file: UTF-8 or UTF-16 with a BOM, UTF-8, else ANSI."""
-    data = path.read_bytes()
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16", errors="replace")
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return data.decode("cp1252", errors="replace")
 
 
 def _select_chapters(book, only: set[int] | None):
@@ -712,7 +708,8 @@ def _dry_run(args) -> int:
             print(f"[dry-run] text file not found: {text_path}", flush=True)
             return 2
         print(f"[dry-run] reading {text_path.name}", flush=True)
-        content = _read_text_file(text_path)
+        from src.tts_chunking import read_text_file
+        content = read_text_file(text_path)
         chapter = SimpleNamespace(
             index=0, title="Text", content=content, page_start=0, page_end=0,
         )
@@ -3207,7 +3204,8 @@ def _run() -> int:
             print(f"[error] text file not found: {text_path}", flush=True)
             return 2
         from types import SimpleNamespace
-        content = _read_text_file(text_path)
+        from src.tts_chunking import read_text_file
+        content = read_text_file(text_path)
         chapter = SimpleNamespace(
             index=0, title="Text", content=content,
             page_start=0, page_end=0,
