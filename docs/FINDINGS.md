@@ -55,6 +55,9 @@ Status values: `open`, `fixed`, `dropped`.
 | F-022 | fixed | docs | `docs/CLI.md` both documents `--speed` and calls it deferred |
 | F-023 | fixed | runner | A failed write of `.progress.json` ends the whole conversion |
 | F-024 | fixed | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
+| F-025 | open | auto-update | Smaller leftovers from the 2026-12-27 auto-update review |
+| F-026 | open | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
+| F-027 | open | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
 
 ## Entries
 
@@ -410,3 +413,51 @@ Status values: `open`, `fixed`, `dropped`.
   `--output-mode per-chapter` works.
 - **Fix idea:** pass the mode, give the run a folder in this mode, and say
   so when the chosen engine can only make one file.
+
+### F-025: Smaller leftovers from the 2026-12-27 auto-update review
+
+- **Status:** open.
+- **Found:** 2026-12-27. The review's larger findings are fixed on branch
+  `fix/open-findings`: an update could overlap a conversion, a hash quoted
+  in the release notes could block every update, some install folder names
+  could never update, a corrupt marker file could stop the launch, and the
+  CLI's `update apply` could not work.
+- **What:**
+  - `build-release.yml` publishes the release first and checks the
+    published installer after. A bad upload is visible to every app until
+    someone acts on the red build. Publishing as a draft and releasing it
+    after the checks would close that window.
+  - `run_installer_visibly`, the fallback after a failed silent install,
+    starts the downloaded installer without checking its SHA-256 again.
+  - A failed download hides the whole update banner, so "Open in browser"
+    goes away exactly when it is needed. The banner returns at the next
+    periodic check.
+  - When an antivirus holds the downloaded file, the rename after the hash
+    check fails with a raw Windows error message.
+- **Fix idea:** the first needs a decision, because it changes the release
+  process. The others are small.
+
+### F-026: The Finnish Chatterbox audio length estimate is about a fifth too short
+
+- **Status:** open.
+- **Found:** 2026-12-28, while measuring F-021.
+- **What:** `_CHARS_PER_SECOND_AUDIO["fi"]` is 20 characters per second for
+  every engine. A synthetic Finnish text measured 15.8 with the default
+  Chatterbox voice, so the length shown before a run is too short. The time
+  estimate is not affected: F-021 was measured against the same constant.
+- **Fix idea:** measure a second text and the other engines, then make the
+  rate depend on the engine.
+
+### F-027: A chapter of fewer than eight chunks can lose a sentence without a retry
+
+- **Status:** open.
+- **Found:** 2026-12-28, while checking synthesized audio by transcript.
+- **What:** in a two-chunk synthetic text the first chunk lost its last
+  sentence at 0.0595 seconds per character. That is just above
+  `MIN_AUDIO_S_PER_CHAR` (0.058), and the relative sweep that would catch it
+  needs `MEDIAN_SWEEP_MIN_CHUNKS` (8) chunks in the chapter, so nothing was
+  retried or logged. Short chapters and short texts have only the absolute
+  floor.
+- **Fix idea:** use the whole book's median when a chapter is too short for
+  its own, and a stored median per voice when the whole text is. Needs
+  measured rates first, so that healthy fast chunks are not re-rolled.
