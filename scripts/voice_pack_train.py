@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import subprocess
 import sys
 from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
@@ -347,7 +348,20 @@ def _reconstruct_run_command(config: TrainConfig) -> str:
             "--early-stopping-patience",
             str(config.early_stopping_patience),
         ]
-    return " ".join(parts) + "\n"
+    return subprocess.list2cmdline(parts) + "\n"
+
+
+def _save_adapter(model: Any, folder: Path, config: TrainConfig) -> None:
+    """Save the adapter, and next to it what it was trained on.
+
+    The config.json of the run folder is written before the training starts,
+    also by a dry run and by a start that comes to nothing, so it may describe
+    another run than the one that made the adapter. voice_pack_package.py
+    reads this one first.
+    """
+    model.save_pretrained(str(folder))
+    (folder / "config.json").write_text(
+        json.dumps(config.to_dict(), indent=2, default=str), encoding="utf-8")
 
 
 def _run_training(config: TrainConfig, manifest: DatasetManifest) -> None:
@@ -804,8 +818,6 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
                 logf.flush()
 
                 # Checkpoint cadence: save on improvement (best-so-far).
-                # config.save_every_n_steps is used only for the
-                # improvement eval cadence below.
                 if global_step % max(1, effective_eval_cadence) == 0:
                     # The mean, because one batch can be easy by chance.
                     mean_loss = sum(recent_losses) / len(recent_losses)
@@ -813,7 +825,7 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
                     if mean_loss < best_loss:
                         best_loss = mean_loss
                         no_improve_evals = 0
-                        engine.t3.tfmr.save_pretrained(str(adapter_dir))
+                        _save_adapter(engine.t3.tfmr, adapter_dir, config)
                         logf.write(
                             f"# checkpoint step={global_step} "
                             f"best_loss={best_loss:.4f}\n"
@@ -841,7 +853,7 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
         # run was too short to be evaluated at all.
         final_dir = (adapter_dir if best_loss == float("inf")
                      else config.out_dir / "adapter_last")
-        engine.t3.tfmr.save_pretrained(str(final_dir))
+        _save_adapter(engine.t3.tfmr, final_dir, config)
         wall = time.time() - start_wall
         logf.write(
             f"# done steps={global_step} "
@@ -887,8 +899,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-model",
+        choices=["chatterbox-multilingual"],
         default="chatterbox-multilingual",
-        help="Base TTS checkpoint identifier (default: chatterbox-multilingual).",
+        help="Base TTS checkpoint. There is only one; --language decides which "
+             "weights go on top of it.",
     )
     parser.add_argument(
         "--lora-rank", type=int, default=None,
@@ -967,7 +981,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--save-every-n-steps",
         type=int,
         default=500,
-        help="Checkpoint cadence in optimizer steps (default: 500).",
+        help="Has no effect; kept for recorded commands. The adapter is saved "
+             "whenever an evaluation improves on the best one.",
     )
     parser.add_argument(
         "--eval-every-n-steps",

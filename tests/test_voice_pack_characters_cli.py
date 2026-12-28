@@ -262,3 +262,25 @@ def test_main_missing_transcripts_returns_one(
     assert rc == 1
     captured = capfd.readouterr()
     assert "transcripts" in captured.err.lower()
+
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_the_encoder_gets_samples_between_minus_one_and_one(monkeypatch, width):
+    pytest.importorskip("numpy")
+    import array
+    import types
+
+    half = 1 << (8 * width - 2)
+
+    class Clip:
+        sample_width = width
+        set_channels = set_frame_rate = lambda self, _n: self
+        __getitem__ = lambda self, _s: self
+
+        def get_array_of_samples(self):
+            return array.array({1: "b", 2: "h", 4: "i"}[width], [half, -half])
+
+    monkeypatch.setitem(sys.modules, "pydub", types.SimpleNamespace(
+        AudioSegment=types.SimpleNamespace(from_file=lambda _p: Clip())))
+    samples, rate = voice_pack_characters._default_slicer()(Path("x"), 0, 1)
+    assert list(samples) == [0.5, -0.5] and rate == 16000

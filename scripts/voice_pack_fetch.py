@@ -246,9 +246,14 @@ def fetch(url: str, out_dir: str | Path = DEFAULT_OUT_DIR,
     sources = out / SOURCES_NAME
 
     existing = find_existing(out, stem)
+    recorded = recorded_address(stem, sources)
     conflict: str | None = None
+    if existing is None and recorded not in (None, address):
+        # The file was deleted. Its line in the index still holds the name.
+        raise FetchError(
+            f"the name {stem} belongs to another address in {sources}: "
+            f"{recorded}. Pass a different --name, or delete that line.")
     if existing is not None:
-        recorded = recorded_address(stem, sources)
         if recorded != address:
             # A file put there by hand has no recorded address.
             conflict = recorded or "an unknown address"

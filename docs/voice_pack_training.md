@@ -81,8 +81,13 @@ ffmpeg -i "D:/path/to/source_audiobook.m4b" \
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_analyze.py \
   --input sample_1h.wav \
+  --language fi \
   --out analysis_1h/
 ```
+
+`--language` is the language spoken in the recording. It must be right: with
+the wrong one the transcripts do not match the audio, and no later step
+notices. Give the same language to `voice_pack_train.py`.
 
 Outputs:
 - `analysis_1h/transcripts.jsonl` — one VoiceChunk per line.

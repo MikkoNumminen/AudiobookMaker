@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from src.file_moves import discard, move_into_place, part_path
 
 logger = logging.getLogger(__name__)
 
@@ -501,11 +504,36 @@ def export_pack(pack_dir: str | Path, out_path: str | Path | None = None) -> Pat
         p for p in sorted(pack_dir.rglob("*"))
         if p.is_file() and not (out_path.exists() and p.samefile(out_path))
     ]
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path in files:
-            arcname = Path(slug) / file_path.relative_to(pack_dir)
-            zf.write(file_path, arcname.as_posix())
+    # Under a temporary name first: an export that fails must not cost the
+    # archive that was made earlier.
+    part = part_path(out_path)
+    try:
+        with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_path in files:
+                arcname = Path(slug) / file_path.relative_to(pack_dir)
+                zf.write(file_path, arcname.as_posix())
+        move_into_place(part, out_path)
+    finally:
+        discard(part)
     return out_path
+
+
+def _extract_with_times(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Unpack, and give every file the time it has in the archive.
+
+    The finished parts of a book are kept under names made from the voice,
+    file times included. A pack imported again from the same archive must be
+    the same voice, or an unfinished book would start over.
+    """
+    for info in zf.infolist():
+        path = zf.extract(info, dest_dir)
+        if info.is_dir():
+            continue
+        try:
+            when = time.mktime((*info.date_time, 0, 0, -1))
+            os.utime(path, (when, when))
+        except (ValueError, OverflowError, OSError):
+            pass  # no usable time in the archive
 
 
 def _extract_pack_archive(zip_path: str | Path, dest_dir: str | Path) -> Path:
@@ -533,7 +561,7 @@ def _extract_pack_archive(zip_path: str | Path, dest_dir: str | Path) -> Path:
                     raise VoicePackError(
                         f"unsafe path in voice pack archive: {member!r}"
                     )
-            zf.extractall(dest_dir)
+            _extract_with_times(zf, dest_dir)
     except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
         raise VoicePackError(
             f"not a valid zip archive, or a damaged one: {zip_path}"

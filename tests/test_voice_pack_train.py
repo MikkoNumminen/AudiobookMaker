@@ -561,3 +561,39 @@ def test_defaults_follow_the_amount_of_audio(tmp_path: Path) -> None:
     config = _effective(tmp_path, 40)
     assert (config["lora_rank"], config["lora_alpha"], config["epochs"]) == (32, 32, 3)
     assert _effective(tmp_path, 40, "--lora-rank", "16")["lora_rank"] == 16
+
+
+def test_the_recorded_command_can_be_pasted(tmp_path: Path) -> None:
+    folder = tmp_path / "my data"
+    folder.mkdir()
+    _effective(folder, 40)
+    command = (folder / "run" / "run_command.txt").read_text(encoding="utf-8")
+    assert f'--out "{folder / "run"}"' in command
+
+
+def test_another_base_model_is_refused(tmp_path: Path) -> None:
+    """Training never used it, and the record named it all the same."""
+    with pytest.raises(SystemExit):
+        _effective(tmp_path, 40, "--base-model", "my-own-checkpoint")
+    _effective(tmp_path, 40, "--base-model", "chatterbox-multilingual",
+               "--save-every-n-steps", "500")
+
+
+def test_a_later_dry_run_does_not_change_what_the_adapter_is(tmp_path: Path) -> None:
+    from scripts import voice_pack_package
+
+    class Model:
+        def save_pretrained(self, folder):
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            (Path(folder) / "adapter_model.safetensors").write_bytes(b"x")
+
+    run = tmp_path / "run"
+    manifest = _write_manifest(tmp_path, total_seconds=2400)
+    config = voice_pack_train.TrainConfig(
+        manifest_path=manifest, out_dir=run, language="en")
+    voice_pack_train._save_adapter(Model(), run / "adapter", config)
+    assert _effective(tmp_path, 40)["language"] == "fi"
+    for adapter in (run / "adapter", run / "adapter" / "adapter_model.safetensors"):
+        assert voice_pack_package._from_training_run(adapter, "language") == "en"
+        assert voice_pack_package.base_model_from_training_run(adapter) == (
+            "chatterbox-multilingual")

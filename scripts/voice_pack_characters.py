@@ -116,11 +116,10 @@ def _default_slicer() -> AudioSlicer:
         clip = audio[int(start_s * 1000) : int(end_s * 1000)]
         clip = clip.set_channels(1).set_frame_rate(16000)
         samples = np.array(clip.get_array_of_samples(), dtype=np.float32)
-        # Normalise int16 PCM to [-1.0, 1.0] float, the shape the
-        # Chatterbox voice encoder expects.
-        if clip.sample_width == 2:
-            samples = samples / 32768.0
-        return samples, 16000
+        # Normalise PCM of any width to [-1.0, 1.0] float, the shape the
+        # Chatterbox voice encoder expects. Opus and 24-bit files decode to
+        # 32-bit samples.
+        return samples / float(1 << (8 * clip.sample_width - 1)), 16000
 
     return _slice
 

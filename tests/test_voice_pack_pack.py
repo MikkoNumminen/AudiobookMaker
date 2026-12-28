@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import zipfile
 
 from pathlib import Path
@@ -657,3 +658,32 @@ def test_a_damaged_archive_is_explained(tmp_path: Path) -> None:
     archive.write_bytes(bytes(data))
     with pytest.raises(VoicePackError, match="damaged"):
         install_pack_source(archive, tmp_path / "installed")
+
+
+def test_the_same_archive_is_the_same_voice_every_time(tmp_path):
+    """The runner names finished parts after the files' names, sizes, times."""
+    source = _make_few_shot_pack(tmp_path)
+    for path in source.rglob("*"):
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+    archive = export_pack(source, tmp_path / "v.abvpack.zip")
+    root = tmp_path / "installed"
+    for _ in range(2):
+        folder = install_pack_source(archive, root, overwrite=True).root
+        times = {int(p.stat().st_mtime) for p in folder.rglob("*") if p.is_file()}
+        assert times == {1_600_000_000}
+
+
+def test_a_failed_export_keeps_the_earlier_archive(tmp_path, monkeypatch):
+    import zipfile
+
+    source = _make_few_shot_pack(tmp_path)
+    archive = export_pack(source, tmp_path / "out" / "v.abvpack.zip")
+    before = archive.read_bytes()
+
+    def full(*_a, **_k):
+        raise OSError("disk full")
+    monkeypatch.setattr(zipfile.ZipFile, "write", full)
+    with pytest.raises(OSError, match="disk full"):
+        export_pack(source, archive)
+    assert archive.read_bytes() == before
+    assert [p.name for p in archive.parent.iterdir()] == [archive.name]
