@@ -1206,6 +1206,9 @@ class ChatterboxInstaller(EngineInstaller):
         # Install verified — clear the incomplete marker so the engine reports
         # ready.
         self._clear_incomplete()
+        from src.chatterbox_fast_decode import clear_markers
+
+        clear_markers(self._venv_path)
         progress_cb(
             InstallProgress(
                 6, total, self._t("ready"),

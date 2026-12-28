@@ -45,6 +45,10 @@ def _use_a_throwaway_home() -> None:
     atexit.register(shutil.rmtree, home, ignore_errors=True)
     for name in ("HOME", "USERPROFILE"):
         os.environ[name] = home
+    # Windows looks for these under the home folder. Without them pip put its
+    # cache in the current folder, which is this repository.
+    for name in ("Local", "Roaming"):
+        os.makedirs(os.path.join(home, "AppData", name))
 
 
 _use_a_throwaway_home()
@@ -238,6 +242,13 @@ def _block_network(request):
     finally:
         socket.socket = real_socket  # type: ignore[assignment]
         urllib.request.urlopen = real_urlopen  # type: ignore[assignment]
+
+
+@pytest.fixture(autouse=True)
+def _start_without_saved_settings():
+    """The window saves its settings when it closes, and the CLI reads them:
+    a test must not get the voice an earlier test chose."""
+    (Path.home() / ".audiobookmaker" / "config.json").unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True, scope="session")

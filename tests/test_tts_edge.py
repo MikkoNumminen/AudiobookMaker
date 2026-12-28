@@ -112,8 +112,9 @@ class TestVoices:
     def test_default_voice_for_english(self) -> None:
         assert EdgeTTSEngine().default_voice("en") == "en-US-JennyNeural"
 
-    def test_default_voice_unknown_language_falls_back_to_finnish(self) -> None:
-        assert EdgeTTSEngine().default_voice("xx") == "fi-FI-NooraNeural"
+    def test_an_unknown_language_has_no_default_voice(self) -> None:
+        """It used to be the Finnish voice, whatever the text was."""
+        assert EdgeTTSEngine().default_voice("xx") is None
 
 
 # ---------------------------------------------------------------------------

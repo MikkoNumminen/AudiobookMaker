@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import uuid
 from dataclasses import replace
@@ -195,6 +196,25 @@ OUTPUT_MODES = {
         "One MP3 per chapter": "chapters",
     },
 }
+
+def _preview_file(prefix: str) -> str:
+    """A new temporary MP3 for something to listen to once.
+
+    Removes the earlier ones, except one that is still open in the player.
+    """
+    folder = Path(tempfile.gettempdir()) / "audiobookmaker-preview"
+    folder.mkdir(exist_ok=True)
+    for old in folder.glob("*.mp3"):
+        try:
+            # Another window may be making one right now.
+            if time.time() - old.stat().st_mtime > 3600:
+                old.unlink()
+        except OSError:
+            pass
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".mp3", dir=folder)
+    os.close(fd)
+    return path
+
 
 # Short sample sentences for voice preview.
 _SAMPLE_TEXT = {
@@ -2829,19 +2849,15 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             lang = options["language"]
             text = _SAMPLE_TEXT.get(lang, _SAMPLE_TEXT["fi"])
 
-            tmp = tempfile.NamedTemporaryFile(
-                prefix="sample_", suffix=".mp3", delete=False
-            )
-            tmp.close()
-
+            path = _preview_file("sample_")
             engine.synthesize(
-                text, tmp.name, voice.id, lang,
+                text, path, voice.id, lang,
                 lambda c, t, m: None,
                 reference_audio=options["reference_audio"],
                 voice_description=options["voice_description"],
                 rate=rate,
             )
-            self._safe_play_sample(tmp.name)
+            self._safe_play_sample(path)
         except Exception as exc:
             logger.exception("Test voice failed")
             self.after(0, lambda e=exc: self._status_label_val.configure(
@@ -3036,11 +3052,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 n=len(text))
             self.after(0, lambda: self._append_log(info))
 
-            tmp = tempfile.NamedTemporaryFile(
-                prefix="listen_", suffix=".mp3", delete=False
-            )
-            tmp.close()
-            tmp_path = tmp.name
+            tmp_path = _preview_file("listen_")
             self._listen_temp_path = tmp_path
 
             t0 = time.perf_counter()
@@ -3870,8 +3882,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         by now that may name the next book, or one finished earlier.
 
         In sample mode the target is the flat sibling path, so the sample
-        lands at `<out_dir>/<base>_sample.mp3` rather than nested under
-        `<out_dir>/<base>_sample_xyz/00_full.mp3`.
+        lands at `<out_dir>/<base>_sample.mp3`. Its work folder is a
+        temporary one, which the plan's cleanup() deletes.
         """
         src = getattr(self, "_chatterbox_last_mp3", "")
         target = self._current_run_target()
@@ -3900,14 +3912,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._chatterbox_last_mp3 = ""
         except OSError as exc:
             self._append_log_warning(f"Could not move output to {dst_path}: {exc}")
-            # The audiobook is finished; say where it really is.
+            # The audiobook is finished; say where it really is, and keep it.
             self._run_target = str(src_path)
+            plan = self.__dict__.get("_chatterbox_plan")
+            if plan is not None:
+                plan.cleanup_dirs.clear()
             return
-
-        # Do not delete the nested Chatterbox folder after a sample run.
-        # It lives under .local/audiobooks/<stem>/ and may hold a full-book
-        # .chunks/ WAV cache; rmtree here wiped user data when sample and
-        # long jobs shared the same output tree.
 
     # ------------------------------------------------------------------
     # Running/idle state management — inherited from SynthMixin.

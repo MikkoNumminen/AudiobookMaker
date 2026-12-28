@@ -459,7 +459,9 @@ def text_to_speech(
             year_shortening=config.year_shortening,
         )
 
-    chunks = split_text_into_chunks(text)
+    # An ISBN line can leave a lone full stop, which the service refuses.
+    chunks = [chunk for chunk in split_text_into_chunks(text)
+              if any(c.isalnum() for c in chunk)]
 
     if not chunks:
         raise NothingToSpeakError("Text produced no chunks after splitting.")
@@ -534,7 +536,8 @@ def chapters_to_speech(
 
     for idx, (title, content) in enumerate(chapters):
         safe_title = "".join(c if c.isalnum() or c in " -_" else "_" for c in title)
-        out_path = output_dir / f"{idx + 1:02d}_{safe_title}.mp3"
+        width = max(2, len(str(total_chapters)))
+        out_path = output_dir / f"{idx + 1:0{width}d}_{safe_title}.mp3"
 
         chapter_total = len(split_text_into_chunks(content))
 

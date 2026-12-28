@@ -80,6 +80,44 @@ def fix_hyphenation(text: str) -> str:
     return _LINE_END_HYPHEN_RE.sub(join, _SOFT_HYPHEN_RE.sub("", text))
 
 
+# Invisible zero-width / formatting characters that carry no spoken content
+# but routinely sneak out of PDFs/EPUBs/DOCX: zero-width space, ZW non-joiner,
+# ZW joiner, word joiner, and the BOM / ZW no-break space. Left in, they split
+# a word for the chunker (a ZWSP between letters) or get read as nothing. Soft
+# hyphen (U+00AD) is deliberately NOT here — fix_hyphenation owns it, since
+# stripping it needs the line-join semantics. Written with \u escapes so the
+# source stays readable (these glyphs are invisible). Dropped outright.
+_ZERO_WIDTH_RE = re.compile("[​‌‍⁠﻿]")
+
+# Every Unicode space separator (category Zs) EXCEPT the ASCII space: NBSP
+# (U+00A0), Ogham space, the en/em/thin/hair/figure family (U+2000-U+200A),
+# narrow NBSP, medium-math space, and the ideographic space. Real documents are
+# full of these (NBSP especially); the downstream passes only collapse literal
+# ASCII spaces, so without this they would survive into the audio text.
+_UNICODE_SPACE_RE = re.compile(
+    "[   -   　]"
+)
+
+
+def fold_unicode_spaces(text: str) -> str:
+    """Fold exotic whitespace to plain ASCII so the rest of the pipeline (and
+    the TTS engine) only ever see regular spaces and newlines.
+
+    Runs before the hyphenation and whitespace passes, which assume plain
+    spaces/newlines: in ``pdf_parser.clean_text`` for books, and in
+    :func:`normalize_text` for pasted text and text files. A small
+    set of regex passes (not a per-char ``unicodedata`` loop) keeps it cheap
+    on book-length text.
+    """
+    text = _ZERO_WIDTH_RE.sub("", text)
+    text = text.replace("\t", " ")
+    # Unicode line (U+2028) and paragraph (U+2029) separators become real
+    # newlines so the paragraph-break logic downstream applies to them too.
+    text = text.replace(" ", "\n").replace(" ", "\n\n")
+    text = _UNICODE_SPACE_RE.sub(" ", text)
+    return text
+
+
 class LanguageMismatchError(ValueError):
     """A per-language normalizer was invoked with the wrong language."""
 
@@ -117,7 +155,7 @@ def normalize_text(
     lang = lang.lower()
 
     # Text files and pasted text come here with their line ends.
-    text = fix_hyphenation(text)
+    text = fix_hyphenation(fold_unicode_spaces(text))
 
     # Before dispatch: a heading with no terminal punctuation is glued to
     # the body text and read without a pause. See terminate_paragraphs.

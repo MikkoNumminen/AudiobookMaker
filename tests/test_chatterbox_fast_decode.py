@@ -317,8 +317,35 @@ def test_failure_that_breaks_cuda_stops_the_run_and_remembers(marker, chatterbox
             engine.t3.inference(text_tokens="a")
     # Falling back in this process would only fail again in multinomial.
     original.assert_not_called()
+    # A driver update looks the same, so once is not enough to switch it off.
+    assert not marker.exists()
+    assert "Press Convert again" in lines[-1] and "finished parts are kept" in lines[-1]
+    with mock.patch.object(fd, "cuda_rng_usable", return_value=False), \
+         pytest.raises(fd.FastDecodeBrokeCuda):
+        fd._after_failure(MagicMock(), _decoder(), RuntimeError("again"),
+                          lines.append, worked=True)
     assert fd.marker_disables(marker)
     assert "Press Convert again" in lines[-1] and "finished parts are kept" in lines[-1]
+
+
+def test_an_old_lost_connection_is_forgotten(marker) -> None:
+    import os
+
+    suspect = marker.with_name(fd.SUSPECT_NAME)
+    fd.write_marker(suspect, "driver reset")
+    week_ago = suspect.stat().st_mtime - fd.SUSPECT_SECONDS - 1
+    os.utime(suspect, (week_ago, week_ago))
+    with mock.patch.object(fd, "cuda_rng_usable", return_value=False), \
+         pytest.raises(fd.FastDecodeBrokeCuda):
+        fd._after_failure(MagicMock(), _decoder(), RuntimeError("x"),
+                          lambda line: None, worked=True)
+    assert not marker.exists() and fd._suspected(suspect)
+
+
+def test_repair_brings_it_back(marker) -> None:
+    fd.write_marker(marker, "capture")
+    fd.clear_markers(marker.parent)
+    assert not marker.exists()
 
 
 def test_marker_turns_it_off_on_the_next_run(marker) -> None:

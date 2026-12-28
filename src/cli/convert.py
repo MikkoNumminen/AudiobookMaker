@@ -24,7 +24,6 @@ import json as _json
 import os
 import shutil
 import sys
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Optional
@@ -376,6 +375,7 @@ def _run_inner(
     problem = language_problem(engine, language)
     if problem:
         return _bad_input(problem)
+    voice_was_asked_for = voice_id is not None
     if voice_id is None:
         voice_id = saved_voice(engine, cfg.voice_id, language)
 
@@ -386,10 +386,17 @@ def _run_inner(
             "Add --engine chatterbox_grandmom.")
     if not voice_pack_raw and (voice_id or "").startswith(VOICE_PACK_PREFIX):
         voice_pack_raw = (voice_id or "").removeprefix(VOICE_PACK_PREFIX)
+        pack_was_asked_for = voice_was_asked_for
+    else:
+        pack_was_asked_for = True
     if voice_pack_raw:
         voice_pack, problem = resolve_voice_pack(voice_pack_raw)
         if voice_pack is None:
-            return _bad_input(problem)
+            if pack_was_asked_for:
+                return _bad_input(problem)
+            print(f"[config] the voice saved in the app is gone: {problem} "
+                  "Using the default voice.", file=sys.stderr)
+            voice_id = None
     if ref_audio and not engine.supports_voice_cloning:
         return _bad_input(
             f"--ref-audio needs an engine that copies a voice, not '{engine_id}'.")
@@ -663,40 +670,6 @@ def _run_chatterbox(
     quiet: bool,
 ) -> int:
     """Run the Chatterbox subprocess and put its MP3 at *output_path*."""
-    if sample_text is None:
-        return _run_chatterbox_in(
-            str(Path(output_path)), args, input_path=input_path,
-            language=language, output_path=output_path, ref_audio=ref_audio,
-            voice_pack=voice_pack, chunk_chars=chunk_chars, fresh=fresh,
-            sample_text=None, json_mode=json_mode, quiet=quiet)
-    # The runner makes a folder of its own, which a sample has no use for.
-    work = tempfile.mkdtemp(prefix="abm_sample_")
-    try:
-        return _run_chatterbox_in(
-            str(Path(work) / Path(output_path).name), args,
-            input_path=input_path, language=language, output_path=output_path,
-            ref_audio=ref_audio, voice_pack=voice_pack,
-            chunk_chars=chunk_chars, fresh=fresh, sample_text=sample_text,
-            json_mode=json_mode, quiet=quiet)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
-
-def _run_chatterbox_in(
-    runner_target: str,
-    args: argparse.Namespace,
-    *,
-    input_path: str,
-    language: str,
-    output_path: str,
-    ref_audio: Optional[str],
-    voice_pack: Optional[str],
-    chunk_chars: Optional[int],
-    fresh: bool,
-    sample_text: Optional[str],
-    json_mode: bool,
-    quiet: bool,
-) -> int:
     from src.process_lock import BusyMark
     from src.synthesis_orchestrator import (
         ChatterboxBuildError,
@@ -709,7 +682,7 @@ def _run_chatterbox_in(
         input_mode="pdf",
         pdf_path=input_path,
         text_override=sample_text,
-        output_path_hint=runner_target,
+        output_path_hint=output_path,
         reference_audio=ref_audio,
         chunk_chars=chunk_chars or 300,
         language=language,
@@ -799,6 +772,7 @@ def _run_chatterbox_in(
             if source.resolve() != target:
                 shutil.copy2(source, target)
         except OSError as exc:
+            plan.cleanup_dirs.clear()
             print(f"Error: the audiobook is at {source}, but it could not be "
                   f"copied to {output_path}: {exc}", file=sys.stderr)
             return EXIT_RUNTIME

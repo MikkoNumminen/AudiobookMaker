@@ -20,7 +20,7 @@ from pathlib import Path
 import fitz  # PyMuPDF
 
 from src.tts_chunking import HEADING_MAX_CHARS as _MAX_HEADING_LEN
-from src.tts_normalizer import fix_hyphenation
+from src.tts_normalizer import fix_hyphenation, fold_unicode_spaces
 
 logger = logging.getLogger(__name__)
 
@@ -86,43 +86,6 @@ _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 # doesn't insert a pause on every line break.
 _SINGLE_NEWLINE_RE = re.compile(r"(?<!\n)\n(?!\n)")
 
-# Invisible zero-width / formatting characters that carry no spoken content
-# but routinely sneak out of PDFs/EPUBs/DOCX: zero-width space, ZW non-joiner,
-# ZW joiner, word joiner, and the BOM / ZW no-break space. Left in, they split
-# a word for the chunker (a ZWSP between letters) or get read as nothing. Soft
-# hyphen (U+00AD) is deliberately NOT here — fix_hyphenation owns it, since
-# stripping it needs the line-join semantics. Written with \u escapes so the
-# source stays readable (these glyphs are invisible). Dropped outright.
-_ZERO_WIDTH_RE = re.compile("[​‌‍⁠﻿]")
-
-# Every Unicode space separator (category Zs) EXCEPT the ASCII space: NBSP
-# (U+00A0), Ogham space, the en/em/thin/hair/figure family (U+2000-U+200A),
-# narrow NBSP, medium-math space, and the ideographic space. Real documents are
-# full of these (NBSP especially); the downstream passes only collapse literal
-# ASCII spaces, so without this they would survive into the audio text.
-_UNICODE_SPACE_RE = re.compile(
-    "[   -   　]"
-)
-
-
-def _normalize_unicode_whitespace(text: str) -> str:
-    """Fold exotic whitespace to plain ASCII so the rest of the pipeline (and
-    the TTS engine) only ever see regular spaces and newlines.
-
-    Runs first in :func:`clean_text` so the hyphenation and whitespace
-    passes — which assume plain spaces/newlines — behave. A small
-    set of regex passes (not a per-char ``unicodedata`` loop) keeps it cheap
-    on book-length text.
-    """
-    text = _ZERO_WIDTH_RE.sub("", text)
-    text = text.replace("\t", " ")
-    # Unicode line (U+2028) and paragraph (U+2029) separators become real
-    # newlines so the paragraph-break logic downstream applies to them too.
-    text = text.replace(" ", "\n").replace(" ", "\n\n")
-    text = _UNICODE_SPACE_RE.sub(" ", text)
-    return text
-
-
 def _normalize_whitespace(text: str) -> str:
     # Strip trailing spaces on each line first, so that collapsed single newlines
     # don't leave "word \nnext" -> "word  next" (double space).
@@ -145,7 +108,7 @@ def clean_text(raw: str) -> str:
     # Fold exotic whitespace / drop zero-width chars FIRST so the hyphenation
     # and whitespace passes (which assume plain spaces/newlines) see
     # normalised input — and so none of it reaches the TTS engine.
-    text = _normalize_unicode_whitespace(raw)
+    text = fold_unicode_spaces(raw)
     text = fix_hyphenation(text)
     text = _normalize_whitespace(text)
     return text

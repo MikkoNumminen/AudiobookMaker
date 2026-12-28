@@ -102,7 +102,8 @@ def cli(tmp_path, monkeypatch, capsys):
     script.write_text(RUNNER, encoding="utf-8")
 
     def plan(req, *_a, **_kw):
-        out_dir = Path(req.output_path_hint).parent
+        sample = [str(tmp_path / "work")] if req.text_override else []
+        out_dir = Path(sample[0] if sample else Path(req.output_path_hint).parent)
         # The runner names its folder after the file it is given.
         text = tmp_path / "in" / f"{Path(req.output_path_hint).stem}.txt"
         text.parent.mkdir(exist_ok=True)
@@ -116,7 +117,7 @@ def cli(tmp_path, monkeypatch, capsys):
             sys.executable, str(script), text_path=str(text),
             out_dir=str(out_dir), extra_args=extra, language=req.language)
         return synthesis_orchestrator.ChatterboxPlan(
-            runner=runner, out_dir=out_dir, input_label="x")
+            runner=runner, out_dir=out_dir, input_label="x", cleanup_dirs=sample)
 
     monkeypatch.setattr(synthesis_orchestrator, "build_chatterbox_runner", plan)
 
@@ -183,6 +184,7 @@ class TestChatterboxOutput:
         code, _, _ = cli("sample", "book.txt", *CHATTERBOX)
         assert code == EXIT_OK
         assert [p.name for p in (tmp_path / "books").iterdir()] == ["book_sample.mp3"]
+        assert not (tmp_path / "work").exists()
 
 
 class TestVoiceAndLanguage:
@@ -237,6 +239,12 @@ class TestVoiceAndLanguage:
     def test_a_missing_pack_stops_the_run(self, cli):
         code, _, err = cli("convert", "book.txt", *CHATTERBOX, "--voice-pack", "nope")
         assert code == EXIT_BAD_INPUT and "packs list" in err
+
+    def test_a_saved_pack_that_was_removed_is_only_noted(self, cli):
+        """The user did not name it, so the default voice reads the book."""
+        self._save(voice_id="voicepack:gone")
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX)
+        assert code == EXIT_OK and "default voice" in err
 
     def test_a_pack_with_another_engine_is_refused(self, cli, pack):
         code, _, err = cli("convert", "book.txt", "--voice-pack", "my_voice")

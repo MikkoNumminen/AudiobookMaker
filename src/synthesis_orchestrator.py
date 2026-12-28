@@ -20,8 +20,10 @@ Later phases will extend the module to own in-process engine dispatch
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 import re
+import shutil
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -225,7 +227,20 @@ def chapters_output_dir(output_path: str) -> str:
     return str(folder)
 
 
-_TRAILING_NUMBER_RE = re.compile(r"^(.*?)_(\d+)$")
+# The names suggest_output_path makes for pasted text. Any other number at the
+# end of a name is the book's own: "Saga_1" is volume one, not take one.
+_OWN_COUNTER_RE = re.compile(r"^(texttospeech)_(\d+)$")
+
+
+def _numbered_names(output_path: str):
+    """*output_path*, then its numbered variants, without end."""
+    target = Path(output_path)
+    match = _OWN_COUNTER_RE.match(target.stem)
+    base, n = (match[1], int(match[2])) if match else (target.stem, 1)
+    yield output_path
+    while True:
+        n += 1
+        yield str(target.parent / f"{base}_{n}{target.suffix or '.mp3'}")
 
 
 def reserve_output_path(output_path: str):
@@ -237,54 +252,29 @@ def reserve_output_path(output_path: str):
     """
     from src.process_lock import LockHeld, single_ml_subprocess_lock
 
-    first = path = next_available_numbered_path(output_path)
-    for _attempt in range(100):
+    free = (p for p in _numbered_names(output_path) if not Path(p).exists())
+    first = None
+    for path in itertools.islice(free, 100):
+        first = first or path
         key = os.path.normcase(os.path.abspath(path)).encode("utf-8")
         lock = single_ml_subprocess_lock(
             "abm_out_" + hashlib.sha256(key).hexdigest()[:20])
         try:
             return path, lock.acquire()
         except LockHeld:
-            path = next_available_numbered_path(path, taken=path)
+            pass
     return first, None  # the temp folder cannot be written to
 
 
-def next_available_numbered_path(
-    output_path: str, taken: Optional[str] = None,
-) -> str:
-    """Bump ``output_path`` to the next free numbered sibling.
-
-    When the file already exists, returns the lowest-numbered sibling that
-    doesn't exist yet. The numbering rule mirrors what the GUI has always
-    done:
+def next_available_numbered_path(output_path: str) -> str:
+    """*output_path*, or its first numbered variant that does not exist.
 
     - ``texttospeech_3.mp3`` (exists) -> ``texttospeech_4.mp3``
     - ``book.mp3`` (exists)           -> ``book_2.mp3``
-    - ``book_5.mp3`` (exists)         -> ``book_6.mp3``
-
-    When the path does *not* exist, it is returned unchanged — no-op is
-    cheap at the call site. Unless it is *taken*, by another run.
+    - ``Saga_1.mp3`` (exists)         -> ``Saga_1_2.mp3``, never the name of
+      the next volume
     """
-    target = Path(output_path)
-    if not target.exists() and output_path != taken:
-        return output_path
-
-    stem = target.stem
-    suffix = target.suffix or ".mp3"
-    parent = target.parent
-
-    # Split trailing _N off the stem, defaulting to 1 if not numbered.
-    match = _TRAILING_NUMBER_RE.match(stem)
-    if match:
-        base, n = match.group(1), int(match.group(2))
-    else:
-        base, n = stem, 1
-
-    while True:
-        n += 1
-        candidate = parent / f"{base}_{n}{suffix}"
-        if not candidate.exists():
-            return str(candidate)
+    return next(p for p in _numbered_names(output_path) if not Path(p).exists())
 
 
 # ---------------------------------------------------------------------------
@@ -423,12 +413,15 @@ def run_inprocess_synthesis(
             from src.tts_engine import NothingToSpeakError
 
             chapter_total = len(chapters)
+            # As many digits as the last number has, or players sort 100
+            # before 11.
+            width = max(2, len(str(chapter_total)))
             saved = 0
             for idx, (title, content) in enumerate(chapters):
                 safe_title = "".join(
                     c if c.isalnum() or c in " -_" else "_" for c in title
                 )[:80].strip()  # a long heading must not overrun MAX_PATH
-                out_path = out_dir / f"{idx + 1:02d}_{safe_title}.mp3"
+                out_path = out_dir / f"{idx + 1:0{width}d}_{safe_title}.mp3"
 
                 on_event(ProgressEvent(
                     kind="chapter_start",
@@ -600,6 +593,8 @@ class ChatterboxPlan:
     input_label: str
     cleanup_files: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # log lines for the user
+    # A sample's whole work folder. Clear the list to keep it.
+    cleanup_dirs: list[str] = field(default_factory=list)
 
     def cleanup(self) -> None:
         """Delete every path in :attr:`cleanup_files`, swallowing errors.
@@ -613,6 +608,8 @@ class ChatterboxPlan:
         """
         while self.cleanup_files:
             _remove_temp_file(self.cleanup_files.pop())
+        while self.cleanup_dirs:
+            shutil.rmtree(self.cleanup_dirs.pop(), ignore_errors=True)
 
 
 _RUN_TEXT_ROOT = "audiobookmaker-text"
@@ -719,6 +716,7 @@ def build_chatterbox_runner(
     # is the caller's responsibility to clean up via
     # :meth:`ChatterboxPlan.cleanup`.
     tmp_files: list[str] = []
+    tmp_dirs: list[str] = []
     notes: list[str] = []
 
     try:
@@ -814,7 +812,12 @@ def build_chatterbox_runner(
         if python_exe is None or not runner_script.exists():
             raise ChatterboxBuildError("chatterbox_venv_missing")
 
-        if request.output_path_hint:
+        if request.text_override is not None:
+            # The caller copies the finished sample out of here. In the output
+            # folder, every sample left a work folder behind.
+            tmp_dirs.append(tempfile.mkdtemp(prefix="abm_sample_"))
+            out_dir = Path(tmp_dirs[0])
+        elif request.output_path_hint:
             out_dir = Path(request.output_path_hint).parent
         else:
             out_dir = default_out_dir
@@ -848,6 +851,8 @@ def build_chatterbox_runner(
         # receives a ChatterboxPlan so no one else will clean them up.
         for path in tmp_files:
             _remove_temp_file(path)
+        for folder in tmp_dirs:
+            shutil.rmtree(folder, ignore_errors=True)
         raise
 
     input_label = pdf_path or parsed_source or text_path or "text"
@@ -857,4 +862,5 @@ def build_chatterbox_runner(
         input_label=input_label,
         cleanup_files=list(tmp_files),
         notes=notes,
+        cleanup_dirs=tmp_dirs,
     )

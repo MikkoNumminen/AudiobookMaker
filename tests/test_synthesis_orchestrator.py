@@ -236,13 +236,22 @@ def test_bump_path_skips_over_existing_higher_numbers(tmp_path: Path):
     assert Path(result).name == "book_4.mp3"
 
 
-def test_bump_path_numbered_stem_skips_existing(tmp_path: Path):
-    (tmp_path / "book_5.mp3").write_bytes(b"")
-    (tmp_path / "book_6.mp3").write_bytes(b"")
+def test_bump_path_keeps_the_books_own_number(tmp_path: Path):
+    """A second take of volume one must not get the name of volume two."""
+    (tmp_path / "Saga_1.mp3").write_bytes(b"")
 
-    result = next_available_numbered_path(str(tmp_path / "book_5.mp3"))
+    result = next_available_numbered_path(str(tmp_path / "Saga_1.mp3"))
 
-    assert Path(result).name == "book_7.mp3"
+    assert Path(result).name == "Saga_1_2.mp3"
+
+
+def test_bump_path_counts_on_from_the_apps_own_number(tmp_path: Path):
+    (tmp_path / "texttospeech_5.mp3").write_bytes(b"")
+    (tmp_path / "texttospeech_6.mp3").write_bytes(b"")
+
+    result = next_available_numbered_path(str(tmp_path / "texttospeech_5.mp3"))
+
+    assert Path(result).name == "texttospeech_7.mp3"
 
 
 def test_bump_path_preserves_extension(tmp_path: Path):
