@@ -2556,6 +2556,29 @@ def _chunk_cache_key(
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
 
+CHUNK_ORDER_FILE = "chunk_order.json"
+
+
+def _write_chunk_order(path: Path, plan, chunks_dir: Path) -> None:
+    """Note which audio file holds which text, in reading order.
+
+    For the checks that listen to a finished narration. The file names are
+    hashes of the text, the voice and the settings, so nothing outside a run
+    can work out which one belongs to a sentence.
+    """
+    rows = [
+        {"chapter": pos, "file": _chunk_cache_path(chunks_dir, key).name,
+         "text": text}
+        for pos, _ch, chunks, _heads, keys in plan
+        for text, key in zip(chunks, keys)
+    ]
+    try:
+        path.write_text(json.dumps(rows, ensure_ascii=False, indent=1),
+                        encoding="utf-8")
+    except OSError as exc:
+        print(f"[warn] could not write {path.name}: {exc}", flush=True)
+
+
 def _chunk_cache_path(chunks_dir: Path, key: str) -> Path:
     return chunks_dir / f"chunk_{key}.wav"
 
@@ -3312,6 +3335,7 @@ def _run() -> int:
             except OSError:
                 pass
 
+    _write_chunk_order(out_root / CHUNK_ORDER_FILE, plan, chunks_dir)
     if args.ref_audio:
         _rename_old_style_chunks(args, plan, chunks_dir)
 

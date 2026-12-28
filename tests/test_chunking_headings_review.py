@@ -7,6 +7,7 @@ changed under an index-keyed cache that resume reuses by default.
 """
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import inspect
 import sys
@@ -400,12 +401,14 @@ class TestVerifiersFindContentKeyedChunks:
         chunks = tmp_path / ".chunks"
         chunks.mkdir()
         texts = ["Eka virke.", "Toka virke."]
-        keys = runner._chunk_keys(texts, "fi", "")
-        for key in keys:
+        # The key a run without a pack or reference clip has. It is never
+        # empty, and a test that used "" here hid that nothing was found.
+        voice = runner._voice_key(argparse.Namespace())
+        for key in runner._chunk_keys(texts, "fi", voice):
             runner._chunk_cache_path(chunks, key).write_bytes(b"x")
-        found = helper.chunk_wav_path(tmp_path, 1, texts, "fi")
-        assert found.exists()
-        assert found.name.startswith("chunk_")
+        found = helper.narrated_chunks(tmp_path, lambda: texts, runner, "fi")
+        assert [text for text, _wav in found] == texts
+        assert all(wav.exists() for _text, wav in found)
 
     def test_lists_both_naming_schemes(self, runner, tmp_path):
         helper = self._helper()
@@ -417,11 +420,12 @@ class TestVerifiersFindContentKeyedChunks:
         ).write_bytes(b"new")
         assert len(helper.chunk_wavs(tmp_path)) == 2
 
-    def test_falls_back_to_the_old_name(self, tmp_path):
+    def test_falls_back_to_the_old_name(self, runner, tmp_path):
         """A cache written by an older build must still be verifiable."""
         helper = self._helper()
         chunks = tmp_path / ".chunks"
         chunks.mkdir()
         (chunks / "ch01_chunk0000.wav").write_bytes(b"old")
-        assert helper.chunk_wav_path(tmp_path, 0, ["Eka."], "fi").name == \
-            "ch01_chunk0000.wav"
+        [(_text, wav)] = helper.narrated_chunks(
+            tmp_path, lambda: ["Eka."], runner, "fi")
+        assert wav.name == "ch01_chunk0000.wav"

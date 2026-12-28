@@ -1,45 +1,40 @@
-"""Locating cached chunk WAVs, whichever naming scheme wrote them."""
+"""Which audio file holds which text, for the narration checks."""
 from __future__ import annotations
 
+import argparse
+import json
+from pathlib import Path
 
-def chunk_wav_path(work, index, texts, language="fi", voice_key=""):
-    """Path of the WAV for chunk ``index``, whatever the cache scheme.
 
-    The runner addresses chunks by CONTENT: the filename is a hash of the
-    chunk's text, language and voice, so the same words are reused wherever
-    they move to. Building `ch01_chunk{i:04d}.wav` here silently found nothing
-    and reported a perfectly good narration as unverifiable — which, since the
-    transcript check is the completion gate, means the gate reads red for
-    every run and an operator learns to ignore it.
+def narrated_chunks(work, make_texts, gca, language):
+    """``[(text, wav path)]`` in reading order.
 
-    Falls back to the old index name so a cache written by an older build can
-    still be verified.
+    The runner lists them in ``chunk_order.json``. The file names are hashes
+    that include the voice and the settings, so working them out here found
+    nothing and every good narration read as unverifiable.
+
+    A narration made before that file existed is matched by cutting the text
+    again (``make_texts()``) and assuming the built-in voice. Paths that do
+    not exist are returned too: the caller must report them.
     """
-    import importlib.util
-    from pathlib import Path
-
     work = Path(work)
-    runner_path = (
-        Path(__file__).resolve().parents[4] / "scripts"
-        / "generate_chatterbox_audiobook.py"
-    )
+    chunks = work / ".chunks"
     try:
-        spec = importlib.util.spec_from_file_location("_gca_keys", runner_path)
-        gca = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(gca)
-        keys = gca._chunk_keys(list(texts), language, voice_key)
-        candidate = gca._chunk_cache_path(work / ".chunks", keys[index])
-        if candidate.exists():
-            return candidate
-    except Exception:
+        rows = json.loads((work / "chunk_order.json").read_text(encoding="utf-8"))
+        return [(row["text"], chunks / row["file"]) for row in rows]
+    except FileNotFoundError:
         pass
-    return work / ".chunks" / f"ch01_chunk{index:04d}.wav"
+    texts = list(make_texts())
+    voice = gca._voice_key(argparse.Namespace(voice_pack="", ref_audio="", takes=1))
+    paths = [gca._chunk_cache_path(chunks, key)
+             for key in gca._chunk_keys(texts, language, voice)]
+    if not any(p.exists() for p in paths):  # the oldest naming scheme
+        paths = [chunks / f"ch01_chunk{i:04d}.wav" for i in range(len(texts))]
+    return list(zip(texts, paths))
 
 
 def chunk_wavs(work):
     """Every cached chunk WAV, either naming scheme."""
-    from pathlib import Path
-
     chunks = Path(work) / ".chunks"
     return sorted(chunks.glob("chunk_*.wav")) + sorted(
         chunks.glob("ch[0-9]*_chunk[0-9]*.wav")
