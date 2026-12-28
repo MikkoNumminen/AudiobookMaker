@@ -14,10 +14,40 @@ http.server-based fixtures, and similar infrastructure rely on it.
 
 from __future__ import annotations
 
+import atexit
 import logging
+import os
+import shutil
+import site
 import socket
+import tempfile
 import time
 import urllib.request
+from pathlib import Path
+
+
+def _use_a_throwaway_home() -> None:
+    """Give the whole run, child processes included, an empty home folder.
+
+    The app keeps settings, voices and voice packs under ``~/.audiobookmaker``,
+    and many modules work out that path when they are imported. A test that
+    forgot to redirect one of them used the developer's real files: the GUI
+    tests rewrote the settings, and a test of ``engines remove`` could delete an
+    installed voice. Must run before anything from ``src`` is imported.
+    """
+    real = Path.home()
+    # Child processes must still find packages installed for this user only,
+    # and git its settings.
+    os.environ.setdefault("PYTHONUSERBASE", site.getuserbase())
+    if (real / ".gitconfig").is_file():
+        os.environ.setdefault("GIT_CONFIG_GLOBAL", str(real / ".gitconfig"))
+    home = tempfile.mkdtemp(prefix="abm_test_home_")
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    for name in ("HOME", "USERPROFILE"):
+        os.environ[name] = home
+
+
+_use_a_throwaway_home()
 
 import pytest
 
