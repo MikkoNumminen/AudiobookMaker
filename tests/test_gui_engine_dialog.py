@@ -1,6 +1,6 @@
-"""Unit tests for EngineManagerDialog._handle_progress clipboard pre-load.
+"""Unit tests for EngineManagerView._handle_progress clipboard pre-load.
 
-All tests use Option A: EngineManagerDialog.__new__ to bypass __init__ and
+All tests use Option A: EngineManagerView.__new__ to bypass __init__ and
 avoid any Tk/CTk machinery.  No real window is created; no display is needed.
 """
 
@@ -9,21 +9,21 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from src.engine_installer import InstallProgress
-from src.gui_engine_dialog import EngineManagerDialog, _ENGINE_MGR_STRINGS
+from src.gui_engine_dialog import EngineManagerView, _ENGINE_MGR_STRINGS
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_dialog(ui_lang: str = "fi") -> EngineManagerDialog:
-    """Return a bare EngineManagerDialog instance with no Tk window.
+def _make_dialog(ui_lang: str = "fi") -> EngineManagerView:
+    """Return a bare EngineManagerView instance with no Tk window.
 
     Only the attributes that ``_handle_progress`` actually reads are set.
     Clipboard and lifecycle methods are replaced with MagicMocks so we can
     assert call counts without touching any real GUI machinery.
     """
-    dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+    dialog = EngineManagerView.__new__(EngineManagerView)
     dialog._ui_lang = ui_lang
     dialog._strings = _ENGINE_MGR_STRINGS[ui_lang]
     dialog._install_thread = None
@@ -163,14 +163,13 @@ class _InlineThread:
         return False
 
 
-def _make_install_dialog(ui_lang: str = "fi") -> EngineManagerDialog:
+def _make_install_dialog(ui_lang: str = "fi") -> EngineManagerView:
     """Bare dialog with only the attributes ``_on_install`` touches.
 
-    No ``_close_btn`` is set, so ``_on_install`` takes the embedded-view grid
-    branch; every widget is a MagicMock and ``after`` is stubbed so no Tk
-    event loop runs.
+    Every widget is a MagicMock and ``after`` is stubbed so no Tk event loop
+    runs.
     """
-    dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+    dialog = EngineManagerView.__new__(EngineManagerView)
     dialog._ui_lang = ui_lang
     dialog._strings = _ENGINE_MGR_STRINGS[ui_lang]
     dialog._progress_frame = MagicMock()
@@ -178,6 +177,9 @@ def _make_install_dialog(ui_lang: str = "fi") -> EngineManagerDialog:
     dialog._progress_msg_lbl = MagicMock()
     dialog._progress_bar = MagicMock()
     dialog._progress_row = 3
+    dialog._cancel_btn = MagicMock()
+    dialog._host = None
+    dialog._install_thread = None
     dialog._engine_rows = {}
     dialog._progress_queue = MagicMock()
     dialog.after = MagicMock()
@@ -188,7 +190,7 @@ class TestRepairPath:
     """One-click repair wiring: the GUI's only route to force_reinstall."""
 
     def test_on_repair_calls_on_install_with_repair_true(self):
-        dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+        dialog = EngineManagerView.__new__(EngineManagerView)
         dialog._on_install = MagicMock()
         installer = MagicMock()
 
@@ -197,7 +199,7 @@ class TestRepairPath:
         dialog._on_install.assert_called_once_with(installer, repair=True)
 
     def test_start_repair_resolves_installer_and_repairs(self):
-        dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+        dialog = EngineManagerView.__new__(EngineManagerView)
         dialog._ui_lang = "en"
         dialog._on_repair = MagicMock()
         fake_installer = MagicMock()
@@ -208,12 +210,10 @@ class TestRepairPath:
             dialog.start_repair("chatterbox_grandmom")
 
         get_installer.assert_called_once_with("chatterbox_grandmom")
-        # ui_lang is propagated so the installer's error strings localize.
-        assert fake_installer.ui_lang == "en"
         dialog._on_repair.assert_called_once_with(fake_installer)
 
     def test_start_repair_unknown_engine_noops(self):
-        dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+        dialog = EngineManagerView.__new__(EngineManagerView)
         dialog._ui_lang = "fi"
         dialog._on_repair = MagicMock()
 
@@ -233,6 +233,8 @@ class TestRepairPath:
 
         installer.force_reinstall.assert_called_once()
         installer.install.assert_not_called()
+        # The page's language is passed on, so the installer's texts match.
+        assert installer.ui_lang == dialog._ui_lang
 
     def test_on_install_default_runs_plain_install(self):
         dialog = _make_install_dialog()
@@ -264,7 +266,7 @@ class TestIsInstalling:
     """is_installing() gates the main window's Convert during an install."""
 
     def test_reflects_thread_state(self):
-        dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+        dialog = EngineManagerView.__new__(EngineManagerView)
 
         dialog._install_thread = None
         assert dialog.is_installing() is False
@@ -285,12 +287,13 @@ class TestSynthRunningBlocksInstall:
     the reverse of the Convert-during-install corruption."""
 
     def test_install_blocked_while_synth_running(self):
-        dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+        dialog = EngineManagerView.__new__(EngineManagerView)
         dialog._ui_lang = "fi"
         dialog._strings = _ENGINE_MGR_STRINGS["fi"]
         host = MagicMock()
         host._synth_running = True
         dialog._host = host
+        dialog._install_thread = None
         installer = MagicMock()
 
         with patch("src.gui_engine_dialog.messagebox.showerror") as showerror:
@@ -303,12 +306,13 @@ class TestSynthRunningBlocksInstall:
         installer.force_reinstall.assert_not_called()
 
     def test_install_proceeds_when_no_synth_running(self):
-        dialog = EngineManagerDialog.__new__(EngineManagerDialog)
+        dialog = EngineManagerView.__new__(EngineManagerView)
         dialog._ui_lang = "fi"
         dialog._strings = _ENGINE_MGR_STRINGS["fi"]
         host = MagicMock()
         host._synth_running = False
         dialog._host = host
+        dialog._install_thread = None
         installer = MagicMock()
         installer.check_prerequisites.return_value = ["stop here"]
 

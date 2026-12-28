@@ -22,7 +22,7 @@ import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from src.system_checks import (
     check_disk_space,
@@ -454,6 +454,10 @@ class EngineInstaller(ABC):
     def get_steps(self) -> list[InstallStep]:
         """Return the planned install steps for display."""
 
+    def installed_files(self) -> Iterable[Path]:
+        """The files the engine takes up on disk, for the size shown."""
+        return ()
+
     @abstractmethod
     def install(
         self,
@@ -689,6 +693,9 @@ class PiperInstaller(EngineInstaller):
             (self._voice_dir / f).exists() for f in PIPER_VOICE_FILES
         )
 
+    def installed_files(self) -> Iterable[Path]:
+        return [self._voice_dir / name for name in PIPER_VOICE_FILES]
+
     def remove(self) -> bool:
         """Delete the installed voice files. Returns True if anything was removed."""
         removed = False
@@ -840,6 +847,11 @@ class ChatterboxInstaller(EngineInstaller):
         if resolved is None:
             return False
         return not is_install_incomplete(resolved)
+
+    def installed_files(self) -> Iterable[Path]:
+        for folder, _dirs, names in os.walk(self._venv_path):
+            for name in names:
+                yield Path(folder, name)
 
     def remove(self) -> bool:
         """Delete the Chatterbox venv. Returns True if anything was removed.

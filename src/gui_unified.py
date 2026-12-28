@@ -555,7 +555,7 @@ _STRINGS = {
 }
 
 
-from src.gui_engine_dialog import EngineManagerDialog, EngineManagerView  # noqa: E402,F401
+from src.gui_engine_dialog import EngineManagerView  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
