@@ -272,6 +272,16 @@ def _split_sentences(text: str) -> list[str]:
     return _split_sentences_in_block(text)
 
 
+_OPENERS = frozenset("\"'«»„“”‘’([")
+
+
+def _after_wrap(text: str, i: int) -> int:
+    """Index after the closing quotes and brackets that start at *i*."""
+    while i < len(text) and text[i] in _TRAILING_WRAP:
+        i += 1
+    return i
+
+
 def _split_sentences_in_block(text: str) -> list[str]:
     """Punctuation-based sentence split within one blank-line-delimited block."""
     if not text:
@@ -290,9 +300,12 @@ def _split_sentences_in_block(text: str) -> list[str]:
             # Consume repeated punctuation (e.g. "?!").
             while i + 1 < n and text[i + 1] in {"!", "?", "…", "."}:
                 i += 1
-            if i + 1 >= n or text[i + 1].isspace():
-                sentences.append(text[start : i + 1])
-                i += 1
+            end = _after_wrap(text, i + 1)
+            # '"Really?" he asked.' is one sentence.
+            goes_on = end > i + 1 and text[end:].lstrip()[:1].islower()
+            if (end >= n or text[end].isspace()) and not goes_on:
+                sentences.append(text[start:end])
+                i = end
                 # Skip whitespace
                 while i < n and text[i].isspace():
                     i += 1
@@ -331,9 +344,9 @@ def _split_sentences_in_block(text: str) -> list[str]:
             # Lookahead: is this really the end of a sentence?
             # A real sentence end is "."  followed by whitespace and then
             # an uppercase letter or a digit, or end of text.
-            j = i + 1
+            j = _after_wrap(text, i + 1)
             if j >= n:
-                sentences.append(text[start : i + 1])
+                sentences.append(text[start:j])
                 start = n
                 i = n
                 break
@@ -346,13 +359,16 @@ def _split_sentences_in_block(text: str) -> list[str]:
             while k < n and text[k].isspace():
                 k += 1
             if k >= n:
-                sentences.append(text[start : i + 1])
+                sentences.append(text[start:j])
                 start = n
                 i = n
                 break
             # Accept if next char starts a new sentence-like token.
-            if text[k].isupper() or text[k].isdigit() or text[k] in {'"', "'", "«", "("}:
-                sentences.append(text[start : i + 1])
+            opening = text[k].isupper() or text[k].isdigit() or text[k] in _OPENERS
+            if not opening and text[k] in "-–—":  # "– Tule sisään."
+                opening = text[k + 1:k + 4].strip()[:1].isupper()
+            if opening:
+                sentences.append(text[start:j])
                 i = k
                 start = k
                 continue

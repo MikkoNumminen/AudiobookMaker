@@ -12,6 +12,7 @@ import hashlib
 import logging
 import itertools
 import threading
+import unicodedata
 import os
 import re
 import sys
@@ -111,7 +112,7 @@ def clean_text(raw: str) -> str:
     # Fold exotic whitespace / drop zero-width chars FIRST so the hyphenation
     # and whitespace passes (which assume plain spaces/newlines) see
     # normalised input — and so none of it reaches the TTS engine.
-    text = fold_unicode_spaces(raw)
+    text = fold_unicode_spaces(unicodedata.normalize("NFC", raw))
     text = fix_hyphenation(text)
     text = _normalize_whitespace(text)
     return text

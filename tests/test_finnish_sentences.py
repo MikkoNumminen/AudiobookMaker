@@ -275,4 +275,4 @@ def test_an_unclosed_parenthesis_is_not_slow():
 @pytest.mark.parametrize("lang", ["fi", "en"])
 def test_a_drawn_line_is_not_read(rule, lang):
     spoken = normalize_text(f"Alku\n{rule}\nLoppu tuli.", lang)
-    assert spoken.split() == ["Alku", "Loppu", "tuli."]
+    assert spoken.split() == ["Alku.", "Loppu", "tuli."]

@@ -261,7 +261,7 @@ SENTENCES = [
      'a quarter pound burger'),
     # ====
     ('Introduction\n============\nThis text explains it.',
-     'Introduction\n\nThis text explains it.'),
+     'Introduction.\n\nThis text explains it.'),
     # glued
     ('Figure 3a shows it.',
      'Figure three a shows it.'),

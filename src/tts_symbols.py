@@ -52,10 +52,10 @@ logger = logging.getLogger(__name__)
 #
 # Letters, marks, decimal digits, punctuation and separators are all
 # speakable and are never touched here.
-_UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No"})
+_UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No", "Co", "Cn", "Cc"})
 
 # Signs that Unicode files under punctuation, with no sound of their own.
-_UNSPEAKABLE_PUNCTUATION = frozenset("§¶†‡•‣⁃◦*#&%‰_\\|")
+_UNSPEAKABLE_PUNCTUATION = frozenset("§¶†‡•‣⁃◦*#&%‰_\\|·⁎‧")
 
 # Symbols owned by an earlier, context-aware pass. They are listed here
 # only so the reader knows their absence from the tables below is
@@ -92,17 +92,17 @@ _SHARED_TABLE: dict[str, tuple[str, str]] = {
     "³": ("cubed", "kolmanteen"),
 }
 
-# A line drawn with signs, under a heading or between two sections. The
+# A line of nothing but signs, under a heading or between two sections. The
 # paragraph pass may have closed it with a full stop.
-_RULE_LINE_RE = re.compile(
-    r"^[ \t]*(?:[=+][ \t]*){2,}\.?[ \t]*$|^[ \t]*(?:[*_~#\-–—•][ \t]*){3,}\.?[ \t]*$",
+RULE_LINE_RE = re.compile(
+    r"^[ \t]*(?:[=+*_~#\-–—•][ \t]*)+\.?[ \t]*$",
     re.MULTILINE,
 )
 
 # ² and ³ are powers after a number, a unit or a variable. After anything
 # else they are note marks, like every other raised digit.
 _POWER_RE = re.compile(
-    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z])(?:[A-Za-z]|[kcdm]m))"
+    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z])(?:[A-Za-z]|[kcdm]m|ft|mi|yd|sec|sin|cos|tan|log))"
     r"([²³])(?![⁰¹²³⁴-⁹])"
 )
 _TEN_POWER_RE = re.compile(r"(?<=\b10)(?:\^(-?\d+)|(⁻?[⁰¹²³⁴-⁹]+))")
@@ -131,14 +131,17 @@ _COMPARISONS = (
     (re.compile(r">="), ("≥", "≥")),
     (re.compile(r"<="), ("≤", "≤")),
     (re.compile(r"!="), ("≠", "≠")),
-    (re.compile(r"<(?=\s*[-−]?\d)|(?<=\w\s)<(?=\s\w)"), ("less than", "alle")),
-    (re.compile(r">(?=\s*[-−]?\d)|(?<=\w\s)>(?=\s\w)"), ("more than", "yli")),
+    (re.compile(r"<(?=\s*[-−]?[$£€]?\.?\d)|(?<=\w\s)<(?=\s\w)"), ("less than", "alle")),
+    (re.compile(r">(?=\s*[-−]?[$£€]?\.?\d)|(?<=\w\s)>(?=\s\w)"), ("more than", "yli")),
     (re.compile(r"[~∼](?=\s*\d)"), ("about", "noin")),
     (re.compile(r"(?<=\d)\s?°(?!\s?[CFK]\b)"), ("degrees", "astetta")),
-    (re.compile(r"(?<=\w)\s*&\s*(?=\w)"), ("and", "ja")),
+    (re.compile(r"(?<=\S)\s*&\s*(?=\S)"), ("and", "ja")),
     (re.compile(r"(?<=[\w)])\s?%"), ("percent", "prosenttia")),
     (re.compile(r"\s?‰"), ("per mille", "promillea")),
     (re.compile(r"#(?=\d)"), ("number", "numero")),
+    (re.compile(r"(?<=\b[A-G])[#♯](?!\w)"), ("sharp", "sharp")),
+    (re.compile(r"(?<=\b[A-G])♭(?!\w)"), ("flat", "flat")),
+    (re.compile(r"(?<=\d)\s*[*·]\s*(?=\d)"), ("times", "kertaa")),
 )
 
 # × is the one glyph whose reading depends on context. Between two
@@ -228,7 +231,14 @@ def expand_symbols(text: str, lang: str) -> str:
 
     idx = 0 if lang == "en" else 1
 
-    text = _RULE_LINE_RE.sub("", text)
+    text = RULE_LINE_RE.sub("", text)
+    if lang == "en":  # Finnish has its own rules for "5 §"
+        text = re.sub(r"§§\s*(?=\d)", "sections ", text)
+        text = re.sub(r"§\s*(?=\d)", "section ", text)
+        # "in" is a word too: "the house he lived in²".
+        text = re.sub(r"(?<=\d)\s?in(?=[²³])", " inches", text)
+        text = re.sub(r"(?<=inches)([²³])",
+                      lambda m: f" {_SHARED_TABLE[m[1]][0]}", text)
     text = _read_powers(text, lang)
     for pattern, words in _COMPARISONS:
         text = pattern.sub(f" {words[idx]} ", text)
@@ -270,8 +280,11 @@ def strip_unspeakable(text: str, lang: str = "") -> str:
     dropped: dict[str, int] = {}
     out: list[str] = []
     for ch in text:
-        if (unicodedata.category(ch) in _UNSPEAKABLE_CATEGORIES
-                or ch in _UNSPEAKABLE_PUNCTUATION):
+        category = unicodedata.category(ch)
+        if category == "Cf":  # an invisible mark, perhaps inside a word
+            dropped[ch] = dropped.get(ch, 0) + 1
+        elif ch != "\n" and (category in _UNSPEAKABLE_CATEGORIES
+                             or ch in _UNSPEAKABLE_PUNCTUATION):
             dropped[ch] = dropped.get(ch, 0) + 1
             out.append(" ")
         else:

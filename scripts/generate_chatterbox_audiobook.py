@@ -633,8 +633,8 @@ def _prepare_chapter_chunks(chapter, chunk_chars: int, chunks_cap: int,
         split_blocks_into_chunks,
         split_into_blocks,
     )
-    from src.tts_normalizer import normalize_text
-    raw = chapter.content.strip()
+    from src.tts_normalizer import normalize_text, prepare_raw_text
+    raw = prepare_raw_text(chapter.content).strip()
 
     # Headings are classified on the RAW text, then chunked on the normalized
     # text. The classification cannot be done after normalization: its
