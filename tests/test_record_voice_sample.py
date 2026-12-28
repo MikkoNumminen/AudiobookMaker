@@ -9,7 +9,9 @@ Chatterbox — this test suite runs on any machine.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -317,3 +319,42 @@ class TestCli:
     def test_invalid_tts_device_rejected(self) -> None:
         with pytest.raises(SystemExit):
             rvs.parse_args(["--tts-device", "tpu"])
+
+
+# ---------------------------------------------------------------------------
+# an existing recording, and long texts
+# ---------------------------------------------------------------------------
+
+
+def test_use_existing_leaves_the_recording_alone(tmp_path, monkeypatch):
+    rate = 24000
+    master = tmp_path / "master.wav"
+    tone = (np.sin(np.arange(rate * 2) * 0.05) * 9000).astype(np.int16)
+    wavfile.write(str(master), rate, np.stack([tone, tone], axis=1))
+    before = master.read_bytes()
+    copy = tmp_path / "copy.wav"
+    assert rvs.main(["--use-existing", str(master), "--output", str(copy),
+                     "--skip-preflight"]) == 0
+    assert master.read_bytes() == before
+    assert copy.exists()
+
+
+def test_a_long_text_travels_in_a_file(tmp_path, monkeypatch):
+    seen = {}
+
+    def run(cmd, **kwargs):
+        path = cmd[cmd.index("--text-file") + 1]
+        seen["path"] = path
+        seen["text"] = open(path, encoding="utf-8").read()
+        return types.SimpleNamespace(returncode=0)
+
+    script = tmp_path / "python.exe"
+    script.write_bytes(b"")
+    monkeypatch.setattr(rvs, "_chatterbox_python", lambda: script)
+    monkeypatch.setattr(rvs, "CHATTERBOX_SCRIPT", script)
+    monkeypatch.setattr(rvs.subprocess, "run", run)
+    text = "Pitkä luku. " * 4000
+    assert rvs.synthesize_with_cloned_voice(tmp_path / "r.wav", text,
+                                            tmp_path / "o.mp3") == 0
+    assert seen["text"] == text
+    assert not os.path.exists(seen["path"])

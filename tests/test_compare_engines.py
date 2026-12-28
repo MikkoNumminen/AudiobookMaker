@@ -370,3 +370,36 @@ class TestOutDirResolution:
         args = compare_engines.parse_args(["--out", str(tmp_path / "ab")])
         out = compare_engines._resolve_out_dir(args)
         assert out == (tmp_path / "ab").resolve()
+
+
+def test_the_runners_mp3_reaches_the_compared_path(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    made = tmp_path / "work" / "01_Text.mp3"
+    made.parent.mkdir()
+    made.write_bytes(b"audio")
+    events = [SimpleNamespace(kind="chapter_done", output_path=str(made))]
+
+    class _Runner:
+        finished = False
+
+        def start(self):
+            pass
+
+        def poll_event(self, timeout):
+            if events:
+                return events.pop(0)
+            self.finished = True
+
+        def join(self):
+            pass
+
+    monkeypatch.setattr(
+        "src.synthesis_orchestrator.build_chatterbox_runner",
+        lambda *a: SimpleNamespace(runner=_Runner(), cleanup=lambda: None))
+    target = tmp_path / "chatterbox__v.mp3"
+    plan = compare_engines.EnginePlan(
+        engine_id="chatterbox_grandmom", available=True, voice="v",
+        output_path=target, uses_subprocess=True)
+    compare_engines._synthesize_subprocess(None, "Hei.", plan, "fi")
+    assert target.read_bytes() == b"audio"

@@ -58,6 +58,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="SOURCE",
         help="Source pack directory or .abvpack.zip archive.",
     )
+    imp.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace the pack if it is already installed.",
+    )
     add_output_mode_flags(
         imp,
         json_help="Emit a single result object with fields: ok, slug, path.",
@@ -204,8 +209,12 @@ def _run_import(args: argparse.Namespace) -> int:
                     print(f"  - {issue}", file=sys.stderr)
             return EXIT_BAD_INPUT
     try:
-        installed = install_pack_source(source, _packs_dir())
-    except (FileExistsError, VoicePackError) as exc:
+        installed = install_pack_source(
+            source, _packs_dir(), overwrite=getattr(args, "replace", False))
+    except FileExistsError as exc:
+        return _err(json_mode, f"{exc} (use --replace to replace it)",
+                    EXIT_BAD_INPUT)
+    except VoicePackError as exc:
         return _err(json_mode, str(exc), EXIT_BAD_INPUT)
     except Exception as exc:
         print(f"Internal error: {exc}", file=sys.stderr)

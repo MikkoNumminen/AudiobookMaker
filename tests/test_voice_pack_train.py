@@ -515,3 +515,49 @@ def test_config_records_the_base_weights(tmp_path):
         f"@{voice_pack_train.FINNISH_REVISION}"
     )
     assert en["base_weights"] == "multilingual"
+
+
+# ---------------------------------------------------------------------------
+# what is learned, and from which files
+# ---------------------------------------------------------------------------
+
+
+def test_scores_are_paired_with_the_token_after() -> None:
+    np = pytest.importorskip("numpy")
+    tokens = np.array([[7, 3, 5, 2]])
+    # A model that is always right: position p names token p + 1.
+    logits = np.zeros((1, 4, 10))
+    for p, token in enumerate([3, 5, 2, 0]):
+        logits[0, p, token] = 1.0
+    scores, wanted = voice_pack_train.next_token_pairs(logits, tokens)
+    assert scores.argmax(-1).tolist() == wanted.tolist() == [[3, 5, 2]]
+
+
+def test_a_moved_dataset_uses_its_own_clips(tmp_path: Path) -> None:
+    (tmp_path / "first").mkdir()
+    _write_manifest(tmp_path / "first", total_seconds=600)
+    moved = (tmp_path / "first").rename(tmp_path / "moved")
+    manifest = voice_pack_train.load_manifest(moved / "manifest.json")
+    assert manifest.root_dir == moved
+
+
+def _effective(tmp_path: Path, minutes: float, *options: str) -> dict:
+    manifest = _write_manifest(tmp_path, total_seconds=minutes * 60)
+    out = tmp_path / "run"
+    assert voice_pack_train.main([
+        "--manifest", str(manifest), "--out", str(out), "--dry-run", *options]) == 0
+    return json.loads((out / "config.json").read_text(encoding="utf-8"))
+
+
+def test_typed_options_win_over_the_tier(tmp_path: Path) -> None:
+    config = _effective(tmp_path, 22, "--lora-rank", "32", "--epochs", "15")
+    assert (config["lora_rank"], config["epochs"]) == (32, 15)
+    assert (config["lora_alpha"], config["lora_dropout"]) == (16, 0.1)
+    assert config["reduced_mode"] is True
+
+
+def test_defaults_follow_the_amount_of_audio(tmp_path: Path) -> None:
+    assert _effective(tmp_path, 22)["lora_rank"] == 8
+    config = _effective(tmp_path, 40)
+    assert (config["lora_rank"], config["lora_alpha"], config["epochs"]) == (32, 32, 3)
+    assert _effective(tmp_path, 40, "--lora-rank", "16")["lora_rank"] == 16

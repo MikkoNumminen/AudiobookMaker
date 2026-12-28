@@ -399,3 +399,56 @@ def test_main_passes_max_chunk_chars(tmp_path: Path) -> None:
     assert voice_pack_package.main(argv + ["--max-chunk-chars", "90"]) == 0
     (pack,) = [p for p in (tmp_path / "out").iterdir() if p.is_dir()]
     assert _packed_meta(pack)["max_chunk_chars"] == 90
+
+
+# --- replacing a pack with its own files -------------------------------------
+def test_repackaging_in_place_keeps_the_adapter(tmp_path: Path, capsys) -> None:
+    kwargs = _common_kwargs(tmp_path, tier="full_lora", with_adapter=True)
+    kwargs["language"] = "fi"
+    pack = voice_pack_package.package(**kwargs, base_model="the old base")
+    rc = voice_pack_package.main([
+        "--out", str(pack.parent), "--name", "Test Voice", "--tier", "full_lora",
+        "--tier-reason", "again", "--total-source-minutes", "12",
+        "--adapter", str(pack / "adapter.pt"), "--sample", str(pack / "sample.wav"),
+        "--overwrite",
+    ])
+    assert rc == 0, capsys.readouterr().err
+    assert (pack / "adapter.pt").read_bytes() == b"LORA"
+    meta = load_pack(pack).meta
+    assert (meta.tier_reason, meta.language, meta.base_model) == (
+        "again", "fi", "the old base")
+    assert list(pack.parent.iterdir()) == [pack]
+
+
+def _cli(tmp_path: Path, *extra: str) -> list[str]:
+    sample = _make_file(tmp_path / "in" / "s.wav")
+    return ["--out", str(tmp_path / "out"), "--name", "V", "--tier-reason", "r",
+            "--total-source-minutes", "12", "--sample", str(sample), *extra]
+
+
+def test_the_language_comes_from_the_training_run(tmp_path: Path) -> None:
+    adapter = _make_file(tmp_path / "run" / "adapter" / "adapter_model.safetensors")
+    (tmp_path / "run" / "config.json").write_text(
+        '{"language": "fi", "base_weights": "multilingual"}')
+    assert voice_pack_package.main(
+        _cli(tmp_path, "--tier", "full_lora", "--adapter", str(adapter))) == 0
+    assert load_pack(tmp_path / "out" / "v").meta.language == "fi"
+
+
+def test_an_unknown_language_is_asked_for(tmp_path: Path, capsys) -> None:
+    ref = _make_file(tmp_path / "in" / "r.wav")
+    assert voice_pack_package.main(
+        _cli(tmp_path, "--tier", "few_shot", "--reference", str(ref))) == 1
+    assert "--language" in capsys.readouterr().err
+
+
+def test_a_lora_pack_keeps_its_reference_clip(tmp_path: Path) -> None:
+    pack = voice_pack_package.package(**_common_kwargs(
+        tmp_path, tier="full_lora", with_adapter=True, with_reference=True))
+    assert (pack / "reference.wav").read_bytes() == b"REF"
+
+
+def test_few_shot_refuses_an_adapter(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no adapter"):
+        voice_pack_package.package(**_common_kwargs(
+            tmp_path, tier="few_shot", with_adapter=True, with_reference=True))

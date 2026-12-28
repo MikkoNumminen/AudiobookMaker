@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import zipfile
+
 from pathlib import Path
 
 import pytest
 import yaml
 
+import src.voice_pack.pack as pack_module
 from src.voice_pack.pack import (
     PACK_ARCHIVE_SUFFIX,
     VOICE_PACK_FORMAT_VERSION,
@@ -549,3 +552,108 @@ def test_meta_unreadable_max_chunk_chars_means_no_limit() -> None:
     for bad in ("lots", "-5", [1]):
         assert VoicePackMeta.from_dict(
             _meta_data(max_chunk_chars=bad)).max_chunk_chars == 0
+
+
+# ---------------------------------------------------------------------------
+# imports that go wrong, and packs that look alike
+# ---------------------------------------------------------------------------
+
+
+def test_one_unreadable_pack_does_not_hide_the_others(tmp_path: Path) -> None:
+    good = _make_few_shot_pack(tmp_path / "a")
+    good.rename(tmp_path / "good")
+    bad = _make_few_shot_pack(tmp_path / "b").rename(tmp_path / "bad")
+    (bad / "meta.yaml").write_bytes("name: Ääni\n".encode("cp1252"))
+    assert [p.root.name for p in list_packs(tmp_path)] == ["good"]
+    assert validate_pack_dir(bad)
+
+
+def test_an_import_that_failed_halfway_can_be_repeated(tmp_path, monkeypatch) -> None:
+    source = _make_few_shot_pack(tmp_path)
+    root = tmp_path / "installed"
+
+    def full_disk(src, dst, **kwargs):
+        (Path(dst) / "meta.yaml").write_text("half")
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(pack_module.shutil, "copytree", full_disk)
+        with pytest.raises(OSError):
+            install_pack(source, root)
+    assert list(root.iterdir()) == []
+    # What versions up to 3.24 left behind in that case.
+    (root / "few_shot_voice").mkdir()
+    (root / "few_shot_voice" / "meta.yaml").write_text("half")
+    assert install_pack(source, root).root.name == "few_shot_voice"
+
+
+def test_a_failed_replacement_keeps_the_old_pack(tmp_path, monkeypatch) -> None:
+    source = _make_few_shot_pack(tmp_path)
+    root = tmp_path / "installed"
+    installed = install_pack(source, root).root
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(pack_module.shutil, "copytree", full_disk)
+    with pytest.raises(OSError):
+        install_pack(source, root, overwrite=True)
+    assert load_pack(installed)
+    assert list(root.iterdir()) == [installed]
+
+
+def test_voices_with_the_same_folder_name_both_fit(tmp_path: Path) -> None:
+    root = tmp_path / "installed"
+    folders = []
+    for i, (name, language) in enumerate(
+            [("Mäki", "fi"), ("Maki", "fi"), ("Mäki", "en"), ("声", "fi")]):
+        source = _make_few_shot_pack(tmp_path / str(i), name=name)
+        _write_meta(source, name=name, tier="few_shot", language=language)
+        folders.append(install_pack(source, root).root.name)
+        with pytest.raises(FileExistsError):
+            install_pack(source, root)
+    assert folders == ["maki", "maki_2", "maki_3", "voice-pack"]
+
+
+def test_a_pack_installed_by_an_older_version_is_recognised(tmp_path: Path) -> None:
+    source = _make_few_shot_pack(tmp_path, name="Mäki")
+    root = tmp_path / "installed"
+    install_pack(source, root, rename_to="m_ki")
+    with pytest.raises(FileExistsError):
+        install_pack(source, root)
+    assert install_pack(source, root, overwrite=True).root.name == "m_ki"
+
+
+def test_export_into_the_packs_own_folder(tmp_path: Path) -> None:
+    pack = _make_few_shot_pack(tmp_path)
+    for _ in range(2):  # the second time the archive is already there
+        archive = export_pack(pack, pack / "mine.abvpack.zip")
+        with zipfile.ZipFile(archive) as zf:
+            assert sorted(Path(n).name for n in zf.namelist()) == [
+                "meta.yaml", "reference.wav", "sample.wav"]
+
+
+@pytest.mark.parametrize("member", [
+    "//server/share/x.wav", "/x.wav", "C:/x.wav", "pack/../../x.wav", "x:stream",
+])
+def test_unsafe_names_are_refused_without_touching_the_disk(
+    tmp_path, monkeypatch, member
+) -> None:
+    archive = tmp_path / "bad.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr(member, b"x")
+    monkeypatch.setattr(Path, "resolve", lambda *a, **k: pytest.fail("resolved"))
+    with pytest.raises(VoicePackError, match="unsafe path"):
+        pack_module._extract_pack_archive(archive, tmp_path / "out")
+
+
+def test_a_damaged_archive_is_explained(tmp_path: Path) -> None:
+    archive = export_pack(_make_few_shot_pack(tmp_path), tmp_path / "p.zip")
+    data = bytearray(archive.read_bytes())
+    with zipfile.ZipFile(archive) as zf:
+        info = max(zf.infolist(), key=lambda i: i.compress_size)
+    start = info.header_offset + 30 + len(info.filename)
+    data[start:start + info.compress_size] = b"\xff" * info.compress_size
+    archive.write_bytes(bytes(data))
+    with pytest.raises(VoicePackError, match="damaged"):
+        install_pack_source(archive, tmp_path / "installed")

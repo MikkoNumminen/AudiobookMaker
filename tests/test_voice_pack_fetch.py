@@ -189,3 +189,10 @@ def test_main_json_output_is_valid(fake, tmp_path, capsys):
     assert data["url"] == URL
     assert data["already_present"] is False
     assert data["conflicting_url"] is None
+
+
+def test_a_file_put_there_by_hand_is_a_conflict(fake, tmp_path):
+    (tmp_path / "mine.m4a").write_bytes(b"another recording")
+    res = vpf.fetch(URL, out_dir=tmp_path, name="mine")
+    assert res.conflicting_url
+    assert not (tmp_path / "SOURCES.md").exists()

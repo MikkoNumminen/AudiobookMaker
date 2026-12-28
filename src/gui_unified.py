@@ -373,6 +373,7 @@ _STRINGS = {
         "import_pack_title": "Valitse \u00e4\u00e4nipakettitiedosto",
         "import_pack_success": "\u00c4\u00e4nipaketti tuotu: {name}",
         "import_pack_error": "\u00c4\u00e4nipaketin tuonti ep\u00e4onnistui: {error}",
+        "import_pack_replace": "T\u00e4m\u00e4 \u00e4\u00e4nipaketti on jo asennettu. Korvataanko se?",
         "import_pack_base_models": "Huom: t\u00e4m\u00e4 \u00e4\u00e4ni tarvitsee koneella: {models} (ladataan ensimm\u00e4isell\u00e4 k\u00e4yt\u00f6ll\u00e4)",
         "export_pack_btn": "Vie \u00e4\u00e4nipaketti\u2026",
         "export_pack_title": "Tallenna \u00e4\u00e4nipaketti",
@@ -538,6 +539,7 @@ _STRINGS = {
         "import_pack_title": "Select voice pack file",
         "import_pack_success": "Voice pack imported: {name}",
         "import_pack_error": "Voice pack import failed: {error}",
+        "import_pack_replace": "This voice pack is already installed. Replace it?",
         "import_pack_base_models": "Note: this voice needs {models} on this computer (downloads on first use)",
         "export_pack_btn": "Export voice pack\u2026",
         "export_pack_title": "Save voice pack",
@@ -2188,8 +2190,15 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if not source:
             return
         try:
-            pack = install_pack_source(source)
-        except (VoicePackError, FileExistsError, OSError) as exc:
+            try:
+                pack = install_pack_source(source)
+            except FileExistsError:
+                if not messagebox.askyesno(
+                    self._s("import_pack_title"), self._s("import_pack_replace")
+                ):
+                    return
+                pack = install_pack_source(source, overwrite=True)
+        except (VoicePackError, OSError) as exc:
             messagebox.showerror(
                 self._s("error"),
                 self._s("import_pack_error").format(error=str(exc)),

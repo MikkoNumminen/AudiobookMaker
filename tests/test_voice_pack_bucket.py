@@ -285,3 +285,10 @@ def test_pipeline_assign_filter_summarize_end_to_end() -> None:
         "and the story went on for a while",
     ]
     assert [c.text for c in s1.chunks] == ["said the fox"]
+
+
+def test_a_breath_does_not_cost_a_speaker_the_segment() -> None:
+    segs = [AsrSegment(0.0, 9.4, "hi", 0.9)]
+    turns = [DiarTurn(0.0, 3.0, "A"), DiarTurn(3.2, 6.2, "A"),
+             DiarTurn(6.2, 9.4, "B")]
+    assert [c.speaker for c in assign_speakers(segs, turns)] == ["A"]

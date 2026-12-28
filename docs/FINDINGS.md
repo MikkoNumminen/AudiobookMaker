@@ -58,6 +58,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-025 | open | auto-update | Smaller leftovers from the 2026-12-27 auto-update review |
 | F-026 | open | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
 | F-027 | open | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
+| F-028 | open | voice packs | Adapters trained with the old loss should be trained again |
 
 ## Entries
 
@@ -458,3 +459,22 @@ Status values: `open`, `fixed`, `dropped`.
 - **Fix idea:** use the whole book's median when a chapter is too short for
   its own, and a stored median per voice when the whole text is. Needs
   measured rates first, so that healthy fast chunks are not re-rolled.
+
+### F-028: Adapters trained with the old loss should be trained again
+
+- **Status:** open. The loss itself is fixed on branch `fix/open-findings`.
+- **Found:** 2026-12-28, in a review of the whole code base.
+- **What:** `scripts/voice_pack_train.py` scored the output at each position
+  against the token at the same position. In synthesis that output picks the
+  next token, so training rewarded repeating the input. On made-up numbers, a
+  model that always names the next token had a loss of 16.8 and one that
+  repeats its input had 0. The training loop also saved the last state over
+  the best one.
+- **Effect:** a LoRA adapter trained before the fix learned the wrong task.
+  This may be the cause behind F-007 and F-008, whose fixes work around the
+  symptoms (short chunks, several takes). Loss values from before and after
+  the fix cannot be compared.
+- **Fix idea:** train one adapter again from an existing dataset, compare it
+  with the old one by transcript and by ear, and then decide whether LoRA
+  packs still need the 120-character chunk limit. Needs the GPU for about an
+  hour per pack.

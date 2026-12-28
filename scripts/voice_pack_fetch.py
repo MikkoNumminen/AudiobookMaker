@@ -249,8 +249,9 @@ def fetch(url: str, out_dir: str | Path = DEFAULT_OUT_DIR,
     conflict: str | None = None
     if existing is not None:
         recorded = recorded_address(stem, sources)
-        if recorded is not None and recorded != address:
-            conflict = recorded
+        if recorded != address:
+            # A file put there by hand has no recorded address.
+            conflict = recorded or "an unknown address"
         path = existing
     else:
         try:

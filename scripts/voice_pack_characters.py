@@ -57,6 +57,7 @@ from src.voice_pack.characters import (  # noqa: E402
     ClusterConfig,
     cluster_all_speakers,
 )
+from src.process_lock import LockHeld, single_ml_subprocess_lock  # noqa: E402
 from src.voice_pack.types import VoiceChunk  # noqa: E402
 
 # Type aliases for the injection seams. Kept at module scope so tests
@@ -472,17 +473,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        result = cluster_transcripts(
-            transcripts_path=args.transcripts,
-            source_audio_path=args.source,
-            out_dir=args.out,
-            distance_threshold=args.distance_threshold,
-            min_character_seconds=args.min_character_seconds,
-            min_character_chunks=args.min_character_chunks,
-            max_characters_per_speaker=args.max_characters_per_speaker,
-            max_chunks_per_speaker=args.max_chunks_per_speaker,
-            verbose=args.verbose,
-        )
+        # Only one heavy model run at a time fits on the GPU.
+        with single_ml_subprocess_lock():
+            result = cluster_transcripts(
+                transcripts_path=args.transcripts,
+                source_audio_path=args.source,
+                out_dir=args.out,
+                distance_threshold=args.distance_threshold,
+                min_character_seconds=args.min_character_seconds,
+                min_character_chunks=args.min_character_chunks,
+                max_characters_per_speaker=args.max_characters_per_speaker,
+                max_chunks_per_speaker=args.max_chunks_per_speaker,
+                verbose=args.verbose,
+            )
+    except LockHeld as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

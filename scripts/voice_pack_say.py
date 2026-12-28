@@ -193,8 +193,9 @@ def join_best(best: list[Take], out_dir: Path, sample_rate: int) -> Path:
     from src.ffmpeg_path import get_ffmpeg_exe
 
     gap = out_dir / "takes" / "gap.wav"
+    # The takes' own format: ffmpeg reads the whole list in the first file's.
     sf.write(str(gap), np.zeros(int(GAP_S * sample_rate), dtype=np.float32),
-             sample_rate)
+             sample_rate, subtype=sf.info(best[0].path).subtype)
     listing = out_dir / "takes" / "best.txt"
     listing.write_text(concat_list(best, gap), encoding="utf-8")
     out_mp3 = out_dir / "best.mp3"
@@ -245,6 +246,9 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     try:
         from src.tts_normalizer import normalize_text
 

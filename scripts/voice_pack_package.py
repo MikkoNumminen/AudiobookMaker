@@ -26,7 +26,6 @@ import json
 import datetime as _dt
 import shutil
 import sys
-import unicodedata
 from pathlib import Path
 from typing import Sequence
 
@@ -42,32 +41,9 @@ from src.voice_pack.pack import (  # noqa: E402
     VOICE_PACK_FORMAT_VERSION,
     VALID_TIERS,
     VoicePackMeta,
-    load_pack,
+    _slugify,
+    staged_folder,
 )
-
-import re  # noqa: E402
-
-
-_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
-_SLUG_COLLAPSE_RE = re.compile(r"_+")
-
-
-def _slugify(name: str) -> str:
-    """Turn a display name into a filesystem-safe folder slug.
-
-    ASCII-folds with NFKD normalisation (non-ASCII bytes are dropped, not
-    transliterated), lowercases, replaces any run of non-``[a-z0-9_-]``
-    characters with a single underscore, collapses repeats, and strips
-    leading/trailing underscores. Falls back to ``'voice-pack'`` if the
-    result is empty.
-    """
-
-    folded = unicodedata.normalize("NFKD", name)
-    ascii_only = folded.encode("ascii", "ignore").decode("ascii")
-    lowered = ascii_only.strip().lower()
-    cleaned = _SLUG_CLEAN_RE.sub("_", lowered)
-    collapsed = _SLUG_COLLAPSE_RE.sub("_", cleaned).strip("_")
-    return collapsed or "voice-pack"
 
 
 def _utc_now_iso() -> str:
@@ -213,6 +189,8 @@ def package(
             raise ValueError(
                 "tier 'few_shot' requires --reference (reference_path) to be supplied"
             )
+        if adapter_path is not None:
+            raise ValueError("tier 'few_shot' has no adapter; leave --adapter out")
     chunk_limit = default_max_chunk_chars(tier, max_chunk_chars)
 
     sample = Path(sample_path)
@@ -232,15 +210,10 @@ def package(
     out_root = Path(out_dir)
     destination = out_root / resolved_slug
 
-    if destination.exists():
-        if not overwrite:
-            raise FileExistsError(
-                f"voice pack destination already exists: {destination}"
-            )
-        shutil.rmtree(destination)
-
-    out_root.mkdir(parents=True, exist_ok=True)
-    destination.mkdir(parents=True, exist_ok=False)
+    if destination.exists() and not overwrite:
+        raise FileExistsError(
+            f"voice pack destination already exists: {destination}"
+        )
 
     meta = build_meta(
         name=name,
@@ -255,8 +228,22 @@ def package(
         max_chunk_chars=chunk_limit,
     )
 
+    # The inputs may be the files of the very pack that is being replaced.
+    with staged_folder(destination) as new:
+        _fill_pack(new, meta, sample, adapter, adapter_path, reference)
+    return destination
+
+
+def _fill_pack(
+    destination: Path,
+    meta: VoicePackMeta,
+    sample: Path,
+    adapter: Path | None,
+    adapter_path: str | Path | None,
+    reference: Path | None,
+) -> None:
     shutil.copy2(sample, destination / "sample.wav")
-    if tier in ("full_lora", "reduced_lora") and adapter is not None:
+    if adapter is not None:
         shutil.copy2(adapter, destination / "adapter.pt")
         # If the adapter originates from a peft-native save directory
         # (or sits next to one), copy ``adapter_config.json`` across so
@@ -274,15 +261,13 @@ def package(
             if cfg_src.is_file():
                 shutil.copy2(cfg_src, destination / "adapter_config.json")
                 break
-    if tier == "few_shot" and reference is not None:
+    if reference is not None:
         shutil.copy2(reference, destination / "reference.wav")
 
     meta_yaml = yaml.safe_dump(
         meta.to_dict(), sort_keys=False, allow_unicode=True
     )
     (destination / "meta.yaml").write_text(meta_yaml, encoding="utf-8")
-
-    return destination
 
 
 def _parse_emotion_coverage(raw: str | None) -> dict[str, int] | None:
@@ -325,7 +310,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--out", required=True, help="target root directory")
     parser.add_argument("--name", required=True, help="display name")
-    parser.add_argument("--language", default="en", help="language code")
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="language code (default: the one the adapter was trained for, "
+             "read like --base-model; required when that is not known)",
+    )
     parser.add_argument(
         "--tier",
         required=True,
@@ -354,7 +344,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reference",
         default=None,
-        help="path to reference.wav (required for few_shot)",
+        help="path to reference.wav, the clip the voice is cloned from "
+             "(required for few_shot; other tiers use --sample without it)",
     )
     parser.add_argument(
         "--emotion-coverage",
@@ -394,31 +385,50 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def base_model_from_training_run(adapter_path: str | Path | None) -> str | None:
-    """Read which weights the adapter was trained on from its run's config.
+def _from_training_run(adapter_path: str | Path | None, key: str) -> str | None:
+    """Read *key* from the ``config.json`` of the adapter's training run.
 
-    ``voice_pack_train.py`` writes ``config.json`` with a ``base_weights``
-    entry into the run directory, and the adapter sits in (or one level
-    below) that directory. Returns ``None`` when no such config is found,
-    e.g. for adapters trained before the entry existed.
+    ``voice_pack_train.py`` writes it into the run directory, and the adapter
+    sits in (or one level below) that directory. Returns ``None`` when there
+    is no such file or entry.
     """
     if adapter_path is None:
         return None
     raw = Path(adapter_path)
     for directory in (raw, raw.parent, raw.parent.parent):
-        cfg = directory / "config.json"
-        if not cfg.is_file():
-            continue
         try:
-            weights = json.loads(cfg.read_text(encoding="utf-8")).get("base_weights")
+            value = json.loads(
+                (directory / "config.json").read_text(encoding="utf-8")).get(key)
         except (OSError, ValueError, AttributeError):
             continue
-        if not weights:
-            continue
-        if weights == "multilingual":
-            return "chatterbox-multilingual"
-        return f"chatterbox-multilingual + {weights}"
+        if value:
+            return str(value)
     return None
+
+
+def _from_old_pack(adapter_path: str | Path | None, key: str) -> str | None:
+    """Read *key* from ``meta.yaml`` when the adapter comes out of a pack."""
+    if adapter_path is None:
+        return None
+    raw = Path(adapter_path)
+    folder = raw if raw.is_dir() else raw.parent
+    try:
+        meta = yaml.safe_load((folder / "meta.yaml").read_text(encoding="utf-8"))
+        value = meta.get(key)
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return None
+    return str(value) if value else None
+
+
+def base_model_from_training_run(adapter_path: str | Path | None) -> str | None:
+    """Which weights the adapter was trained on, or ``None`` if not recorded,
+    e.g. for adapters trained before the entry existed."""
+    weights = _from_training_run(adapter_path, "base_weights")
+    if weights is None:
+        return _from_old_pack(adapter_path, "base_model")
+    if weights == "multilingual":
+        return "chatterbox-multilingual"
+    return f"chatterbox-multilingual + {weights}"
 
 
 def main(argv: Sequence[str] | list[str] | None = None) -> int:
@@ -429,10 +439,14 @@ def main(argv: Sequence[str] | list[str] | None = None) -> int:
 
     try:
         emotion_coverage = _parse_emotion_coverage(args.emotion_coverage)
+        language = (args.language or _from_training_run(args.adapter, "language")
+                    or _from_old_pack(args.adapter, "language"))
+        if not language:
+            raise ValueError("pass --language: the training run does not say it")
         result = package(
             out_dir=args.out,
             name=args.name,
-            language=args.language,
+            language=language,
             tier=args.tier,
             tier_reason=args.tier_reason,
             total_source_minutes=args.total_source_minutes,

@@ -470,6 +470,7 @@ audiobookmaker-cli packs list
 | Flag | Description |
 |------|-------------|
 | `SOURCE` | Source pack directory or .abvpack.zip archive. |
+| `--replace` | Replace the pack if it is already installed. |
 | `--json` | Emit a single result object with fields: ok, slug, path. |
 | `--quiet` | Print only the installed path on success. |
 

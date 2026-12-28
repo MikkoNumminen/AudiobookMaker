@@ -398,8 +398,9 @@ Background the launch and monitor stdout/stderr separately — do not
 use `tee` + `2>&1` on PowerShell (it eats native crashes silently).
 
 For cross-gender targets, push harder: `--lora-rank 32 --lora-alpha 32
---epochs 15 --early-stopping-patience 5`. Loss should drop below ~1.0
-on a fully converged run; > 4.0 means under-fit.
+--epochs 15 --early-stopping-patience 5`. The loss should level off, not
+reach a fixed number: values from runs before the loss fix (F-028) were
+on another scale. Judge the voice by transcript and by ear.
 
 ### 7b. Package — but DO NOT install
 
