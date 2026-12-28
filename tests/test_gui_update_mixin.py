@@ -13,9 +13,17 @@ import queue
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from src.auto_updater import UpdateInfo
 from src.gui_update_mixin import UpdateMixin
 from src.launcher_bridge import ProgressEvent
+
+
+@pytest.fixture(autouse=True)
+def _nothing_else_is_running(monkeypatch):
+    """The real check would see a conversion running on this machine."""
+    monkeypatch.setattr("src.gui_update_mixin.any_process_busy", lambda: False)
 
 
 class _FakeWidget:
@@ -306,6 +314,25 @@ class TestUpdateAndOtherWorkNeverOverlap:
             info.assert_called_once_with("update_busy_title", "update_busy")
             assert host._updating is None
             assert host._pending_update is not None, "the offer must survive"
+
+    def test_refused_while_another_window_or_the_cli_converts(self) -> None:
+        host = _FakeHost()
+        host._pending_update = _make_update_info()
+        with patch("src.gui_update_mixin.any_process_busy", return_value=True):
+            thread, info = self._click(host)
+        thread.assert_not_called()
+        info.assert_called_once_with("update_busy_title", "update_busy")
+
+    def test_not_installed_over_a_conversion_begun_during_the_download(self) -> None:
+        host = _FakeHost()
+        host._pending_update = host._updating = _make_update_info()
+        host._update_events.put(ProgressEvent(kind="update_done", raw_line="s.exe"))
+        with patch("src.gui_update_mixin.any_process_busy", return_value=True), \
+             patch("tkinter.messagebox.showinfo") as info:
+            host._pump_update_download()
+        info.assert_called_once()
+        assert host._after_calls == [] and host._updating is None
+        assert host._pending_update is not None, "the offer must survive"
 
     def test_a_second_click_does_not_start_a_second_download(self) -> None:
         host = _FakeHost()

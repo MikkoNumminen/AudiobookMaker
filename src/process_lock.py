@@ -183,3 +183,72 @@ class _MlSubprocessLock:
 def single_ml_subprocess_lock(name: str = DEFAULT_LOCK_NAME) -> _MlSubprocessLock:
     """A context-manager lock enforcing one heavy ML subprocess at a time."""
     return _MlSubprocessLock(name)
+
+
+# ---------------------------------------------------------------------------
+# "This process is doing something an update must not interrupt"
+# ---------------------------------------------------------------------------
+#
+# Installing an update closes every AudiobookMaker process, the command-line
+# tool included. A named mutex exists while any process has it open and goes
+# away with the last one, also after a crash, so its existence is the answer
+# and nobody ever has to own it or clean it up.
+
+_BUSY_MUTEX = "AudiobookMaker_Busy"
+
+
+class BusyMark:
+    """Context manager held for the length of a conversion or engine install."""
+
+    def __init__(self) -> None:
+        self._handle: Optional[int] = None
+
+    def hold(self) -> None:
+        if self._handle is None and os.name == "nt":
+            self._handle = _kernel32().CreateMutexW(None, False, _BUSY_MUTEX)
+
+    def release(self) -> None:
+        if self._handle:
+            _kernel32().CloseHandle(self._handle)
+        self._handle = None
+
+    def __enter__(self) -> "BusyMark":
+        self.hold()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
+def any_process_busy() -> bool:
+    """True while some AudiobookMaker process, this one included, holds a mark."""
+    return _mutex_exists(_BUSY_MUTEX)
+
+
+def installer_is_running() -> bool:
+    """True while our installer runs (SetupMutex in installer/setup.iss)."""
+    return _mutex_exists("AudiobookMaker_Setup")
+
+
+def _mutex_exists(name: str) -> bool:
+    if os.name != "nt":
+        return False
+    SYNCHRONIZE = 0x00100000
+    handle = _kernel32().OpenMutexW(SYNCHRONIZE, False, name)
+    if not handle:
+        return False
+    _kernel32().CloseHandle(handle)
+    return True
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    dll = ctypes.WinDLL("kernel32")
+    dll.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    dll.CreateMutexW.restype = wintypes.HANDLE
+    dll.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    dll.OpenMutexW.restype = wintypes.HANDLE
+    dll.CloseHandle.argtypes = [wintypes.HANDLE]
+    return dll

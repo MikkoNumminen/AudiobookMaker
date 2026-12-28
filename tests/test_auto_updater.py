@@ -6,15 +6,17 @@ import hashlib
 import sys
 import json
 import logging
+import re
 import threading
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src import auto_updater
 from src.auto_updater import (
     UpdateInfo,
-    _assert_bat_safe_path,
     _extract_sha256,
     check_for_update,
     clear_pending_marker,
@@ -1274,78 +1276,6 @@ class TestPendingMarker:
 
 
 # ---------------------------------------------------------------------------
-# Batch-metacharacter guard for apply_update's relaunch .bat
-# ---------------------------------------------------------------------------
-
-
-class TestAssertBatSafePath:
-    """_assert_bat_safe_path refuses paths that would corrupt the relaunch .bat."""
-
-    def test_safe_windows_path_does_not_raise(self) -> None:
-        from pathlib import Path
-        # Representative of Path.home()/tempfile.gettempdir() output.
-        _assert_bat_safe_path(
-            Path("C:/Users/alice/Downloads/installer.exe"), "installer_path"
-        )
-
-    def test_safe_path_with_spaces_does_not_raise(self) -> None:
-        from pathlib import Path
-        # Spaces are fine — the .bat quotes every substitution.
-        _assert_bat_safe_path(
-            Path("C:/Users/Alice Smith/AppData/Local/Temp/x.exe"),
-            "installer_path",
-        )
-
-    def test_double_quote_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path('C:/evil"path/installer.exe'), "installer_path"
-            )
-
-    def test_percent_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/%USERPROFILE%/installer.exe"), "installer_path"
-            )
-
-    def test_caret_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/weird^path/installer.exe"), "installer_path"
-            )
-
-    def test_ampersand_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/a&b/installer.exe"), "installer_path"
-            )
-
-    def test_newline_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/a\nb/installer.exe"), "installer_path"
-            )
-
-    def test_error_message_includes_label(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="installer_path"):
-            _assert_bat_safe_path(
-                Path('C:/bad"path.exe'), "installer_path"
-            )
-
-
-# ---------------------------------------------------------------------------
 # apply_update: orphan-file cleanup when Popen fails
 # ---------------------------------------------------------------------------
 
@@ -1370,8 +1300,6 @@ class TestApplyUpdatePopenCleanup:
         # Route %TEMP% to tmp_path so the scripts are easy to find.
         monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
 
-        # Installer path must live under tmp_path so _assert_bat_safe_path
-        # accepts it and we can inspect the tmp dir cleanly.
         fake_installer = tmp_path / "installer.exe"
         fake_installer.write_bytes(b"fake")
 
@@ -1467,6 +1395,12 @@ class TestApplyUpdateClosesOrphans:
         assert bat.index("taskkill") < bat.index("/VERYSILENT"), (
             "taskkill must run before the silent install"
         )
+
+    def test_splash_never_locks_the_picture_the_installer_replaces(self) -> None:
+        source = Path(auto_updater.__file__).read_text(encoding="utf-8")
+        script = source[source.index("splash_ps1.write_text("):source.index("$form.ShowDialog()")]
+        code = "\n".join(l for l in script.splitlines() if not l.strip().startswith("#"))
+        assert "FromStream" in code and "FromFile" not in code
 
     def test_relaunch_bat_records_installer_exit_code(self, tmp_path, monkeypatch):
         from unittest.mock import patch
@@ -1664,3 +1598,53 @@ class TestInstallConsistency:
         text = Path("src/auto_updater.py").read_text(encoding="utf-8")
         m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', text)
         assert m is not None and m.group(1) == APP_VERSION
+
+
+class TestAnUpdateThatIsNotFinished:
+    """The .exe is the first file the installer replaces, so the new version
+    number alone says nothing about the rest."""
+
+    @pytest.fixture(autouse=True)
+    def _state(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(auto_updater, "UPDATE_RESULT", tmp_path / "result.json")
+        monkeypatch.setattr(auto_updater, "PENDING_MARKER", tmp_path / "pending.json")
+        monkeypatch.setattr(
+            auto_updater, "_LEGACY_PENDING_MARKER", tmp_path / "legacy.json")
+        # As the relaunch script writes it.
+        auto_updater.UPDATE_RESULT.write_text('{"running": true}', encoding="utf-8")
+        auto_updater.PENDING_MARKER.write_text(json.dumps(
+            {"expected_version": "3.0.0", "installer_path": "s.exe",
+             "started_at": __import__("time").time()}), encoding="utf-8")
+
+    def test_one_that_was_cut_off_counts_as_failed(self) -> None:
+        assert verify_pending_update("3.0.0") is not None
+
+    def test_the_app_stays_out_of_a_running_installers_way(self, monkeypatch) -> None:
+        for running in (True, False):
+            monkeypatch.setattr(auto_updater, "installer_is_running", lambda: running)
+            assert auto_updater.update_is_being_installed() is running
+        # An installer the user started by hand: nothing would reopen the app.
+        auto_updater.clear_update_result()
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
+        assert auto_updater.update_is_being_installed() is False
+
+
+class TestInstallerFileOrder:
+    def test_stamp_comes_last_and_the_splash_picture_is_never_replaced(self) -> None:
+        iss = (Path(__file__).parent.parent / "installer" / "setup.iss").read_text(encoding="utf-8")
+        files = iss[iss.index("\n[Files]"):iss.index("\n[Icons]")]
+        code = re.sub(r"\\\n\s*", "", "\n".join(
+            l for l in files.splitlines() if not l.startswith(";")))
+        entries = re.findall(r'^Source: "([^"]+)"(.*)$', code, re.M)
+        assert "icon.png" in entries[0][1] and "build_stamp.txt" in entries[0][1]
+        by_name = {src.rsplit("\\", 1)[1]: rest for src, rest in entries}
+        assert "onlyifdoesntexist" in by_name["icon.png"]
+        assert entries[-1][0].endswith("build_stamp.txt")
+
+    def test_the_app_and_the_installer_agree_on_the_mutex(self) -> None:
+        from src import process_lock
+        iss = (Path(__file__).parent.parent / "installer" / "setup.iss").read_text(encoding="utf-8")
+        name = re.search(r"^SetupMutex=(\S+)$", iss, re.M).group(1)
+        with patch.object(process_lock, "_mutex_exists", return_value=True) as seen:
+            assert process_lock.installer_is_running()
+        seen.assert_called_once_with(name)

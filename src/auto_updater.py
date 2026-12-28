@@ -20,6 +20,8 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from src.process_lock import installer_is_running
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -167,31 +169,6 @@ def _fetch_sidecar_sha256(
         logger.debug("Sidecar payload had no 64-hex token: %r", payload[:80])
         return None
     return match.group(1).lower()
-
-
-# Characters that could break the Windows relaunch batch script in one of its
-# own temp-folder paths. `"` ends a quoted string, `%` starts a variable
-# expansion, `^` is the cmd.exe escape character, `&` chains commands, and
-# CR/LF terminate a line. The paths reach the script through its environment,
-# so this is defense in depth. The install folder is NOT held to it: the user
-# picks that name, and refusing "Books & Audio" meant such an install could
-# never update.
-_BAT_UNSAFE_CHARS = ('"', '%', '^', '&', '\r', '\n')
-
-
-def _assert_bat_safe_path(path: Path, label: str) -> None:
-    """Raise ValueError if *path* contains characters that break a .bat script.
-
-    For the temp-folder paths :func:`apply_update` hands to its relaunch
-    script. They are safe today; this makes a change to that loud.
-    """
-    s = str(path)
-    for ch in _BAT_UNSAFE_CHARS:
-        if ch in s:
-            raise ValueError(
-                f"{label} contains batch-unsafe character {ch!r}: {s!r}. "
-                "Refusing to build relaunch .bat — would be malformed."
-            )
 
 
 def _no_update(current_version: str, error: str = "") -> UpdateInfo:
@@ -705,11 +682,17 @@ def _read_json_dict(path: Path) -> dict | None:
 def read_update_result() -> dict | None:
     """Return the silent installer's result dict, or None if absent/unreadable.
 
-    Written by the relaunch .bat in :func:`apply_update` as
-    ``{"exit_code": <int>}``. A missing or malformed file degrades to None so
+    Written by the relaunch .bat in :func:`apply_update`: ``{"running": true}``
+    first, then ``{"exit_code": <int>}`` in its place. A missing or malformed file degrades to None so
     callers fall back to the version-only check (the pre-result behaviour).
     """
     return _read_json_dict(UPDATE_RESULT)
+
+
+def update_is_being_installed() -> bool:
+    """True while an update started from the app is replacing its files."""
+    result = read_update_result()
+    return bool(result) and "running" in result and installer_is_running()
 
 
 def clear_update_result() -> None:
@@ -789,8 +772,10 @@ def verify_pending_update(current_version: str) -> dict | None:
     # the .exe was swapped (version advanced): Inno can replace the binary and
     # still abort on a locked _internal file, leaving a half-updated build.
     # Keep the marker so the GUI offers the visible-installer fallback.
+    # A result that still says "running" (no exit code) was cut off: main()
+    # lets nobody get here while the installer is at work.
     result = read_update_result()
-    installer_failed = bool(result) and result.get("exit_code", 0) != 0
+    installer_failed = bool(result) and result.get("exit_code") != 0
 
     expected = marker.get("expected_version", "")
     version_ok = bool(expected) and _parse_version(current_version) >= _parse_version(expected)
@@ -885,9 +870,9 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     # (CREATE_NO_WINDOW).  "waitfor /t 3 <signal>" waits up to 3 seconds
     # for a signal that never arrives, providing a reliable sleep.
     # Splash script: borderless WinForms window with the goat icon centered
-    # on screen, auto-closes after 25 s (safety cap — usually the installer
-    # + new-app launch is done in 10-15 s and the relaunched app's own
-    # PyInstaller splash takes over seamlessly).
+    # on screen. It stays until the script has recorded the installer's exit
+    # code, because an empty screen makes people open the app by hand while
+    # its files are being replaced. Ten minutes is only a safety cap.
     splash_ps1 = Path(tempfile.gettempdir()) / "audiobookmaker_splash.ps1"
     icon_png = Path(current_install_dir) / "_internal" / "assets" / "icon.png"
     if not icon_png.is_file():
@@ -907,7 +892,12 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '$form.ControlBox = $false\n'
         'try {\n'
         # From the environment, so no folder name can be read as code.
-        '  $img = [System.Drawing.Image]::FromFile($env:ABM_ICON)\n'
+        # Never Image.FromFile: it keeps the file open, and the installer has
+        # to replace that very file. The silent install then aborted halfway
+        # (exit code 5) and left a mix of old and new files.
+        '  $bytes = [System.IO.File]::ReadAllBytes($env:ABM_ICON)\n'
+        '  $stream = New-Object System.IO.MemoryStream(,$bytes)\n'
+        '  $img = [System.Drawing.Image]::FromStream($stream)\n'
         '  $pic = New-Object System.Windows.Forms.PictureBox\n'
         '  $pic.Image = $img\n'
         '  $pic.SizeMode = "Zoom"\n'
@@ -915,17 +905,16 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '  $form.Controls.Add($pic)\n'
         '} catch {}\n'
         '$timer = New-Object System.Windows.Forms.Timer\n'
-        '$timer.Interval = 25000\n'
-        '$timer.Add_Tick({ $form.Close() })\n'
+        '$timer.Interval = 500\n'
+        '$giveUp = (Get-Date).AddMinutes(10)\n'
+        '$timer.Add_Tick({\n'
+        '  $state = Get-Content -Raw -LiteralPath $env:ABM_RESULT -ErrorAction SilentlyContinue\n'
+        '  if (($state -notmatch "running") -or ((Get-Date) -gt $giveUp)) { $form.Close() }\n'
+        '})\n'
         '$timer.Start()\n'
         '$form.ShowDialog() | Out-Null\n',
         encoding="ascii",
     )
-
-    _assert_bat_safe_path(installer_path, "installer_path")
-    _assert_bat_safe_path(log_file, "log_file")
-    _assert_bat_safe_path(splash_ps1, "splash_ps1")
-    _assert_bat_safe_path(UPDATE_RESULT, "update_result")
 
     # Ensure the per-user dir exists so the result-file redirect below can't
     # silently fail (it normally exists from _write_pending_marker, but be
@@ -945,6 +934,7 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     # %TEMP% and in UPDATE_RESULT.
     script_env = {
         **os.environ,
+        "ABM_SCRIPT": str(relaunch_bat),
         "ABM_INSTALLER": str(installer_path),
         "ABM_APPEXE": app_exe,
         "ABM_APPDIR": current_install_dir,
@@ -965,8 +955,11 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         'set "RESULT=%ABM_RESULT%"',
         "",
         'echo [%date% %time%] Update script started >> "%LOG%"',
-        # Bring up the splash immediately (fire-and-forget — has its own
-        # 25 s self-destruct timer so it can never zombie-persist).
+        # Until the exit code replaces it, this says the install is not done:
+        # for the splash, for an app opened meanwhile, and for the next launch
+        # if the power goes out here.
+        '>"%RESULT%" echo {"running": true}',
+        # Bring up the splash immediately (fire-and-forget: it closes itself).
         'start "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%SPLASH%"',
         "waitfor /t 3 AudiobookMakerDummy 2>NUL",
         # Close any app instance still holding the install files open before we
@@ -1001,11 +994,15 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     # If Popen raises (e.g. cmd.exe missing, OSError, permission denied),
     # the splash .ps1 and relaunch .bat we just wrote would leak into
     # %TEMP% forever. Clean both up before re-raising — on success they
-    # self-delete via `del "%~f0"` in the .bat and the 25 s timer in the
-    # .ps1.
+    # the .bat deletes itself via `del "%~f0"`.
+    #
+    # The script's own path goes through the environment too, inside the
+    # quotes that /s takes literally. As a plain argument it was cut at "(" or
+    # "&" in an account name such as "John (Work)": the app closed and the
+    # update never ran.
     try:
         subprocess.Popen(
-            ["cmd.exe", "/c", str(relaunch_bat)],
+            'cmd.exe /d /s /c ""%ABM_SCRIPT%""',
             creationflags=subprocess.CREATE_NO_WINDOW,
             env=script_env,
         )

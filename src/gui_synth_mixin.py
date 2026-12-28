@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 
 from src.launcher_bridge import ChatterboxRunner, ProgressEvent
+from src.process_lock import BusyMark
 from src.synthesis_orchestrator import (
     ChatterboxBuildError,
     ChatterboxRequest,
@@ -90,6 +91,9 @@ class SynthMixin(_Base):
 
     def _set_running_state(self) -> None:
         self._synth_running = True
+        # An update started from another window closes this one too.
+        self._busy_mark = BusyMark()
+        self._busy_mark.hold()
         # The run now starting has recorded no job yet. Keeping the last one
         # would let a sample's end delete a failed book's Continue.
         self._job_state = None
@@ -119,6 +123,9 @@ class SynthMixin(_Base):
 
     def _set_idle_state(self) -> None:
         self._synth_running = False
+        mark = getattr(self, "_busy_mark", None)
+        if mark is not None:
+            mark.release()
         self._listen_btn.configure(state="normal")
         self._convert_btn.configure(state="normal")
         self._sample_btn.configure(state="normal")

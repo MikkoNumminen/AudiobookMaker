@@ -11,10 +11,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
 
+from src import process_lock
 from src.process_lock import (
     LockHeld,
     _lock_path,
@@ -101,3 +103,40 @@ def test_release_is_idempotent(lock_name: str) -> None:
     lock.acquire()
     lock.release()
     lock.release()  # no error on a second release
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="named mutexes are Windows-only")
+class TestBusyMark:
+    """An update closes every AudiobookMaker process, so it has to know when
+    another one is in the middle of something."""
+
+    @pytest.fixture(autouse=True)
+    def _own_name(self, monkeypatch):
+        # Not the real one: a conversion may be running on this machine.
+        monkeypatch.setattr(process_lock, "_BUSY_MUTEX", f"abm-test-{uuid.uuid4()}")
+
+    def test_seen_while_any_holder_is_left(self) -> None:
+        assert not process_lock.any_process_busy()
+        with process_lock.BusyMark():
+            with process_lock.BusyMark():
+                assert process_lock.any_process_busy()
+            assert process_lock.any_process_busy()
+        assert not process_lock.any_process_busy()
+
+    def test_another_process_is_seen_and_a_dead_one_forgotten(self) -> None:
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys, time; sys.path.insert(0, sys.argv[1])\n"
+             "from src import process_lock as p; p._BUSY_MUTEX = sys.argv[2]\n"
+             "m = p.BusyMark(); m.hold(); print('HELD', flush=True); time.sleep(60)",
+             str(_REPO_ROOT), process_lock._BUSY_MUTEX],
+            stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            assert holder.stdout is not None
+            assert holder.stdout.readline().strip() == "HELD"
+            assert process_lock.any_process_busy()
+        finally:
+            holder.kill()
+            holder.wait()
+        assert not process_lock.any_process_busy()

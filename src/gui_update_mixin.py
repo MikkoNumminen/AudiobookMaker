@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 
 from src.auto_updater import UpdateInfo, download_update, apply_update
 from src.launcher_bridge import ProgressEvent
+from src.process_lock import any_process_busy
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +75,12 @@ class UpdateMixin(_Base):
         """User clicked the update button — download and install.
 
         Refused while a conversion or an engine install runs: installing ends
-        this process, and with it hours of work the user never agreed to stop.
+        every AudiobookMaker process, and with it hours of work the user never
+        agreed to stop.
         """
         if self._pending_update is None or self._updating is not None:
             return
-        if self._synth_running or self._engine_install_in_progress():
-            from tkinter import messagebox
-            messagebox.showinfo(self._s("update_busy_title"), self._s("update_busy"))
+        if self._work_an_update_would_kill():
             return
         # The periodic check may replace _pending_update during the download.
         # What is downloaded, verified and expected after the restart must all
@@ -101,6 +101,16 @@ class UpdateMixin(_Base):
             daemon=True, name="update-download",
         ).start()
         self.after(self.POLL_INTERVAL_MS, self._pump_update_download)
+
+    def _work_an_update_would_kill(self) -> bool:
+        """True, after telling the user, while a conversion or an engine install
+        runs here, in another window or in the command-line tool."""
+        if not (self._synth_running or self._engine_install_in_progress()
+                or any_process_busy()):
+            return False
+        from tkinter import messagebox
+        messagebox.showinfo(self._s("update_busy_title"), self._s("update_busy"))
+        return True
 
     # ------------------------------------------------------------------
     # Banner-local progress indicator
@@ -220,6 +230,13 @@ class UpdateMixin(_Base):
                 self._s("error"),
                 self._s("update_error_detail").format(error=failure),
             )
+            return
+
+        # Another window may have started a conversion during the download.
+        if done_path is not None and self._work_an_update_would_kill():
+            self._updating = None
+            self._end_update_progress()
+            self._update_btn.configure(state="normal", text=self._s("update_now"))
             return
 
         if done_path is not None:

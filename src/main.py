@@ -40,6 +40,14 @@ def main() -> None:
         "AudiobookMaker starting (log: %s)", log_path
     )
 
+    # The app was opened by hand while an update is being installed. Staying
+    # open would lock the files the installer is replacing. The update script
+    # starts the app when it is done, and its splash is on the screen now.
+    from src.auto_updater import update_is_being_installed
+    if update_is_being_installed():
+        _close_splash()
+        sys.exit(0)
+
     # Must be called before any pydub import (e.g. tts_engine.py) so that
     # ffmpeg.exe is on PATH when pydub initialises its converter lookup.
     setup_ffmpeg_path()
@@ -51,14 +59,12 @@ def main() -> None:
     setup_ocr_path()
 
     cfg = app_config.load()
+    # The splash stays above other windows and would cover the question that
+    # check_single_instance may ask.
+    _close_splash()
     if not check_single_instance(ui_lang=cfg.ui_language):
-        _close_splash()  # Don't leave the splash hanging if we bail out.
         sys.exit(0)
     atexit.register(release)
-
-    # Close the splash right before we hand control to the GUI so the
-    # main window replaces it without a visible gap.
-    _close_splash()
 
     from src.gui_unified import run
     run()

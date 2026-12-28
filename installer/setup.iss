@@ -116,6 +116,11 @@ CloseApplications=yes
 ; to exit before overwriting files — prevents "file in use" failures.
 AppMutex=AudiobookMaker_SingleInstance
 
+; Held by this installer while it runs. An app opened by hand during an update
+; sees it and closes again, instead of locking the files being replaced
+; (src/process_lock.py, src/main.py).
+SetupMutex=AudiobookMaker_Setup
+
 ; Restart the application after installation if it was running beforehand
 ; and had to be closed.
 RestartApplications=yes
@@ -173,7 +178,23 @@ Name: "desktopicon";       \
 ;   createallsubdirs  — recreate the original sub-folder structure
 Source: "..\dist\AudiobookMaker\*"; \
   DestDir: "{app}"; \
+  Excludes: "\_internal\assets\icon.png,\_internal\build_stamp.txt"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
+
+; The update splash of every version up to 3.24.4 keeps this picture open while
+; the silent install runs. Replacing it fails there, and Setup then aborts
+; halfway (exit code 5), so an update must never write over it. A changed
+; picture needs a new file name.
+Source: "..\dist\AudiobookMaker\_internal\assets\icon.png"; \
+  DestDir: "{app}\_internal\assets"; \
+  Flags: onlyifdoesntexist
+
+; Keep this entry last. The app compares the stamp with its own version to
+; notice a half-finished update (detect_inconsistent_install), so the new stamp
+; may only arrive after every other file.
+Source: "..\dist\AudiobookMaker\_internal\build_stamp.txt"; \
+  DestDir: "{app}\_internal"; \
+  Flags: ignoreversion
 
 
 ; -----------------------------------------------------------------------------

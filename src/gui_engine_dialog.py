@@ -26,6 +26,7 @@ from typing import Optional
 import customtkinter as ctk
 
 from src import gui_style
+from src.process_lock import BusyMark
 
 
 _ENGINE_MGR_STRINGS = {
@@ -392,10 +393,12 @@ class EngineManagerDialog(ctk.CTkToplevel):
                 # install uses the normal entry point. Both share this
                 # progress/threading machinery.
                 op = installer.force_reinstall if repair else installer.install
-                op(
-                    progress_cb=lambda p: self._progress_queue.put(p),
-                    cancel_event=self._cancel_event,
-                )
+                # An update started from another window closes this one too.
+                with BusyMark():
+                    op(
+                        progress_cb=lambda p: self._progress_queue.put(p),
+                        cancel_event=self._cancel_event,
+                    )
             except Exception as exc:
                 from src.engine_installer import InstallProgress
                 self._progress_queue.put(InstallProgress(

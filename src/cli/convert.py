@@ -505,6 +505,7 @@ def _run_inprocess(
     json_mode: bool,
     quiet: bool,
 ) -> int:
+    from src.process_lock import BusyMark
     from src.synthesis_orchestrator import InprocessRequest, run_inprocess_synthesis
 
     if sample_text is not None:
@@ -545,7 +546,8 @@ def _run_inprocess(
             result_code = EXIT_RUNTIME
 
     try:
-        run_inprocess_synthesis(request, on_event=on_event)
+        with BusyMark():
+            run_inprocess_synthesis(request, on_event=on_event)
     except KeyboardInterrupt:
         return EXIT_CANCELLED
     except Exception as exc:
@@ -568,6 +570,7 @@ def _run_chatterbox(
     json_mode: bool,
     quiet: bool,
 ) -> int:
+    from src.process_lock import BusyMark
     from src.synthesis_orchestrator import (
         ChatterboxBuildError,
         ChatterboxRequest,
@@ -620,6 +623,8 @@ def _run_chatterbox(
         print(f"Error building Chatterbox runner: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
 
+    busy = BusyMark()
+    busy.hold()
     try:
         plan.runner.start()
 
@@ -667,6 +672,7 @@ def _run_chatterbox(
         print(f"Unexpected error: {exc}", file=sys.stderr)
         return EXIT_INTERNAL
     finally:
+        busy.release()
         plan.cleanup()
 
 
