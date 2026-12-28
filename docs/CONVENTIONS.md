@@ -358,7 +358,7 @@ Mandatory guarantees for every release:
    already-installed client the moment a sidecar exists.
 3. **The auto-updater error message stays actionable.** When the
    download is blocked, the message must point at the working escape
-   (the "Lataa selaimella" / "Download in browser" button next to it).
+   (the "Avaa GitHubissa" / "View on GitHub" button next to it).
    See `src/auto_updater.py:download_update`.
 
 Before changing anything in the release pipeline, the auto-updater, or

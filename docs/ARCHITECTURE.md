@@ -382,7 +382,7 @@ sequenceDiagram
         App->>App: offer visible-installer fallback
       end
     else SHA-256 missing entirely
-      App->>App: show "Lataa selaimella" only — block silent install
+      App->>App: no banner, an update that cannot be verified is not offered
     end
 ```
 

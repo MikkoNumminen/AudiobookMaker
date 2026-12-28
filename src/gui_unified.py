@@ -298,7 +298,7 @@ _STRINGS = {
         "select_input_prompt": "Valitse syöte ja paina Muunna.",
         "update_available": "Versio {version} saatavilla.",
         "update_now": "Päivitä nyt",
-        "update_download_manually": "Lataa selaimella",
+        "update_view_on_github": "Avaa GitHubissa",
         "whats_new": "Mikä on uutta",
         "update_downloading": "Ladataan päivitystä...",
         "update_downloading_pct": "Ladataan päivitystä… {pct}%",
@@ -459,7 +459,7 @@ _STRINGS = {
         "select_input_prompt": "Select input and press Convert.",
         "update_available": "Version {version} available.",
         "update_now": "Update now",
-        "update_download_manually": "Open in browser",
+        "update_view_on_github": "View on GitHub",
         "whats_new": "What's new",
         "update_downloading": "Downloading update...",
         "update_downloading_pct": "Downloading update… {pct}%",
@@ -924,7 +924,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 )
             )
             self._update_btn.configure(text=s("update_now"))
-            self._update_browser_btn.configure(text=s("update_download_manually"))
+            self._update_browser_btn.configure(text=s("update_view_on_github"))
             if getattr(self, "_update_whatsnew_toggle", None) is not None:
                 self._update_whatsnew_toggle.configure(text=self._whatsnew_toggle_text())
 
@@ -1208,8 +1208,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             padx=(0, gui_style.PAD_XS), pady=gui_style.PAD_XS,
         )
 
-        # Secondary "open in browser" fallback — always visible when the
-        # banner is shown. Works even if the in-app updater is broken
+        # Link to this update's release page on GitHub, always visible when
+        # the banner is shown: what changed, and the installer. Works even if the in-app updater is broken
         # (as happened on v3.3.1); gives the user a visible escape hatch
         # without needing to know about the Releases page.
         # Darker green hovers keep the button readable on the SUCCESS bg
@@ -1218,7 +1218,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # darken() helper.
         self._update_browser_btn = ctk.CTkButton(
             self._update_banner,
-            text=self._s("update_download_manually"),
+            text=self._s("update_view_on_github"),
             command=self._on_update_browser_click,
             font=gui_style.font_button(),
             corner_radius=gui_style.RADIUS_SM,
@@ -1294,7 +1294,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._update_banner.grid_remove()
 
     def _on_update_browser_click(self) -> None:
-        """Open the latest release page in the user's browser.
+        """Open the offered update's GitHub release page in the browser.
 
         Escape hatch for any case where the in-app update flow can't
         complete (buggy shadowing method in an older version, file lock,

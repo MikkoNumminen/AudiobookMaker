@@ -513,7 +513,7 @@ def download_update(
         raise RuntimeError(
             "No SHA-256 hash published for this release. "
             "Auto-update is blocked for security reasons. "
-            "Use the 'Lataa selaimella' / 'Download in browser' button "
+            "Use the 'Avaa GitHubissa' / 'View on GitHub' button "
             "to install the new version manually."
         )
 

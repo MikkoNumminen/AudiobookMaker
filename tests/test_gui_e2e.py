@@ -490,11 +490,17 @@ class TestKieliVoiceInteraction:
 
 
 class TestUpdateBrowserFallback:
-    """Banner's 'Open in browser' button always works, even when the in-app
+    """Banner's 'View on GitHub' button always works, even when the in-app
     update flow is broken (v3.3.1-style shadowing bug, file lock, etc.)."""
 
     def test_button_exists(self, app):
         assert hasattr(app, "_update_browser_btn")
+
+    def test_the_label_says_where_the_link_goes(self, app):
+        from src.gui_unified import _STRINGS
+        assert "GitHub" in app._update_browser_btn.cget("text")
+        for strings in _STRINGS.values():
+            assert "GitHub" in strings["update_view_on_github"]
 
     def test_click_opens_latest_when_no_pending_update(self, app):
         import webbrowser
