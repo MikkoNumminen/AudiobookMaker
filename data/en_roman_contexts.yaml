@@ -24,6 +24,16 @@ cardinal:
 - Stage
 - Episode
 - Series
+- War
+- Type
+- Class
+- Level
+- Grade
+- Bowl
+- Group
+- Title
+- Schedule
+- Annex
 
 regnal:
 - Pope
@@ -61,3 +71,20 @@ regnal:
 - Clement
 - Urban
 - Boniface
+- Catherine
+- Ivan
+- Gustav
+- Christian
+- Harald
+- Haakon
+- Olaf
+- Carl
+- Ferdinand
+- Francis
+- Leopold
+- Otto
+- Ludwig
+- Wilhelm
+- Constantine
+- Philippe
+- Margaret

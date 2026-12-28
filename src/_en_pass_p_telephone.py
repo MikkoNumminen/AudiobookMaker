@@ -79,10 +79,15 @@ _RE_US_10 = re.compile(
 # missed phone number rather than a mangled range.
 _RE_LOCAL_7 = re.compile(
     r"\b(call|phone|dial|fax|tel|telephone|ring)"
-    r"(\s+(?:us|me|him|her|them|at|on)){0,2}\s+"
+    r"(\s+(?:us|me|him|her|them|at|on)){0,2}[.:]?\s+"
     + _NONDIGIT_LEFT + r"(\d{3})[-\s](\d{4})" + _NONDIGIT_RIGHT,
     re.IGNORECASE,
 )
+
+
+_RE_EMERGENCY = re.compile(
+    r"\b((?:call|dial|phone|ring|called|dialled|dialed|rang)\s+)(911|999|112)\b",
+    re.IGNORECASE)
 
 
 def _pass_p_telephone(text: str) -> str:
@@ -142,4 +147,6 @@ def _pass_p_telephone(text: str) -> str:
     text = _RE_PARENS.sub(repl_parens, text)
     text = _RE_US_10.sub(repl_us_10, text)
     text = _RE_LOCAL_7.sub(repl_local_7, text)
+    text = _RE_EMERGENCY.sub(
+        lambda m: m.group(1) + _digits_to_words(m.group(2)), text)
     return text

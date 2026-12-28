@@ -33,6 +33,7 @@ from __future__ import annotations
 import functools
 import re
 
+from src._en_pass_t_typed import AMOUNT, _pass_t_typed_numbers
 from src.tts_symbols import expand_symbols
 
 # NOTE: _pass_o_dates is imported lazily inside normalize_english_text()
@@ -95,6 +96,12 @@ _SMART_QUOTES = {
     "\u00a0": " ",  # NBSP
 }
 
+# "don´t", typed on a Nordic keyboard.
+_EN_ACCENT_APOSTROPHE_RE = re.compile(
+    r"(?<=[A-Za-z])[\u00b4`\u02bc](?=[A-Za-z])")
+# Two hyphens are the typewriter's dash; a line of them is not one.
+_EN_TYPED_DASH_RE = re.compile(r"(?<=[^\s-])\s?-{2,3}\s?(?=[^\s-])")
+
 # 3+ ASCII periods surrounded by whitespace → Unicode ellipsis (cleaner
 # break for the chunker; matches the FI Pass J1 convention).
 _EN_ELLIPSIS_RE = re.compile(r"\.{3,}")
@@ -106,6 +113,8 @@ _EN_TOC_DOT_LEADER_RE = re.compile(r"\s*\.{4,}\s*\d+\s*$", flags=re.MULTILINE)
 def _pass_b_whitespace_quotes(text: str) -> str:
     for src, dst in _SMART_QUOTES.items():
         text = text.replace(src, dst)
+    text = _EN_ACCENT_APOSTROPHE_RE.sub("'", text)
+    text = _EN_TYPED_DASH_RE.sub(" - ", text)
     text = _EN_TOC_DOT_LEADER_RE.sub("", text)
     text = _EN_ELLIPSIS_RE.sub("\u2026", text)
     return text
@@ -129,8 +138,40 @@ def _load_abbreviations() -> list[tuple[str, str]]:
 
 # St. is context-dependent: "St. Peter" → Saint, "Main St." → Street.
 # Heuristic: "St." followed by a capitalized name → Saint; otherwise Street.
-_EN_ST_SAINT_RE = re.compile(r"\bSt\.\s+([A-Z][a-zA-Z]+)")
+_EN_ST_SAINT_RE = re.compile(r"\bSt\.[ \t]+(?=[A-Z][a-zA-Z]+)")
 _EN_ST_STREET_RE = re.compile(r"\bSt\.(?!\s+[A-Z])")
+# A name in front makes it a street or a drive. The listed words also stand
+# in front of a doctor or a saint.
+_EN_ROAD_RE = re.compile(
+    r"\b(?!(?:The|A|In|At|On|To|From|Of|And|But|Near|By|With|For|Is|Was|When"
+    r"|Then|So|If|As|Mr|Mrs|Ms|Yes|No|Dear|Thank|Ask|Call|See|Sir|Old|New)\b)"
+    r"([A-Z][a-z]+|\d+(?:st|nd|rd|th))[ \t]+(St|Dr)\.(?=(\s+[A-Z])?)")
+_EN_HOUSE_NUMBER_RE = re.compile(r"\b\d+[A-Za-z]?\s+(?:[A-Z][a-z]*\.?\s+)?$")
+
+
+# Read only in front of a number.
+_NUMBERED_ABBREVIATIONS = frozenset({
+    "No.", "no.", "Nos.", "nos.", "Vol.", "vol.", "Ch.", "ch.", "Fig.",
+    "fig.", "Figs.", "figs.", "Eq.", "eq.", "Sec.", "sec.", "p.", "pp.",
+})
+# These may end a sentence, whose full stop has to stay. After the names and
+# titles a capital is no proof, so there a typical first word is needed.
+_ENDS_BEFORE_CAPITAL = frozenset({"etc.", "a.m.", "p.m.", "A.M.", "P.M."})
+_EN_STARTER = (
+    r"(?:He|She|It|They|We|You|I|A|An|The|This|That|These|Those|There|Then"
+    r"|But|And|So|If|In|On|At|As|After|Before|When|While|What|Why|How|His"
+    r"|Her|Their|Its|My|Our|No|Yes|Now|Not|One|For|From)\b")
+_EN_END_RE = re.compile(r"[\"')]*(?:\s*$|[ \t]*\n)")
+_EN_CAPITAL_NEXT_RE = re.compile(r"[\"')]*\s+[\"'(]?[A-Z]")
+_EN_STARTER_NEXT_RE = re.compile(r"[\"')]*\s+[\"'(]?" + _EN_STARTER)
+_EN_INITIALS_RE = re.compile(r"\b(?:[A-Z]\.){3,}")
+
+
+def _ends_sentence(text: str, end: int, abbr: str) -> bool:
+    rest = text[end:end + 40]
+    pattern = (_EN_CAPITAL_NEXT_RE if abbr in _ENDS_BEFORE_CAPITAL
+               else _EN_STARTER_NEXT_RE)
+    return bool(_EN_END_RE.match(rest) or pattern.match(rest))
 
 
 @functools.lru_cache(maxsize=None)
@@ -154,19 +195,55 @@ def _get_abbrev_re(abbr: str) -> re.Pattern[str]:
     entry from silently matching nothing.
     """
     lead = r"\b" if abbr[:1].isalnum() else ""
+    if abbr in _NUMBERED_ABBREVIATIONS:
+        # "No." is an answer unless a number follows it.
+        follows = r"\d|[IVXLC]{2,}\b|[VX]\b"
+        if abbr.lower() not in {"no.", "nos.", "p.", "pp."}:
+            follows += r"|[A-Z]\b"
+        return re.compile(rf"{lead}{re.escape(abbr)}\s*(?={follows})")
     if abbr.endswith("."):
-        return re.compile(lead + re.escape(abbr))
+        # Not the start of a longer one: "U.S." in "U.S.S.R.".
+        return re.compile(lead + re.escape(abbr) + r"(?![A-Za-z])")
     return re.compile(lead + re.escape(abbr) + r"\b")
+
+
+def _expand_abbreviation(text: str, abbr: str, expansion: str) -> str:
+    def _expand(m: re.Match[str]) -> str:
+        if abbr in _NUMBERED_ABBREVIATIONS:
+            return expansion + " "
+        if abbr.endswith(".") and _ends_sentence(text, m.end(), abbr):
+            return expansion + "."
+        return expansion
+
+    return _get_abbrev_re(abbr).sub(_expand, text)
 
 
 def _pass_c_abbreviations(text: str) -> str:
     # Saint/Street disambiguation first so it doesn't fight later passes.
-    text = _EN_ST_SAINT_RE.sub(r"Saint \1", text)
+    source = text
+
+    def _road(m: re.Match[str]) -> str:
+        name, kind, capital_next = m.groups()
+        ends = _ends_sentence(source, m.end(), kind + ".")
+        if capital_next and not ends and not _EN_HOUSE_NUMBER_RE.search(
+                source[max(0, m.start() - 24):m.start()]):
+            return m.group(0)  # "Visit St. Peter's", "Meet Dr. Smith"
+        word = "Street" if kind == "St" else "Drive"
+        return f"{name} {word}{'.' if ends else ''}"
+
+    text = _EN_ROAD_RE.sub(_road, text)
+    text = _EN_ST_SAINT_RE.sub("Saint ", text)
     text = _EN_ST_STREET_RE.sub("Street", text)
 
     for abbr, expansion in _load_abbreviations():
-        text = _get_abbrev_re(abbr).sub(expansion, text)
-    return text
+        if abbr in text:
+            text = _expand_abbreviation(text, abbr, expansion)
+
+    # "U.S.S.R.", "J.R.R.": said letter by letter.
+    source = text
+    return _EN_INITIALS_RE.sub(
+        lambda m: m.group(0).replace(".", " ").strip()
+        + ("." if _ends_sentence(source, m.end(), "") else ""), text)
 
 
 # ---------------------------------------------------------------------------
@@ -260,27 +337,65 @@ def _cardinal_word(n: int) -> str:
         return str(n)
 
 
+_EN_TITLE_RE = re.compile(
+    r"\b(?:King|Queen|Pope|Emperor|Empress|Tsar|Sultan|Prince|Saint)\s+"
+    r"(?:\w+\s+)?\w+$")
+
+
+def _is_regnal(letter: str, before: str, after: str) -> bool:
+    """Is a single I, V or X after a first name a number?
+
+    "I told John I was leaving" has a pronoun and "John V. Smith" an
+    initial, but "Henry V. He won." ends a sentence with a king.
+    """
+    if re.match(r"\.\s+[A-Z]", after) and not re.match(
+            r"\.\s+" + _EN_STARTER, after):
+        return False
+    if letter == "I" and re.match(r"'|\s+[a-z]", after):
+        return bool(_EN_TITLE_RE.search(before))
+    return True
+
+
 def _pass_d_roman_in_context(text: str) -> str:
-    """Expand Roman numerals only when preceded by a context word."""
+    """Expand Roman numerals that are certain or follow a context word."""
+    text = re.sub(r"\bWW(I{1,2})\b", r"World War \1", text)
+
     def repl(m: re.Match[str]) -> str:
         roman = m.group(1)
         # Look at the preceding word.
         start = m.start()
         # Walk back over whitespace + capture the prior word.
-        before = text[:start].rstrip()
-        prev_word_match = re.search(r"([A-Za-z]+)\s*$", before)
-        if not prev_word_match:
-            return roman  # no context — leave it
-        prev_word = prev_word_match.group(1)
-
+        before = text[max(0, start - 64):start].rstrip()
+        after = text[m.end():m.end() + 40]
         n = _roman_to_int(roman)
-        if n is None:
+        if n and re.match(r"(?:st|nd|rd|th)?[\s-]+[Cc]entur", after):
+            return _ordinal_word(n)
+        prev_word_match = re.search(r"([A-Za-z]+)\s*$", before)
+        prev_word = prev_word_match.group(1) if prev_word_match else "-"
+
+        # A single C, D, L or M is a letter: "Section C", "John D. Smith".
+        if n is None or roman in {"C", "D", "L", "M"}:
             return roman
 
         cardinal_ctx, regnal_ctx = _load_roman_contexts()
-        if prev_word in regnal_ctx:
+        # Headings are often in capitals: "CHAPTER IV".
+        name = prev_word.capitalize()
+        if name in regnal_ctx and prev_word[0].isupper():
+            if len(roman) == 1 and not _is_regnal(roman, before, after):
+                return roman
             return f"the {_ordinal_word(n)}"
-        if prev_word in cardinal_ctx:
+        if name in cardinal_ctx and (prev_word[0].isupper() or len(roman) > 1):
+            if roman == "I" and re.match(r"\s+[a-z]", after) and re.search(
+                    r"\b(?:this|that|the|each|every)\s+\w+$", before,
+                    re.IGNORECASE):
+                return roman  # "In this Chapter I examine ..."
+            return _cardinal_word(n)
+        # Nothing else is written like these: "Rocky III", "III. Methods".
+        # IV, VI, IX, XI, XX and XXX may be letters.
+        if len(roman) > 1 and set(roman) <= set("IVX") and roman not in {
+                "IV", "VI", "IX", "XI", "XX", "XXX"}:
+            if prev_word[0].isupper() and re.match(r"\s+of\b|'s\b", after):
+                return f"the {_ordinal_word(n)}"  # "Attalus III of Pergamon"
             return _cardinal_word(n)
         return roman  # not a recognized context — leave it
 
@@ -291,13 +406,14 @@ def _pass_d_roman_in_context(text: str) -> str:
 # Pass E — ordinal digit forms
 # ---------------------------------------------------------------------------
 
-_EN_ORDINAL_RE = re.compile(r"\b(\d+)(st|nd|rd|th)\b", flags=re.IGNORECASE)
+_EN_ORDINAL_RE = re.compile(
+    r"(?<![\w.,])(\d{1,3}(?:,\d{3})+|\d+)(st|nd|rd|th)\b",
+    flags=re.IGNORECASE)
 
 
 def _pass_e_ordinal_digits(text: str) -> str:
     def repl(m: re.Match[str]) -> str:
-        n = int(m.group(1))
-        return _ordinal_word(n)
+        return _ordinal_word(int(m.group(1).replace(",", "")))
     return _EN_ORDINAL_RE.sub(repl, text)
 
 
@@ -315,11 +431,42 @@ _EN_YEAR_RANGE = re.compile(
 )
 _EN_DECADE_S = re.compile(r"\b(1\d{3}|20\d{2})s\b")
 _EN_DECADE_APOS = re.compile(r"'(\d{2})s\b")
+# What is counted is no year: "1500 people", "between 1200 and 1500 people".
+_COUNTED = (
+    r"\s+(?:people|men|women|children|persons?|soldiers|troops|members|votes"
+    r"|words?|pages?|copies|miles?|met(?:er|re)s?|feet|foot|pounds|dollars"
+    r"|euros|tons|tonnes|calories?|square|times|days|hours|years|more|others?"
+    r"|or so|strong|horsepower|seats?)\b"
+)
+_NOT_A_YEAR = (
+    rf"(?![.,]\d)(?!{_COUNTED})(?!\s+(?:and|or|to)\s+[\d,]+{_COUNTED})")
 # Year preceded by a preposition or sentence start.
 _EN_YEAR_PREP_RE = re.compile(
     r"\b(in|by|of|since|until|from|to|around|circa|ca\.?|c\.|"
-    r"during|after|before|between)\s+(1\d{3}|20\d{2})\b",
+    r"during|after|before|between)\s+(1\d{3}|20\d{2})\b" + _NOT_A_YEAR,
     flags=re.IGNORECASE,
+)
+_YEAR = r"(1[1-9]\d{2}|20\d{2})\b" + _NOT_A_YEAR
+_EN_YEAR_SHORT_RANGE_RE = re.compile(r"\b(1[1-9]\d{2})-(\d{2})\b(?!-)")
+_EN_YEAR_CONTEXT_RES = (
+    # "May 1945", "Spring 1968", "the year 1945", "late 1944", "born 1889"
+    re.compile(
+        r"(\b(?:January|February|March|April|May|June|July|August|September"
+        r"|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?"
+        r"|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?|[Ss]pring|[Ss]ummer|[Aa]utumn"
+        r"|[Ff]all|[Ww]inter|[Yy]ears?|[Ee]arly|[Ll]ate|[Mm]id|[Bb]orn|[Dd]ied"
+        r"|[Pp]ublished|and|or),?[ -])" + _YEAR),
+    # "(1889)"
+    re.compile(r"(\((?:b\. |d\. |c\. )?)" + _YEAR + r"(?=\))"),
+    # "1945 was a hard year."
+    re.compile(
+        r"((?:^|[.!?][\"')]*\s+)[\"'(]?)" + _YEAR
+        + r"(?=\s+(?:was|is|had|saw|brought|marked|began|ended|would|will"
+        r"|turned|came|became)\b)", flags=re.MULTILINE),
+    # "the 1929 crash", "his 1932 novel"; a round number is a count
+    re.compile(
+        r"(\b(?:the|a|his|her|its|their|our|this|that) )(?!\d\d00)" + _YEAR
+        + r"(?=\s+[a-zA-Z])", flags=re.IGNORECASE),
 )
 
 
@@ -338,6 +485,13 @@ def _pass_f_years(text: str) -> str:
                   f"{_year_to_words(int(m.group(2)))}",
         text,
     )
+    # "the 1914-18 war"
+    text = _EN_YEAR_SHORT_RANGE_RE.sub(
+        lambda m: f"{_year_to_words(int(m.group(1)))} to "
+                  f"{_cardinal_word(int(m.group(2)))}"
+        if int(m.group(2)) > int(m.group(1)[2:]) else m.group(0),
+        text,
+    )
     # Decades: 1920s → "nineteen twenties"
     text = _EN_DECADE_S.sub(
         lambda m: _decade_to_words(int(m.group(1))),
@@ -353,6 +507,9 @@ def _pass_f_years(text: str) -> str:
         lambda m: f"{m.group(1)} {_year_to_words(int(m.group(2)))}",
         text,
     )
+    for pattern in _EN_YEAR_CONTEXT_RES:
+        text = pattern.sub(
+            lambda m: m.group(1) + _year_to_words(int(m.group(2))), text)
     return text
 
 
@@ -361,6 +518,8 @@ def _decade_to_words(year: int) -> str:
     century = year // 100
     decade = year % 100
     if decade == 0:
+        if century % 10:
+            return f"{_cardinal_word(century)} hundreds"
         return f"{_cardinal_word(century * 100)}s"
     base = _year_to_words(year)  # 'nineteen twenty'
     # Replace the last token with its plural decade form when possible.
@@ -423,13 +582,42 @@ _EN_AMOUNT_MAGNITUDES = {
     "K": "thousand", "M": "million", "B": "billion", "T": "trillion",
 }
 
-# Number with optional thousands separator and optional decimal part.
-_AMOUNT_FRAGMENT = r"\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?"
+_EN_MAGNITUDE_SUFFIXES = {
+    "k": "K", "m": "M", "mn": "M", "b": "B", "bn": "B", "t": "T", "tn": "T",
+    "thousand": "K", "million": "M", "billion": "B", "trillion": "T",
+}
 
-# "$1,234.56" / "$5" / "$1.5M"
+# Number with optional thousands separator and optional decimal part.
+_AMOUNT_FRAGMENT = AMOUNT
+
+# "$1,234.56" / "$5" / "$1.5M" / "£3 million" / "US$500"
 _EN_CURRENCY_SYMBOL_RE = re.compile(
-    r"([$£€¥₹₽])\s*(" + _AMOUNT_FRAGMENT + r")(K|M|B|T)?\b"
+    r"(?:\b(US|A|C|NZ|HK|S)(?=\$))?([$£€¥₹₽])\s*(" + _AMOUNT_FRAGMENT + r")"
+    r"(?:([KkBbTt]|[Mm][Nn]?|[Bb][Nn]|[Tt][Nn])(?![A-Za-z\d])"
+    r"|[ -](thousand|million|billion|trillion)\b)?"
 )
+# "5 €" / "50¢"
+_EN_CURRENCY_AFTER_RE = re.compile(
+    r"(?<![\w.,])(" + _AMOUNT_FRAGMENT
+    + r")\s?(?:(thousand|million|billion)\s)?([€£¢])(?!\s?\d)"
+)
+_EN_DOLLARS = {
+    "US": "US", "A": "Australian", "C": "Canadian", "NZ": "New Zealand",
+    "HK": "Hong Kong", "S": "Singapore",
+}
+# "a $10 bill": the amount describes the next word.
+_EN_ARTICLE_BEFORE_RE = re.compile(r"\b(?:an?|per)\s$", re.IGNORECASE)
+_EN_DESCRIBED_RE = re.compile(
+    r"-?\s?(?!(?:of|in|at|from|to|on|and|or|for|by|with|per|an?|the|is|was|are"
+    r"|were|away|apart|later|ago|before|after|into|under|over|above|below"
+    r"|than|that|which|as|if|but|each|every|when|while)\b)[a-z]{2,}")
+
+
+def _describes(text: str, start: int, end: int) -> bool:
+    return bool(_EN_ARTICLE_BEFORE_RE.search(text[max(0, start - 5):start])
+                and _EN_DESCRIBED_RE.match(text[end:end + 30]))
+
+
 # "5 USD" / "10.50 GBP"
 _EN_CURRENCY_CODE_RE = re.compile(
     r"\b(" + _AMOUNT_FRAGMENT + r")(K|M|B|T)?\s+(USD|GBP|EUR|JPY|INR)\b"
@@ -445,6 +633,8 @@ def _spoken_amount(amount_str: str) -> tuple[str, float]:
         return amount_str, 0.0
     if value == int(value):
         return _cardinal_word(int(value)), value
+    if clean.startswith("."):
+        clean = "0" + clean
     # Decimal — split into whole + fractional digits.
     whole, _, frac = clean.partition(".")
     whole_w = _cardinal_word(int(whole))
@@ -463,11 +653,13 @@ def _verbalize_currency(amount_str: str, magnitude: str | None,
         unit = plural  # "1.5 million dollars"
         return f"{spoken} {mag_word} {unit}"
     # Cents-style decimal: "$5.99" → "five dollars and ninety nine cents".
-    if "." in amount_str and unit_words in (
+    # More decimals than that are a rate: "$0.003 per call".
+    decimals = amount_str.partition(".")[2]
+    if 0 < len(decimals) <= 2 and unit_words in (
             ("dollar", "dollars"), ("pound", "pounds"),
             ("euro", "euros")):
         whole_str, _, frac_str = amount_str.replace(",", "").partition(".")
-        whole = int(whole_str)
+        whole = int(whole_str or 0)
         # Pad/truncate to 2 fractional digits for cents.
         cents_str = (frac_str + "00")[:2]
         cents = int(cents_str)
@@ -487,16 +679,63 @@ def _verbalize_currency(amount_str: str, magnitude: str | None,
             return f"{whole_w} {unit}"
         cents_w = _cardinal_word(cents)
         sub_unit = sub_unit_plural if cents != 1 else sub_unit_singular
+        if whole == 0:
+            return f"{cents_w} {sub_unit}"
         return f"{whole_w} {unit} and {cents_w} {sub_unit}"
     unit = plural if value != 1 else singular
     return f"{spoken} {unit}"
 
 
+# "$20/month", "5 mg/kg": after a spoken unit the slash is "per".
+_EN_PER_WORDS = {
+    "sec": "second", "s": "second", "min": "minute", "hr": "hour",
+    "h": "hour", "yr": "year",
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _get_per_re() -> re.Pattern[str]:
+    spoken = {word.split()[-1] for pair in _load_units().values() for word in pair}
+    for pair in _EN_CURRENCY_SYMBOLS.values():
+        spoken.update(pair)
+    spoken |= {"cent", "cents", "pence"}
+    units = "|".join(sorted(map(re.escape, _load_units()), key=len, reverse=True))
+    return re.compile(
+        rf"\b({'|'.join(sorted(spoken, key=len, reverse=True))})/"
+        rf"(second|minute|hour|day|week|month|year|person|unit|sec|yr|h|{units})\b")
+
+
+def _say_per(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        token = m.group(2)
+        word = _EN_PER_WORDS.get(token)
+        if word is None:
+            word = _load_units().get(token, (token,))[0]
+        return f"{m.group(1)} per {word}"
+
+    return _get_per_re().sub(_repl, text)
+
+
 def _pass_l_currency(text: str) -> str:
     def repl_symbol(m: re.Match[str]) -> str:
-        symbol, amount, mag = m.group(1), m.group(2), m.group(3)
+        country, symbol, amount, suffix, word = m.groups()
+        mag = _EN_MAGNITUDE_SUFFIXES.get((suffix or word or "").lower())
         unit = _EN_CURRENCY_SYMBOLS[symbol]
+        if country:
+            unit = (f"{_EN_DOLLARS[country]} {unit[0]}",
+                    f"{_EN_DOLLARS[country]} {unit[1]}")
+        if _describes(text, m.start(), m.end()):
+            unit = (unit[0], unit[0])
         return _verbalize_currency(amount, mag, unit)
+
+    def repl_after(m: re.Match[str]) -> str:
+        amount, word, symbol = m.groups()
+        if symbol == "¢":
+            spoken, value = _spoken_amount(amount)
+            return f"{spoken} {'cent' if value == 1 else 'cents'}"
+        return _verbalize_currency(
+            amount, _EN_MAGNITUDE_SUFFIXES.get(word or ""),
+            _EN_CURRENCY_SYMBOLS[symbol])
 
     def repl_code(m: re.Match[str]) -> str:
         amount, mag, code = m.group(1), m.group(2), m.group(3)
@@ -505,7 +744,8 @@ def _pass_l_currency(text: str) -> str:
 
     text = _EN_CURRENCY_SYMBOL_RE.sub(repl_symbol, text)
     text = _EN_CURRENCY_CODE_RE.sub(repl_code, text)
-    return text
+    text = _EN_CURRENCY_AFTER_RE.sub(repl_after, text)
+    return _say_per(text)
 
 
 # ---------------------------------------------------------------------------
@@ -538,18 +778,25 @@ def _get_unit_re() -> re.Pattern[str]:
         # fires (the unit pass becomes a no-op).
         pattern = r"(?!x)x"
     return re.compile(
-        r"\b(" + _AMOUNT_FRAGMENT + r")\s*(" + pattern + r")\b",
+        r"(?<![\w.,])(" + _AMOUNT_FRAGMENT + r")([ \t]*)(" + pattern + r")\b"
+        r"(?:\.(?=\s+[a-z\d]))?",  # "10 ft. long"
         flags=re.IGNORECASE,
     )
+
+
 # Temperature needs separate treatment: "32 °F", "100°C".
 _EN_TEMP_RE = re.compile(
-    r"\b(" + _AMOUNT_FRAGMENT + r")\s*°\s*([CFK])\b"
+    r"(?<![\w.,])(" + _AMOUNT_FRAGMENT + r")\s*°\s*([CFK])\b"
 )
 _TEMP_UNIT = {
     "C": ("degree Celsius", "degrees Celsius"),
     "F": ("degree Fahrenheit", "degrees Fahrenheit"),
     "K": ("kelvin", "kelvin"),
 }
+
+
+_EN_LABEL_RE = re.compile(
+    r"\b(?:Room|Gate|Seat|Flat|Apt\.?|Apartment|Row|Unit|Suite|Exit)\s$", re.I)
 
 
 def _pass_m_units(text: str) -> str:
@@ -561,17 +808,26 @@ def _pass_m_units(text: str) -> str:
         return f"{spoken} {word}"
 
     def repl_unit(m: re.Match[str]) -> str:
-        amount, unit = m.group(1), m.group(2).lower()
-        units = _load_units().get(unit)
+        amount, space, written = m.groups()
+        if written in {"G", "M", "S"} or (written == "L" and (
+                not space or _EN_LABEL_RE.search(text[:m.start()][-12:]))):
+            # "10M users" is a count; "5G", "Room 5L" and "Gate 5M" are names.
+            if written == "M" and _EN_DESCRIBED_RE.match(
+                    text[m.end():m.end() + 30]):
+                return f"{_spoken_amount(amount)[0]} million"
+            return m.group(0)
+        if written.lower() == "ms" and written != "ms":
+            return m.group(0)
+        units = _load_units().get(written.lower())
         if units is None:
             return m.group(0)
         spoken, value = _spoken_amount(amount)
-        word = units[1] if value != 1 else units[0]
-        return f"{spoken} {word}"
+        one = value == 1 or _describes(text, m.start(), m.end())
+        return f"{spoken} {units[0] if one else units[1]}"
 
     text = _EN_TEMP_RE.sub(repl_temp, text)
     text = _get_unit_re().sub(repl_unit, text)
-    return text
+    return _say_per(text)
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +846,19 @@ _EN_VERSION_RE = re.compile(r"\b\d+(?:\.\d+){2,}\b")
 # to remove. ISO dates and phone numbers are already claimed by their own
 # passes before this runs, so widening does not reach them.
 _EN_RANGE_RE = re.compile(r"\b(\d{1,6})-(\d{1,6})\b")
+
+
+def _range_words(m: re.Match[str]) -> str:
+    """"42-45" and "184-8" have a "to"; "50-50" and "747-400" do not."""
+    first, last = int(m.group(1)), int(m.group(2))
+    if first == last or first > last > 99:
+        return f"{m.group(1)} {m.group(2)}"
+    return f"{m.group(1)} to {m.group(2)}"
+
+
+# "Figure 3a", "1080p", "H2O": the letters would be welded to a number word.
+_EN_DIGIT_LETTER_RE = re.compile(
+    r"(?<=\d)(?=[A-Za-z])|(?<=[A-Za-z])(?=\d)")
 
 _EN_RATIO_RE = re.compile(r"\b(\d{1,3}):(\d{1,3})\b")
 
@@ -676,9 +945,12 @@ def _pass_n_time(text: str) -> str:
 # identifier into arithmetic: `COVID-19` was read as "C O V I Dminus
 # nineteen", `T-1000` as "Tminus one thousand". The hyphen in those is a
 # compound boundary, not a sign.
-_MINUS = r"(?:(?<![A-Za-z])-)?"
-_EN_CARDINAL_RE = re.compile(r"(?<![\d.])" + _MINUS + r"\d{1,3}(?:,\d{3})+(?![\d.])"
-                              r"|(?<![\d.])" + _MINUS + r"\d+(?![\d.])")
+_MINUS = r"(?:(?<![A-Za-z%°\-])-)?"
+# The number may end a sentence; it must not be cut off inside a longer one.
+_NUMBER_END = r"(?!\d|\.\d|,\d{3}(?!\d))"
+_EN_CARDINAL_RE = re.compile(
+    r"(?<![\d.])" + _MINUS + r"\d{1,3}(?:,\d{3})+" + _NUMBER_END
+    + r"|(?<![\d.])" + _MINUS + r"\d+" + _NUMBER_END)
 
 
 def _pass_g_cardinal(text: str) -> str:
@@ -701,16 +973,21 @@ def _pass_g_cardinal(text: str) -> str:
 # Pass H — decimals
 # ---------------------------------------------------------------------------
 
-_EN_DECIMAL_RE = re.compile(r"(?<!\d)(-?)(\d+)\.(\d+)(?!\d)")
+_EN_DECIMAL_RE = re.compile(
+    r"(?<![\d,])(-?)(\d{1,3}(?:,\d{3})+|\d+)\.(\d+)(?!\d)")
+_EN_BARE_DECIMAL_RE = re.compile(r"(?<![\w.,])\.(\d+)(?!\d)")  # "a .38"
 
 
 def _pass_h_decimals(text: str) -> str:
     def repl(m: re.Match[str]) -> str:
         sign, whole, frac = m.group(1), m.group(2), m.group(3)
-        whole_word = _cardinal_word(int(whole))
+        whole_word = _cardinal_word(int(whole.replace(",", "")))
         frac_words = " ".join(_cardinal_word(int(d)) for d in frac)
         prefix = "minus " if sign == "-" else ""
         return f"{prefix}{whole_word} point {frac_words}"
+    text = _EN_BARE_DECIMAL_RE.sub(
+        lambda m: "point " + " ".join(_cardinal_word(int(d)) for d in m.group(1)),
+        text)
     return _EN_DECIMAL_RE.sub(repl, text)
 
 
@@ -748,6 +1025,10 @@ def _pass_i_fractions(text: str) -> str:
             return m.group(0)
 
         den_word = _FRACTION_DENOMINATORS.get(den)
+        # "8/10" is a score and "5/12" a date; "3/16 inch" is a fraction.
+        if den > 8 and num != 1 and not re.match(
+                r"[ -](?:of|inch|inches)\b|[\"']", m.string[m.end():m.end() + 8]):
+            den_word = None
         if den_word is None or num >= den:
             # A pair, not a fraction. Separate the halves so the cardinal
             # pass reads each as its own number.
@@ -764,7 +1045,7 @@ def _pass_i_fractions(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 # Collapse "word . " → "word. " and " ." → "."
-_EN_LOOSE_PERIOD_RE = re.compile(r"\s+\.")
+_EN_LOOSE_PERIOD_RE = re.compile(r"\s+\.(?!\d)")
 
 
 def _pass_j_periods(text: str) -> str:
@@ -822,6 +1103,11 @@ def normalize_english_text(
           ``MCM`` are valid Roman numerals AND look like acronyms. Pass D
           gets first crack so ``Chapter IV`` becomes ``Chapter four``
           before the acronym pass would read them letter-by-letter.
+        - T (typed numbers) runs after R and before Q: it needs ``-``,
+          ``%``, ``+`` and ``½`` as signs, and Q turns them into words.
+        - M (units) must run before S, which would spell ``16 GB`` as
+          ``16 G B``. O (dates) must run before E, which would take the
+          day out of ``June 6th, 1944``.
         - E (ordinal digits) must run before F and G: Pass E owns forms
           like ``1st``, ``21st``, ``2nd``. If F or G ran first the bare
           ``1``/``21``/``2`` would be expanded as a year or cardinal and
@@ -885,6 +1171,9 @@ def normalize_english_text(
     # `Mr.` or `etc.` that share the period character.
     from src._en_pass_r_urls import _pass_r_urls_emails
     text = _pass_r_urls_emails(text)
+    # Pass T: times, decades, fractions, ranges and codes, while their
+    # signs are still in the text.
+    text = _pass_t_typed_numbers(text)
     # Pass Q — symbol expansion (−, ×, ±, ≈, +, = …). After R so a query
     # string's `=` and `+` are inside an already-verbalised URL span
     # instead of being read as arithmetic; before L/M/G so `−90` reaches
@@ -900,16 +1189,18 @@ def normalize_english_text(
     # typed pattern has to claim its text before the generic sweep runs,
     # which is the same rule the Phase 2 comment below states for F and G.
     text = _pass_l_currency(text)
+    # Units before the acronyms, which would spell "16 GB" as "16 G B".
+    text = _pass_m_units(text)
+    text = _pass_n_time(text)
+    # Dates before the ordinals: "June 6th, 1944".
+    from src._en_pass_o_dates import _pass_o_dates  # lazy: avoid circular import
+    text = _pass_o_dates(text)
+    text = _pass_e_ordinal_digits(text)
+    text = _EN_DIGIT_LETTER_RE.sub(" ", text)
     # Acronyms after D so `IV`, `XII` etc. (handled by Pass D as Roman
     # numerals when in a regnal/cardinal context) aren't pre-empted.
     from src._en_pass_s_acronyms import _pass_s_acronyms
     text = _pass_s_acronyms(text)
-    text = _pass_e_ordinal_digits(text)
-    # Phase 2 typed-number passes — must run BEFORE the broad year /
-    # cardinal / decimal sweeps so units, times, etc. consume their
-    # digits with the correct context.
-    text = _pass_m_units(text)
-    text = _pass_n_time(text)
     # Pass Q2 — colon ratios ("the input:output ratio is 1:5"). Pass G
     # would expand each side independently and leave the colon standing
     # between two number words ("one:five"). English reads a ratio as
@@ -922,8 +1213,6 @@ def normalize_english_text(
     text = _EN_WORD_COLON_RE.sub(" ", text)
     # Pass W — version numbers, after O (dates) and before H (decimals).
     text = _EN_VERSION_RE.sub(lambda m: m.group(0).replace(".", " point "), text)
-    from src._en_pass_o_dates import _pass_o_dates  # lazy: avoid circular import
-    text = _pass_o_dates(text)
     # Telephone before G so phone-shaped digit groups don't get cardinal-read.
     from src._en_pass_p_telephone import _pass_p_telephone
     text = _pass_p_telephone(text)
@@ -941,7 +1230,7 @@ def normalize_english_text(
     # clear a three-part chain, and the loop is bounded because every pass
     # removes at least one dash.
     for _ in range(4):
-        rewritten = _EN_RANGE_RE.sub(r"\1 to \2", text)
+        rewritten = _EN_RANGE_RE.sub(_range_words, text)
         if rewritten == text:
             break
         text = rewritten

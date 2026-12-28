@@ -136,7 +136,7 @@ _COMPARISONS = (
     (re.compile(r"[~∼](?=\s*\d)"), ("about", "noin")),
     (re.compile(r"(?<=\d)\s?°(?!\s?[CFK]\b)"), ("degrees", "astetta")),
     (re.compile(r"(?<=\w)\s*&\s*(?=\w)"), ("and", "ja")),
-    (re.compile(r"\s?%"), ("percent", "prosenttia")),
+    (re.compile(r"(?<=[\w)])\s?%"), ("percent", "prosenttia")),
     (re.compile(r"\s?‰"), ("per mille", "promillea")),
     (re.compile(r"#(?=\d)"), ("number", "numero")),
 )

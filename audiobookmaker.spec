@@ -315,6 +315,7 @@ datas += [
     (os.path.join('src', '_en_pass_p_telephone.py'), 'src'),
     (os.path.join('src', '_en_pass_r_urls.py'), 'src'),
     (os.path.join('src', '_en_pass_s_acronyms.py'), 'src'),
+    (os.path.join('src', '_en_pass_t_typed.py'), 'src'),
     (os.path.join('src', 'tts_chunking.py'), 'src'),
     (os.path.join('src', 'process_lock.py'), 'src'),
     (os.path.join('src', 'take_scoring.py'), 'src'),
