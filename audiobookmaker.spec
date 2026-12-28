@@ -322,6 +322,7 @@ datas += [
     (os.path.join('src', 'process_lock.py'), 'src'),
     (os.path.join('src', 'take_scoring.py'), 'src'),
     (os.path.join('src', 'tts_audio.py'), 'src'),
+    (os.path.join('src', 'file_moves.py'), 'src'),
     (os.path.join('src', 'pdf_parser.py'), 'src'),
     (os.path.join('src', 'ocr_path.py'), 'src'),
     (os.path.join('src', 'epub_parser.py'), 'src'),

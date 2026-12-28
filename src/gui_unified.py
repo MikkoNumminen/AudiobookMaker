@@ -49,7 +49,8 @@ from src.gui_builders import (
     build_header_bar,
     build_settings_frame,
 )
-from src.gui_synth_mixin import SynthMixin
+from src.file_moves import copy_into_place
+from src.gui_synth_mixin import MAX_CHUNK_CHARS, MIN_CHUNK_CHARS, SynthMixin
 from src.gui_update_mixin import UpdateMixin
 from src.ffmpeg_path import get_ffmpeg_dir, setup_ffmpeg_path
 from src.launcher_bridge import ChatterboxRunner, ProgressEvent
@@ -295,6 +296,12 @@ _STRINGS = {
         "resume_reference_changed": "Referenssiäänen tiedosto on muuttunut keskeytyneen muunnoksen jälkeen: {path}. Jatkaminen vaihtaisi äänen kesken kirjan. Palauta alkuperäinen tiedosto tai aloita alusta.",
         "resume_source_missing": "Alkuperäistä tiedostoa ei löydy enää: {path}",
         "resume_language_changed": "Kieli on eri kuin keskeytyneessä muunnoksessa ({saved}). Jatkaminen sekoittaisi kaksi ääntä. Vaihda kieleksi {saved} tai aloita alusta.",
+        "resume_must_restart": "Keskeytyneessä muunnoksessa osan pituus oli {saved} merkkiä. Sitä ei voi enää käyttää, koska niin pitkistä osista jäi puhetta pois. Muunnos on aloitettava alusta.",
+        "resume_in_other_window": "Tätä muunnosta tehdään parhaillaan toisessa AudiobookMaker-ikkunassa.",
+        "resume_folder_missing": "Keskeytyneen muunnoksen kansiota ei löydy: {folder}. Valitse tallennuspaikaksi kansio, jossa valmiit osat ovat nyt, ja paina Jatka uudelleen.",
+        "resume_retry_refused": "Automaattista uudelleenyritystä ei tehty. {reason}",
+        "resume_pack_missing": "Keskeytyneen muunnoksen äänipakettia ei löydy: {path}",
+        "final_copy_failed": "Äänikirja on valmis, mutta sitä ei voitu tallentaa paikkaan {target} ({error}). Valmis tiedosto on tässä: {path}",
         "loading_engine": "Ladataan moottoria\u2026 (ensimm\u00e4inen kerta lataa mallit, voi kest\u00e4\u00e4 minuutteja)",
         "gpu_fallback_title": "N\u00e4yt\u00f6nohjain ei toimi t\u00e4m\u00e4n asennuksen kanssa",
         "gpu_fallback_msg": (
@@ -357,7 +364,7 @@ _STRINGS = {
         "listen_error": "Listen error: {error}",
         "generic_error": "\u2718 Virhe: {error}",
         "disk_space_log": "\u2718 Levytilaa ei riitä: vapaa {free} MB, tarvitaan ~{need} MB",
-        "disk_space_msg": "Levytila ei riitä.\n\nVapaa: {free} MB\nTarvitaan: ~{need} MB\n\nTilaa tarvitaan tallennuskansion levyllä ja Windowsin väliaikaiskansion levyllä. Vapauta tilaa tai valitse toinen tallennuspaikka.",
+        "disk_space_msg": "Levytila ei riitä.\n\nVapaa: {free} MB\nTarvitaan: ~{need} MB\n\nTilaa tarvitaan tallennuskansion levyllä ja Windowsin väliaikaiskansion levyllä. Vapauta tilaa tai valitse toinen tallennuspaikka.\n\nMuunnos voi pysähtyä kesken. Aloitetaanko silti?",
         "pdf_selected": "PDF valittu.",
         "chatterbox_venv_missing": "Chatterbox-moottoria ei ole asennettu. Asenna se ikkunan oikeasta yläkulmasta löytyvällä \"Asenna moottoreita…\" -painikkeella.",
         "ocr_reading": "Luetaan skannattuja sivuja. Tämä voi kestää useita minuutteja.",
@@ -381,7 +388,6 @@ _STRINGS = {
         "output_dir_away": "Tallennuskansioon {folder} ei saada yhteyttä. Uudet tiedostot menevät sovelluksen omaan kansioon.",
         "cleanup_failed": "Siivous epäonnistui: {error}",
         "resume_replace_text": "Jatkaminen korvaa tekstikentän nykyisen tekstin keskeytyneen muunnoksen tekstillä. Jatketaanko?",
-        "resume_input_changed": "Automaattista uudelleenyritystä ei tehty, koska valitsit muuta muunnettavaa. Jatka-painike jatkaa keskeytynyttä muunnosta.",
         "close_while_converting": "Muunnos on kesken. Jos suljet sovelluksen, muunnos keskeytyy. Suljetaanko?",
         "close_while_installing": "Moottorin asennus on kesken. Jos suljet sovelluksen, asennus keskeytyy. Suljetaanko?",
         "output_missing": "Muunnos valmistui, mutta äänikirjaa ei löytynyt. Tiedostot ovat kansiossa {folder}.",
@@ -482,6 +488,12 @@ _STRINGS = {
         "resume_reference_changed": "The reference audio file has changed since the unfinished conversion: {path}. Continuing would change the voice partway through the book. Put the original file back or start over.",
         "resume_source_missing": "The original file is no longer there: {path}",
         "resume_language_changed": "The language differs from the unfinished conversion ({saved}). Continuing would mix two voices. Switch back to {saved} or start over.",
+        "resume_must_restart": "The unfinished conversion used a part length of {saved} characters. That length can no longer be used, because speech went missing from parts that long. The conversion has to be started over.",
+        "resume_in_other_window": "Another AudiobookMaker window is working on this conversion right now.",
+        "resume_folder_missing": "The folder of the unfinished conversion is not there: {folder}. Choose the folder that has the finished parts now as the save folder and press Continue again.",
+        "resume_retry_refused": "There was no automatic retry. {reason}",
+        "resume_pack_missing": "The voice pack of the unfinished conversion is not there: {path}",
+        "final_copy_failed": "The audiobook is finished, but it could not be saved as {target} ({error}). The finished file is here: {path}",
         "loading_engine": "Loading engine\u2026 (first run downloads models, can take a few minutes)",
         "gpu_fallback_title": "Graphics card does not work with this install",
         "gpu_fallback_msg": (
@@ -544,7 +556,7 @@ _STRINGS = {
         "listen_error": "Listen error: {error}",
         "generic_error": "\u2718 Error: {error}",
         "disk_space_log": "\u2718 Not enough disk space: free {free} MB, need ~{need} MB",
-        "disk_space_msg": "Not enough disk space.\n\nFree: {free} MB\nNeeded: ~{need} MB\n\nSpace is needed on the drive of the save folder and on the drive of the Windows temporary folder. Free some space or pick a different save location.",
+        "disk_space_msg": "Not enough disk space.\n\nFree: {free} MB\nNeeded: ~{need} MB\n\nSpace is needed on the drive of the save folder and on the drive of the Windows temporary folder. Free some space or pick a different save location.\n\nThe conversion may stop partway. Start it anyway?",
         "pdf_selected": "PDF selected.",
         "chatterbox_venv_missing": "Chatterbox engine is not installed. Install it via the \"Install engines…\" button in the top-right corner of the main window.",
         "ocr_reading": "Reading scanned pages. This can take several minutes.",
@@ -568,7 +580,6 @@ _STRINGS = {
         "output_dir_away": "The folder {folder} cannot be reached. New files go to the app's own folder.",
         "cleanup_failed": "Clean-up failed: {error}",
         "resume_replace_text": "Continuing replaces the text in the text box with the text of the unfinished conversion. Continue?",
-        "resume_input_changed": "There was no automatic retry, because you picked something else to convert. Continue carries on with the unfinished conversion.",
         "close_while_converting": "A conversion is running. Closing the app stops it. Close anyway?",
         "close_while_installing": "An engine is being installed. Closing the app stops the install. Close anyway?",
         "output_missing": "The conversion finished, but the audiobook was not found. Its files are in {folder}.",
@@ -768,6 +779,10 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._starting_job: Any = None
         # Where the job being continued keeps its finished chunks.
         self._resume_out_dir: Optional[str] = None
+        # How much of its speech that job has already (0..1).
+        self._resume_share: float = 0.0
+        # Why the finished audiobook is not under its name, "" when it is.
+        self._copy_problem: str = ""
 
         # Load persisted preferences.
         self._user_cfg = app_config.load()
@@ -779,6 +794,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # Character count of the picked book, and which book it belongs to.
         self._pending_ready_chars: Optional[int] = None
         self._pending_ready_path: Optional[str] = None
+        self._pending_ready_longest: Optional[int] = None  # longest chapter
 
         # Build all widgets.
         self._build_ui()
@@ -2175,10 +2191,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         def _worker() -> None:
             try:
                 book = parse_book(path, ocr=False)
-                chars = sum(len(ch.content) for ch in book.chapters)
+                lengths = [len(ch.content) for ch in book.chapters]
             except Exception:
                 return  # Silent: strip stays in its previous state.
-            self.after(0, lambda: self._apply_ready_estimate(path, chars))
+            self.after(0, lambda: self._apply_ready_estimate(
+                path, sum(lengths), max(lengths, default=0)))
 
         self._pending_ready_chars = None
         self._pending_ready_path = path
@@ -2186,12 +2203,15 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._set_status_strip("idle")  # no longer about this book
         threading.Thread(target=_worker, daemon=True, name="ready-estimate").start()
 
-    def _apply_ready_estimate(self, path: str, chars: int) -> None:
+    def _apply_ready_estimate(
+        self, path: str, chars: int, longest: Optional[int] = None,
+    ) -> None:
         """Store char count + refresh the strip on the main thread."""
         if path != self._pdf_path:
             return  # another book was picked while this one was read
         self._pending_ready_chars = chars
         self._pending_ready_path = path
+        self._pending_ready_longest = longest
         self._refresh_ready_status_strip()
 
     def _refresh_ready_status_strip(self) -> None:
@@ -3504,6 +3524,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
         self.after(self.POLL_INTERVAL_MS, self._pump_events)
 
+    def _text_length(self) -> int:
+        """Characters in what is about to be converted, 0 while unknown."""
+        if self._input_mode == "text":
+            return len(self._input_text())
+        if self._pending_ready_path == self._pdf_path:
+            return self._pending_ready_chars or 0
+        return 0
+
     def _note_reference_audio(self) -> None:
         """Say when a reference recording takes the place of the Voice."""
         engine = self._current_engine()
@@ -3539,21 +3567,24 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         disk_note = ""
         try:
             from src.system_checks import check_output_disk_space
-            if self._input_mode == "text":
-                text_len = len(self._input_text())
-            elif self._pending_ready_path == self._pdf_path:
-                text_len = self._pending_ready_chars or 0
-            else:
-                text_len = 0
+            per_chapter = (engine.supports_per_chapter
+                           and self._current_output_mode() == "chapters")
             ok, free_mb, need_mb = check_output_disk_space(
-                self._output_path, text_len, engine_id,
+                self._output_path, self._text_length(), engine_id,
+                made_share=self._resume_share,
+                longest_chapter=(self._pending_ready_longest
+                                 if per_chapter and self._input_mode == "pdf"
+                                 else None),
             )
             sizes = {"free": f"{free_mb:.0f}", "need": f"{need_mb:.0f}"}
             if not ok:
                 self._append_log_error(self._s("disk_space_log").format(**sizes))
-                messagebox.showerror(
-                    self._s("error"), self._s("disk_space_msg").format(**sizes))
-                return
+                # A question: finished parts of an earlier try may be on the
+                # drive already, and the estimate does not know about them.
+                if not messagebox.askyesno(
+                        self._s("error"),
+                        self._s("disk_space_msg").format(**sizes)):
+                    return
             disk_note = self._s("disk_space_ok").format(**sizes)
         except Exception as exc:
             self._append_log_warning(f"Disk check skipped: {exc}")
@@ -3819,6 +3850,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                             self._last_playable_path = saved
                         self._update_done_strip(saved)
                 self._log_skipped_chunks()
+                if self._copy_problem:
+                    problem = self._copy_problem
+                    self._status_label_val.configure(text=problem)
+                    self.after(0, lambda: messagebox.showwarning(
+                        self._s("error"), problem))
                 # Finished for real: nothing left to continue.
                 self._record_job_finished("done")
                 self._set_idle_state()
@@ -3935,13 +3971,16 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         try:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             _audio_player.get_player().release(dst_path)
-            shutil.copy2(src_path, dst_path)
+            copy_into_place(src_path, dst_path)
             self._append_log(f"Saved: {dst_path}")
             self._chatterbox_last_mp3 = ""
         except OSError as exc:
-            self._append_log_warning(f"Could not move output to {dst_path}: {exc}")
             # The audiobook is finished; say where it really is, and keep it.
-            self._run_target = str(src_path)
+            self._run_target = str(getattr(exc, "saved_as", src_path))
+            self._copy_problem = self._s("final_copy_failed").format(
+                target=dst_path, path=self._run_target,
+                error=exc.strerror or exc)
+            self._append_log_warning(self._copy_problem)
             plan = self.__dict__.get("_chatterbox_plan")
             if plan is not None:
                 plan.cleanup_dirs.clear()
@@ -4169,7 +4208,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             chunk_chars=self._chunk_chars(),
             voice_pack_path=str(pack.root) if pack is not None else None,
             input_mode=self._input_mode,
-            pdf_path=str(self._pdf_path) if self._pdf_path else None,
+            pdf_path=(str(self._pdf_path)
+                      if self._pdf_path and self._input_mode == "pdf" else None),
+            text_chars=self._text_length(),
             input_text=(
                 self._input_text() or None if self._input_mode == "text" else None
             ),
@@ -4197,7 +4238,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         state.out_dir = str(getattr(plan, "out_dir", "") or "") or None
         self._pending_auto_retries = state.auto_retries
         self._job_state = state
-        job_state.save(state)
+        job_state.start(state)
         self._resume_cache_valid = False  # a new job exists on disk
 
     def _record_job_progress(self, done: int, total: int) -> None:
@@ -4234,7 +4275,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             return
         state.status = status
         job_state.save(state)
-        job_state.clear()
+        job_state.forget(state)
         self._job_state = None
         self._pending_auto_retries = 0
         self._refresh_resume_affordance(reload=True)
@@ -4272,7 +4313,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             hint.grid_remove()
             return
 
-        name = Path(state.pdf_path).name if state.pdf_path else self._s("tab_text")
+        name = (Path(state.pdf_path).name
+                if state.input_mode == "pdf" and state.pdf_path
+                else self._s("tab_text"))
         if state.total_chunks > 0:
             text = self._s("resume_available").format(
                 name=name, done=state.total_done, total=state.total_chunks
@@ -4296,12 +4339,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         for different words. Refuse rather than make either: nobody notices
         until they are listening to it.
         """
-        from src import job_state
-
-        if state.input_mode == "pdf" and (
-            not state.pdf_path or not os.path.isfile(state.pdf_path)
-        ):
-            return self._s("resume_source_missing").format(path=state.pdf_path)
+        problem = self._what_is_missing(state)
+        if problem:
+            return problem
         current_lang = self._current_language() or ""
         if state.language and current_lang and current_lang != state.language:
             return self._s("resume_language_changed").format(saved=state.language)
@@ -4313,6 +4353,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if (state.engine_id and state.engine_id != self._current_engine_id()
                 or (state.voice_pack_path or None) != current_pack):
             return self._s("resume_voice_changed")
+        return ""
+
+    def _what_is_missing(self, state: Any) -> str:
+        """What the unfinished job needs and can no longer have, "" if nothing."""
+        from src import job_state
+
+        if state.input_mode == "pdf" and (
+            not state.pdf_path or not os.path.isfile(state.pdf_path)
+        ):
+            return self._s("resume_source_missing").format(path=state.pdf_path)
+        if not self._part_length_allowed(state):
+            return self._s("resume_must_restart").format(saved=state.chunk_chars)
         # The reference recording is the voice, so it is restored rather than
         # compared: the user may have cleared or replaced the field since.
         if state.reference_audio:
@@ -4325,13 +4377,18 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                     path=state.reference_audio)
         return ""
 
-    def _on_continue_click(self, auto: bool = False) -> None:
+    @staticmethod
+    def _part_length_allowed(state: Any) -> bool:
+        """Versions up to 3.24 allowed up to 1000 characters. The engine would
+        cut the text again and find none of the old parts."""
+        return not state.chunk_chars or (
+            MIN_CHUNK_CHARS <= state.chunk_chars <= MAX_CHUNK_CHARS)
+
+    def _on_continue_click(self) -> None:
         """Restore the unfinished job and run it again.
 
         Deliberately re-runs rather than doing anything clever: the runner's
         chunk cache makes a re-run a resume, provided the arguments match.
-        *auto* is the scheduled retry: nobody pressed anything, so a refusal
-        goes to the status line instead of a dialog.
         """
         from src import job_state
 
@@ -4339,30 +4396,39 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if self._synth_running:
             return
 
-        # load(), not load_resumable(): a job whose source file has since been
-        # moved or deleted still needs to produce an explanation rather than a
-        # button that does nothing when clicked.
-        state = job_state.load()
+        # The job on the button, read again. Not load_resumable(): one whose
+        # source file has since been moved or deleted still needs to produce
+        # an explanation rather than a button that does nothing when clicked.
+        shown = self._resume_cache if self._resume_cache_valid else None
+        state = job_state.load_job(shown.job_id) if shown else job_state.load()
         if state is None:
+            self._refresh_resume_affordance(reload=True)
+            return
+        if job_state.runs_elsewhere(state):
+            messagebox.showinfo(
+                self._s("continue_btn"), self._s("resume_in_other_window"))
             self._refresh_resume_affordance(reload=True)
             return
 
         # Check first, touch the widgets after: a refused Continue must leave
         # the window as it was.
         problem = self._why_not_continue(state)
+        target, out_dir = self._where_to_continue(state)
+        if not problem and target is None:
+            problem = self._s("resume_folder_missing").format(
+                folder=Path(state.output_path_hint).parent)
         if problem:
-            if auto:
-                self._append_log_warning(problem)
-                self._status_label_val.configure(text=problem)
-            else:
-                messagebox.showerror(self._s("error"), problem)
-            if state.input_mode == "pdf" and not os.path.isfile(state.pdf_path or "") \
-                    and os.path.isdir(os.path.dirname(state.pdf_path or ".")):
-                # Deleted. On a drive that is only away the job can wait.
-                job_state.clear()
+            messagebox.showerror(self._s("error"), problem)
+            deleted = (
+                state.input_mode == "pdf"
+                and not os.path.isfile(state.pdf_path or "")
+                # On a drive that is only away the job can wait.
+                and os.path.isdir(os.path.dirname(state.pdf_path or ".")))
+            if deleted or not self._part_length_allowed(state):
+                job_state.forget(state)
             self._refresh_resume_affordance(reload=True)
             return
-        if state.input_mode == "text" and not auto:
+        if state.input_mode == "text":
             typed = self._input_text()
             if typed and typed != (state.input_text or "").strip() and (
                 not messagebox.askyesno(
@@ -4389,6 +4455,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._text_widget.delete("1.0", tk.END)
                 self._text_widget.insert("1.0", state.input_text)
                 self._text_has_placeholder = False
+                self._text_widget.configure(text_color=("black", "white"))
         else:
             # Same widget updates the file browser performs, minus
             # _auto_output_path: the saved output path is restored below.
@@ -4400,11 +4467,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._ref_audio_var.set(state.reference_audio or "")
 
         # Restore the output path into the widget the unified app uses.
-        if state.output_path_hint:
-            self._output_path = state.output_path_hint
+        if target:
+            self._output_path = target
             self._out_entry.configure(state="normal")
             self._out_entry.delete(0, tk.END)
-            self._out_entry.insert(0, state.output_path_hint)
+            self._out_entry.insert(0, target)
             self._out_entry.configure(state="disabled")
 
         # Carry the retry count forward so a manual Continue of an
@@ -4415,16 +4482,33 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._resuming = True
         # The finished chunks are where the job put them, which is not
         # always next to the MP3. Anywhere else the run starts from zero.
-        self._resume_out_dir = state.out_dir
+        self._resume_out_dir = out_dir
+        self._resume_share = state.progress_fraction()
         self._on_convert_click()
         self._resume_out_dir = None
+        self._resume_share = 0.0
         if not self._synth_running:
             # Convert stopped before starting a run (a missing file, a
             # setting to fix): a later plain Convert is not a Continue.
             self._resuming = False
-            if auto:
-                self._status_label_val.configure(
-                    text=self._s("resume_auto_failed"))
+
+    def _where_to_continue(self, state: Any) -> tuple[Optional[str], Optional[str]]:
+        """The MP3 to make, and the folder with the job's finished parts.
+
+        Where the job was. When that folder is gone, for example a USB stick
+        with another drive letter, the one that the user has picked since;
+        ``(None, None)`` when they have not.
+        """
+        saved = state.output_path_hint
+        if not saved or os.path.isdir(os.path.dirname(saved)):
+            return saved or self._output_path or "", state.out_dir
+        chosen = os.path.dirname(self._output_path or "")
+        if not os.path.isdir(chosen):
+            return None, None
+        out_dir = state.out_dir
+        if not out_dir or not os.path.isdir(out_dir):
+            out_dir = chosen
+        return os.path.join(chosen, os.path.basename(saved)), out_dir
 
     def _auto_retry_or_offer_continue(self) -> bool:
         """Silently resume once; afterwards leave it to the user.
@@ -4446,10 +4530,6 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._refresh_resume_affordance(reload=True)
             return False
 
-        self._pending_auto_retries = state.auto_retries + 1
-        state.auto_retries = self._pending_auto_retries
-        job_state.save(state)
-
         # Return to idle FIRST. _on_convert_click refuses to start while
         # _synth_running is set, and nothing else clears it on this path: the
         # exit branch returns straight out of the pump without reaching the
@@ -4457,11 +4537,11 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         # retry without this left the app wedged forever — status stuck on
         # "retrying", Convert greyed out, pump dead, no way out but to kill it.
         # Strictly worse than the hang this whole branch was written to fix.
+        self._resume_cache_valid = False
         self._set_idle_state()
 
         message = self._s("resume_auto_retrying").format(
-            n=self._pending_auto_retries
-        )
+            n=state.auto_retries + 1)
         self._append_log(message)
         self._status_label_val.configure(text=message)
         # Off the event-pump call stack: this starts a new subprocess, which
@@ -4470,33 +4550,77 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         return True
 
     def _auto_retry(self, job_id: str) -> None:
-        """Run the scheduled retry, unless the user did something else first.
+        """Run the scheduled retry, unless the user started something else.
 
-        The app is idle during the pause, so by now another conversion or an
-        update may be running, or another job may have taken the saved slot.
+        The run is made from the saved job, not from what the window shows:
+        during a long conversion the user may already have picked the next
+        book, or another voice for it.
         """
         from src import job_state
 
-        saved = job_state.load()
-        if (self._synth_running or self._updating is not None
-                or saved is None or saved.job_id != job_id):
+        state = job_state.load_job(job_id)
+        if self._synth_running or self._updating is not None or state is None:
             logger.info("Automatic retry dropped: something else was started")
             self._refresh_resume_affordance(reload=True)
             return
-        if self._input_mode != saved.input_mode or (
-            self._input_text() != (saved.input_text or "").strip()
-            if saved.input_mode == "text"
-            else str(self._pdf_path) != saved.pdf_path
-        ):
-            # The user has moved on. Do not put the old book back over what
-            # they picked; Continue is there for it, retry still unused.
-            saved.auto_retries = 0
-            job_state.save(saved)
-            self._append_log_warning(self._s("resume_input_changed"))
-            self._status_label_val.configure(text=self._s("resume_input_changed"))
+        if self._listening:
+            self.after(2000, lambda: self._auto_retry(job_id))
+            return
+        problem = self._why_no_retry(state)
+        if problem:
+            # Nobody may be there to answer a dialog. The retry stays unused.
+            message = self._s("resume_retry_refused").format(reason=problem)
+            self._append_log_warning(message)
+            self._status_label_val.configure(text=message)
             self._refresh_resume_affordance(reload=True)
             return
-        self._on_continue_click(auto=True)
+
+        self._is_sample_run = False
+        self._sample_output_path = None
+        self._release_output_name()
+        target, lock = reserve_output_path(state.output_path_hint)
+        state.output_path_hint = target
+        state.auto_retries += 1
+        state.status = "running"
+        self._set_running_state()
+        self._output_lock = lock
+        self._run_target = target
+        self._run_name = Path(state.pdf_path).name if state.pdf_path else ""
+        self._resuming = True
+        self._append_log(self._s("resume_started"))
+        self._start_chatterbox_subprocess(job=state)
+        self.after(self.POLL_INTERVAL_MS, self._pump_events)
+
+    def _why_no_retry(self, state: Any) -> str:
+        """Why the saved job cannot run by itself now, "" when it can."""
+        from src.system_checks import check_output_disk_space
+        from src.tts_base import get_engine
+
+        if self._engine_install_in_progress():
+            return self._s("engine_installing_wait")
+        engine_id = state.engine_id or "chatterbox_grandmom"
+        engine = get_engine(engine_id)
+        if engine is None:
+            return self._s("engine_not_found")
+        status = engine.check_status()
+        if not status.available:
+            return f"{engine.display_name}: {status.reason}"
+        problem = self._what_is_missing(state)
+        if problem:
+            return problem
+        if state.voice_pack_path and not os.path.isdir(state.voice_pack_path):
+            return self._s("resume_pack_missing").format(
+                path=state.voice_pack_path)
+        folder = os.path.dirname(state.output_path_hint or "")
+        if not os.path.isdir(folder) or not can_write_to(folder):
+            return self._s("output_dir_read_only").format(folder=folder)
+        ok, free_mb, need_mb = check_output_disk_space(
+            state.output_path_hint, state.text_chars, engine_id,
+            made_share=state.progress_fraction())
+        if not ok:
+            return self._s("disk_space_log").format(
+                free=f"{free_mb:.0f}", need=f"{need_mb:.0f}")
+        return ""
 
     def _handle_runner_exit(self, ev) -> None:
         """Turn a runner subprocess death into a visible failure.
@@ -4618,6 +4742,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
     def _set_running_state(self) -> None:  # type: ignore[override]
         super()._set_running_state()
+        self._copy_problem = ""
         self._run_target = None
         self._run_target = self._current_run_target()
         self._run_name = (
@@ -4630,6 +4755,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._refresh_listen_btn_label()
         except Exception as exc:  # noqa: BLE001 — best-effort UI sync
             logger.debug("is_playing query failed: %s", exc)
+        self._refresh_resume_affordance()  # nothing to continue during a run
 
     def _set_idle_state(self) -> None:  # type: ignore[override]
         """Override mixin's idle transition to re-paint progressive-disclosure
@@ -4638,6 +4764,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         actually exists, and Convert / Make sample only when input + voice
         are configured. Runs once per run-end."""
         super()._set_idle_state()
+        from src import job_state
+        job_state.release_all()
         self._release_output_name()
         self._run_target = None
         self._starting_job = None

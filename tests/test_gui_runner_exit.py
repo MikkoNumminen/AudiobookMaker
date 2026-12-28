@@ -114,7 +114,7 @@ class TestDoneNeedsTheFile:
         app._chatterbox_runner = SimpleNamespace(out_dir=str(tmp_path))
         app._chatterbox_last_mp3 = str(made)
         app._output_path = str(tmp_path / "book.mp3")
-        with patch("src.gui_unified.shutil.copy2", side_effect=PermissionError):
+        with patch("src.gui_unified.copy_into_place", side_effect=PermissionError):
             app._finalize_chatterbox_output_if_needed()
         assert app._current_run_target() == str(made)
         # The next book must not be saved among the working files.

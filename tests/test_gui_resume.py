@@ -50,6 +50,7 @@ def app(_shared_app, clean_registry, tmp_path, monkeypatch):
     _shared_app._chatterbox_runner = None
     _shared_app._resume_cache_valid = False
     _shared_app._resume_cache = None
+    job_state.release_all()
     while not _shared_app._event_queue.empty():
         _shared_app._event_queue.get_nowait()
     return _shared_app
@@ -230,7 +231,7 @@ class TestContinueKeepsTheReferenceVoice:
 
 
 class TestAutoRetry:
-    @pytest.mark.parametrize("meanwhile", ["converting", "updating", "another job"])
+    @pytest.mark.parametrize("meanwhile", ["converting", "updating", "finished"])
     def test_dropped_when_something_else_was_started(self, app, tmp_path, meanwhile):
         app._job_state = _saved_job(tmp_path, job_id="first")
         with patch.object(app, "after") as after:
@@ -241,13 +242,13 @@ class TestAutoRetry:
         elif meanwhile == "updating":
             app._updating = object()
         else:
-            _saved_job(tmp_path, job_id="second")
+            job_state.forget(app._job_state)
         try:
-            with patch.object(app, "_on_continue_click") as resume:
+            with patch.object(app, "_start_chatterbox_subprocess") as run:
                 retry()
         finally:
             app._synth_running, app._updating = False, None
-        resume.assert_not_called()
+        run.assert_not_called()
 
     def test_a_new_conversion_gets_its_own_retry(self, app):
         """Only a Continue inherits the spent budget."""
@@ -274,10 +275,17 @@ class TestAutoRetry:
         assert after.call_count == 0
 
     def test_the_retry_is_recorded_so_the_budget_is_not_reset(self, app, tmp_path):
-        app._job_state = _saved_job(tmp_path, auto_retries=0)
+        app._job_state = _saved_job(tmp_path, auto_retries=0, job_id="j")
         with patch.object(app, "after"):
             app._auto_retry_or_offer_continue()
-        assert job_state.load().auto_retries == 1
+        # Not spent by the pause before it, only by a retry that starts.
+        assert job_state.load().auto_retries == 0
+        with patch.object(app, "_why_no_retry", return_value=""), \
+                patch.object(app, "_start_chatterbox_subprocess") as run, \
+                patch.object(app, "after"):
+            app._auto_retry("j")
+        app._set_idle_state()
+        assert run.call_args.kwargs["job"].auto_retries == 1
 
     def test_a_crashed_sample_never_starts_the_saved_book(self, app, tmp_path):
         # A sample records no job; the one on disk is an earlier book's.
@@ -359,17 +367,18 @@ class TestReviewRegressions:
 
     def test_the_scheduled_retry_actually_starts_a_run(self, app, tmp_path):
         """Run the scheduled callback for real instead of asserting it exists."""
-        app._job_state = _saved_job(tmp_path, auto_retries=0)
-        app._input_nb.set("Kirja")
-        app._pdf_path = app._job_state.pdf_path
+        app._job_state = _saved_job(tmp_path, auto_retries=0, job_id="j")
         app._synth_running = True
         scheduled = []
         with patch.object(app, "after", side_effect=lambda ms, fn: scheduled.append(fn)):
             app._auto_retry_or_offer_continue()
         assert scheduled, "no retry was scheduled"
-        with patch.object(app, "_on_convert_click") as convert:
+        with patch.object(app, "_why_no_retry", return_value=""), \
+                patch.object(app, "after"), \
+                patch.object(app, "_start_chatterbox_subprocess") as run:
             scheduled[0]()
-        assert convert.call_count == 1
+        app._set_idle_state()
+        assert run.call_count == 1
 
     def test_cancel_is_not_treated_as_a_crash(self, app, tmp_path):
         """Cancel also exits without a completion line, so it reaches the same

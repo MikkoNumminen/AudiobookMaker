@@ -182,12 +182,17 @@ def check_disk_space(path: str = "") -> DiskInfo:
 #
 # The MP3 is 128 kbit/s (16 kB a second). Edge keeps its MP3 parts and then
 # 24 kHz WAV copies of them, Piper two sets of 22 kHz WAV. Chatterbox keeps
-# its WAV parts next to the MP3, with one MP3 per chapter and one of it all.
+# its WAV parts next to the MP3, with one MP3 per chapter, one of it all and
+# the copy in the save folder.
 _BYTES_PER_CHAR = {
     "edge": (1070, 3600),
     "piper": (1070, 5900),
-    "chatterbox_grandmom": (8000, 0),
+    "chatterbox_grandmom": (9600, 0),
 }
+
+# The share of that which is Chatterbox's WAV parts. An unfinished conversion
+# has some of them already.
+CHATTERBOX_PART_BYTES_PER_CHAR = 6400
 
 
 def _size_per_char(engine_id: str) -> tuple[int, int]:
@@ -207,6 +212,9 @@ def check_output_disk_space(
     output_path: str,
     text_chars: int,
     engine_id: str = "edge",
+    *,
+    made_share: float = 0.0,
+    longest_chapter: Optional[int] = None,
 ) -> tuple[bool, float, float]:
     """Return (has_enough, free_mb, needed_mb) for a planned synthesis.
 
@@ -214,11 +222,18 @@ def check_output_disk_space(
     exist yet) and at the drive of the temporary folder. The numbers are
     those of the drive that is short, otherwise of the output drive. A drive
     whose free space cannot be read is not held against the run.
+
+    *made_share* (0..1) is how much of the speech an unfinished Chatterbox
+    conversion has on the drive already. *longest_chapter*, in characters, is
+    given for one MP3 per chapter: the working files are then one chapter's.
     """
-    output, temporary = (
-        max(0, text_chars) * size / BYTES_PER_MB
-        for size in _size_per_char(engine_id)
-    )
+    per_char, temporary_per_char = _size_per_char(engine_id)
+    chars = max(0, text_chars)
+    if temporary_per_char == 0:
+        per_char -= CHATTERBOX_PART_BYTES_PER_CHAR * min(1.0, max(0.0, made_share))
+    working = chars if longest_chapter is None else min(chars, longest_chapter)
+    output = chars * per_char / BYTES_PER_MB
+    temporary = working * temporary_per_char / BYTES_PER_MB
     temp_dir = tempfile.gettempdir()
     drives = [(output_path, output), (temp_dir, temporary)]
     if (os.path.splitdrive(os.path.abspath(output_path))[0].lower()

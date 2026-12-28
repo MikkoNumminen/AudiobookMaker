@@ -211,3 +211,55 @@ class TestConfigRootHasOneOwner:
     def test_job_dir_comes_from_app_config(self):
         from src.app_config import CONFIG_DIR
         assert job_state.JOB_DIR == CONFIG_DIR
+
+
+class TestSeveralJobs:
+    @pytest.fixture(autouse=True)
+    def _folder(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(job_state, "JOB_FILE", tmp_path / "last_job.json")
+        yield
+        job_state.release_all()
+
+    def _job(self, tmp_path, name, **fields):
+        book = tmp_path / name
+        book.write_bytes(b"x")
+        return JobState(pdf_path=str(book), job_id=name.split(".")[0], **fields)
+
+    def test_the_latest_one_is_offered_and_the_others_wait(self, tmp_path):
+        first, second = (self._job(tmp_path, n) for n in ("a.pdf", "b.pdf"))
+        job_state.start(first)
+        job_state.release_all()
+        job_state.start(second)
+        assert job_state.load_resumable().job_id == "b"
+        job_state.forget(second)
+        assert job_state.load_resumable().job_id == "a"
+
+    def test_a_new_try_at_the_same_book_replaces_the_old_job(self, tmp_path):
+        job_state.save(_pdf_job(tmp_path))                  # from 3.24
+        assert job_state.JOB_FILE.exists()
+        again = _pdf_job(tmp_path, job_id="new")
+        job_state.start(again)
+        assert not job_state.JOB_FILE.exists()
+        assert job_state.load().job_id == "new"
+
+    def test_a_job_with_a_live_lock_belongs_to_another_window(
+            self, tmp_path, monkeypatch):
+        job = self._job(tmp_path, "a.pdf")
+        job_state.start(job)
+        assert not job_state.runs_elsewhere(job)            # it is ours
+        with monkeypatch.context() as m:
+            m.setattr(job_state, "_held", {})               # as seen from outside
+            assert job_state.runs_elsewhere(job)
+            assert job_state.load_resumable() is None
+        job_state.release_all()
+        assert not job_state.runs_elsewhere(job)            # the window has gone
+        assert job_state.load_resumable().job_id == "a"
+
+    def test_old_jobs_do_not_pile_up(self, tmp_path):
+        for i in range(job_state._JOBS_KEPT + 3):
+            job_state.start(self._job(tmp_path, f"n{i}.pdf"))
+            job_state.release_all()
+        assert len(job_state._saved()) == job_state._JOBS_KEPT
+
+    def test_a_job_id_cannot_leave_the_folder(self, tmp_path):
+        assert job_state._file_of(JobState(job_id="../../x")) == job_state.JOB_FILE

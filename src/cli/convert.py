@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import json as _json
 import os
-import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -56,6 +55,7 @@ from src.cli._common import (
     saved_voice,
     validate_input_path,
 )
+from src.file_moves import copy_into_place
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -215,6 +215,20 @@ def run(args: argparse.Namespace, *, sample_text: Optional[str] = None) -> int:
 def _bad_input(message: str) -> int:
     print(f"Error: {message}", file=sys.stderr)
     return EXIT_BAD_INPUT
+
+
+def _share_made(output_path: str, input_path: str, text: str) -> float:
+    """How much of the speech an earlier Chatterbox run of this document left
+    on the drive (0..1), so that a second try is not refused for lack of the
+    space the first one took."""
+    from src.synthesis_orchestrator import stable_text_name
+    from src.system_checks import CHATTERBOX_PART_BYTES_PER_CHAR
+
+    made = 0
+    for name in {Path(input_path).stem, Path(stable_text_name(input_path, text)).stem}:
+        parts = Path(output_path).resolve().parent / name / ".chunks"
+        made += sum(f.stat().st_size for f in parts.glob("chunk_*.wav"))
+    return min(1.0, made / (CHATTERBOX_PART_BYTES_PER_CHAR * len(text)))
 
 
 def _is_finished(output_path: str, output_mode: str, input_path: str) -> bool:
@@ -515,6 +529,8 @@ def _run_inner(
             file=sys.stderr,
         )
     else:
+        longest: Optional[int] = None  # chapter, for one MP3 per chapter
+        made_share = 0.0
         if sample_text is not None:
             text_chars = len(sample_text)
         else:
@@ -522,7 +538,11 @@ def _run_inner(
                 from src.pdf_parser import EmptyPDFError
                 from src.synthesis_orchestrator import needs_ocr, parse_book
                 try:
-                    text = parse_book(input_path, ocr=False).full_text
+                    book = parse_book(input_path, ocr=False)
+                    text = book.full_text
+                    if output_mode == "per-chapter":
+                        longest = max((len(c.content) for c in book.chapters),
+                                      default=0)
                 except EmptyPDFError:
                     text = ""  # nothing but scans; OCR reads them later
                     if not needs_ocr(input_path):
@@ -533,9 +553,12 @@ def _run_inner(
                 return _bad_input(f"could not read {input_path}: {exc}")
             if not text.strip() and not scanned:
                 return _bad_input(f"there is no text in {input_path}")
+            if engine.uses_subprocess and text_chars and overwrite != "fresh":
+                made_share = _share_made(output_path, input_path, text)
         if text_chars > 0:
             ok, free_mb, need_mb = check_output_disk_space(
-                output_path, text_chars, engine_id
+                output_path, text_chars, engine_id,
+                made_share=made_share, longest_chapter=longest,
             )
             if not ok:
                 print(
@@ -780,9 +803,10 @@ def _run_chatterbox_marked(
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             if source.resolve() != target:
-                shutil.copy2(source, target)
+                copy_into_place(source, target)
         except OSError as exc:
             plan.cleanup_dirs.clear()
+            source = getattr(exc, "saved_as", source)
             print(f"Error: the audiobook is at {source}, but it could not be "
                   f"copied to {output_path}: {exc}", file=sys.stderr)
             return EXIT_RUNTIME

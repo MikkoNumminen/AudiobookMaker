@@ -16,6 +16,8 @@ from pathlib import Path
 
 from pydub import AudioSegment
 
+from src.file_moves import discard, move_into_place, part_path
+
 
 class AudioFormatMismatch(Exception):
     """Raised by :func:`combine_audio_files` when a chunk's sample rate,
@@ -129,6 +131,8 @@ def combine_audio_files(
         ValueError: If ``input_paths`` is empty.
         FileNotFoundError: If the ffmpeg executable cannot be located.
         RuntimeError: If the ffmpeg concat step exits non-zero.
+        FileInUseError: If ``output_path`` is open in another program. The
+            audio is then under the name in the error.
     """
     if not input_paths:
         raise ValueError("No audio files to combine.")
@@ -146,7 +150,7 @@ def combine_audio_files(
     import tempfile
 
     staging_dir = Path(tempfile.mkdtemp(prefix="abm_concat_"))
-    part_path = f"{output_path}.{os.getpid()}.part"
+    part = part_path(output_path)
     try:
         # Phase 1: trim each chunk and write to staging as WAV. We pick
         # the first chunk's stream parameters as the target for the whole
@@ -222,7 +226,7 @@ def combine_audio_files(
             "-c:a", "libmp3lame",
             "-b:a", "128k",
             "-f", "mp3",
-            part_path,
+            str(part),
         ]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         # 3 h upper bound: ffmpeg concat is mostly file-copy speed (seconds
@@ -244,7 +248,7 @@ def combine_audio_files(
             raise RuntimeError(
                 f"ffmpeg concat failed (exit {proc.returncode}): {stderr}"
             )
-        os.replace(part_path, output_path)
+        move_into_place(part, output_path)
     finally:
-        Path(part_path).unlink(missing_ok=True)
+        discard(part)
         shutil.rmtree(staging_dir, ignore_errors=True)

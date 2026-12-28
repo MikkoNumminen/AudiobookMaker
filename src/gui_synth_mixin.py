@@ -83,6 +83,10 @@ else:
     _Base = object
 
 
+# The engine drops speech from a chunk of more than about 540 characters.
+MIN_CHUNK_CHARS, MAX_CHUNK_CHARS = 100, 450
+
+
 class SynthMixin(_Base):
     """Mixin providing synthesis orchestration (in-process and subprocess).
 
@@ -186,14 +190,13 @@ class SynthMixin(_Base):
         """The Chatterbox chunk size to use.
 
         300 is the runner's own default. The box limits only its arrows, not
-        what is typed into it, and the engine drops speech from a chunk of
-        more than about 540 characters.
+        what is typed into it.
         """
         chunk_var = getattr(self, "_chunk_chars_var", None)
         if chunk_var is None:
             return 300
         try:
-            return max(100, min(450, int(chunk_var.get())))
+            return max(MIN_CHUNK_CHARS, min(MAX_CHUNK_CHARS, int(chunk_var.get())))
         except (ValueError, tk.TclError):
             return 300
 
@@ -203,6 +206,7 @@ class SynthMixin(_Base):
         self,
         text_override: Optional[str] = None,
         output_basename_override: Optional[str] = None,
+        job: Any = None,
     ) -> None:
         """Spawn the Chatterbox runner. ``text_override`` lets the
         sample flow inject a 500-char snippet without changing the
@@ -212,8 +216,28 @@ class SynthMixin(_Base):
         Widget state is captured on the main thread and frozen into a
         :class:`ChatterboxRequest`; the actual tempfile + argv assembly
         happens inside :func:`build_chatterbox_runner` in the orchestrator.
+
+        With *job*, a saved :class:`job_state.JobState`, that job is run
+        again and the widgets are not looked at.
         """
         from src.gui_unified import _REPO_ROOT
+        from src.synthesis_orchestrator import default_output_dir
+
+        if job is not None:
+            self._starting_job = job
+            self._build_and_launch(ChatterboxRequest(
+                input_mode=job.input_mode,
+                pdf_path=job.pdf_path,
+                input_text=job.input_text,
+                output_path_hint=(str(Path(job.out_dir) / "continued.mp3")
+                                  if job.out_dir else job.output_path_hint),
+                reference_audio=job.reference_audio,
+                chunk_chars=job.chunk_chars or 300,
+                language=job.language or "fi",
+                voice_pack_path=job.voice_pack_path,
+            ), _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py",
+                default_output_dir())
+            return
 
         # Gather widget state before handing off.
         content: Optional[str] = None
@@ -269,10 +293,15 @@ class SynthMixin(_Base):
         if text_override is None:
             self._starting_job = self._describe_job()
 
-        runner_script = _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py"
-        from src.synthesis_orchestrator import default_output_dir
-        default_out_dir = default_output_dir()
+        self._build_and_launch(
+            request, _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py",
+            default_output_dir())
 
+    def _build_and_launch(
+        self, request: ChatterboxRequest, runner_script: Path,
+        default_out_dir: Path,
+    ) -> None:
+        """Read the book of *request* and start its runner."""
         result: dict = {}
 
         def work() -> None:
@@ -305,8 +334,8 @@ class SynthMixin(_Base):
             self._set_idle_state()
             self._status_label_val.configure(text=self._s("cancelled"))
 
-        reads_book = bool(text_override is None and request.input_mode == "pdf"
-                          and request.pdf_path)
+        reads_book = bool(request.text_override is None
+                          and request.input_mode == "pdf" and request.pdf_path)
         if not reads_book:
             work()
             done()
