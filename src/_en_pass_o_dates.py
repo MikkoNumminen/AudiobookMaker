@@ -48,10 +48,18 @@ def _month_num_to_name() -> dict[int, str]:
 
 
 @functools.lru_cache(maxsize=1)
-def _date_month_first_re() -> re.Pattern[str]:
+def _month_pattern() -> str:
+    """A month as one group. Only a shortened one takes a full stop with it:
+    "He came on 5 May. 12 men waited"."""
     alt = "|".join(sorted(_load_months(), key=len, reverse=True))
+    full = "".join(rf"(?<!{name})" for name in _month_num_to_name().values())
+    return rf"({alt})\b(?:{full}\.)?"
+
+
+@functools.lru_cache(maxsize=1)
+def _date_month_first_re() -> re.Pattern[str]:
     return re.compile(
-        r"\b(" + alt + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?"
+        r"\b" + _month_pattern() + r"\s+(\d{1,2})(?:st|nd|rd|th)?"
         r"(?:\s*,?\s*(\d{4}))?\b(?!,\d{3}\b|[.:]\d)",
         flags=re.IGNORECASE,
     )
@@ -76,11 +84,9 @@ def _is_verb(month_word: str) -> bool:
 
 @functools.lru_cache(maxsize=1)
 def _date_day_first_re() -> re.Pattern[str]:
-    alt = "|".join(sorted(_load_months(), key=len, reverse=True))
     return re.compile(
         r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?"
-        r"(" + alt + r")\.?"
-        r"(?:\s+(\d{4}))?\b",
+        + _month_pattern() + r"(?:\s+(\d{4})\b)?",
         flags=re.IGNORECASE,
     )
 
@@ -91,6 +97,22 @@ _DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 # US-style "1/5/2020" or "01/05/2020" (month first). Year is required so
 # we don't eat arbitrary "1/5" fractions.
 _DATE_US_SLASH_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})\b(?!/)")
+
+
+# "31.12.2020", as written on the Continent
+_DATE_DOTTED_RE = re.compile(
+    r"(?<![\w.])(\d{1,2})\.(\d{1,2})\.(1\d{3}|20\d{2})(?![\w]|\.\d)")
+# "sets of 8/10/12 reps", but "born 12/5/84 in Turku"
+_COUNTED_AFTER_RE = re.compile(
+    r"\s(?!(?:in|at|to|on|by|for|from|with|when|while|and|or|but|as|the|an?|we"
+    r"|he|she|they|it|i|you|was|is|were|had|after|before|until|near|that)\b)[a-z]")
+# "In May 20 people died" counts people, "On May 20 people gathered" is a date.
+_MONTH_COUNT_RE = re.compile(
+    r"\s(?:people|men|women|children|persons?|soldiers|troops|members|of"
+    r"|passengers|workers|students|others?|more)\b")
+_BEFORE_DATE_RE = re.compile(
+    r"\b(?:the|an?|his|her|its|their|our|my|your|this|that|next|last)\s$",
+    re.IGNORECASE)
 
 
 def _day_ordinal(day: int) -> str:
@@ -152,6 +174,8 @@ def _pass_o_dates(text: str) -> str:
         day = int(m.group(2))
         year = int(m.group(3))
         if len(m.group(3)) == 2:
+            if _COUNTED_AFTER_RE.match(m.string, m.end()):
+                return " ".join(m.groups())
             year += 2000 if year < 40 else 1900
         if month > 12:  # "25/12/2020" can only be the day first
             month, day = day, month
@@ -161,6 +185,18 @@ def _pass_o_dates(text: str) -> str:
                             day_first=False)
 
     text = _DATE_US_SLASH_RE.sub(repl_us, text)
+
+    def repl_dotted(m: re.Match[str]) -> str:
+        day, month, year = map(int, m.groups())
+        if not _valid_day(day, month):
+            return m.group(0)
+        spoken = _spoken_date(_month_num_to_name()[month], day, year,
+                              day_first=True)
+        if _BEFORE_DATE_RE.search(m.string[max(0, m.start() - 6):m.start()]):
+            spoken = spoken.removeprefix("the ")
+        return spoken
+
+    text = _DATE_DOTTED_RE.sub(repl_dotted, text)
 
     # "3-5 March 2021" / "March 3-5, 2021".
     def spoken_range(first: str, last: str, month: str, year: str | None,
@@ -195,8 +231,8 @@ def _pass_o_dates(text: str) -> str:
             return m.group(0)
         year = int(year_tok) if year_tok else None
         spoken = _spoken_date(month_name, day, year, day_first=True)
-        # "the 6 June landings" has its own "the".
-        if m.string[max(0, m.start() - 4):m.start()].lower().endswith("the "):
+        # "the 6 June landings" and "a 4 July picnic" have their own.
+        if _BEFORE_DATE_RE.search(m.string[max(0, m.start() - 6):m.start()]):
             spoken = spoken.removeprefix("the ")
         return spoken
 
@@ -207,6 +243,10 @@ def _pass_o_dates(text: str) -> str:
         if _is_verb(m.group(1)):
             return m.group(0)
         month_token = m.group(1).lower()
+        if (m.group(3) is None and m.group(0)[-1].isdigit()
+                and m.string[max(0, m.start() - 3):m.start()].lower() == "in "
+                and _MONTH_COUNT_RE.match(m.string, m.end())):
+            return m.group(0)
         day = int(m.group(2))
         year_tok = m.group(3)
         entry = _load_months().get(month_token)

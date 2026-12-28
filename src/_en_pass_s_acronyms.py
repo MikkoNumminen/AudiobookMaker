@@ -39,40 +39,31 @@ def _load_whitelist() -> frozenset[str]:
     return frozenset(str(w) for w in raw)
 
 # Words that authors put in capitals for stress, in headings, at the start of
-# a chapter or as a speaker's name. Real acronyms (US, IT, WHO, SAT) are left
-# out on purpose.
-_ORDINARY_WORDS = frozenset("""
-a about above act after again all alone also always am an and angry any are
-as ask at away back bad be bed been best big black blood blue book both boy
-but by call came can car care child city close cold come cry dad dark day
-dead dear death did die do does dog don door down drink drive each earth eat
-eight end ends enter epic even ever every exit eye eyes face fact fall far
-fast father fear few fifth fight final find fire first five fly food for four
-free from full game gave get girl give go god gone good got great green had
-half hand hard has hate have he head hear heart hell hello help her here hey
-hide high him his hit hold home hope hot hour house how idea if in into is
-its joy june july just keep kill king know land last late law leave left less
-let lie life light like line list little live long look lord lose loss lost
-love low mad made make man many march may me mean men mind mine miss money
-month moon more most mother mouth move much must my name near never new news
-next nice night nine no noon nor not note notes nothing now of off oh okay old
-on once one only onto open or other our out over own page pain part party past
-peace place plan play poor power pray press push put queen quick quiet quit
-rain read real red rest rich right river road room run sad safe said sale same
-save saw say sea see self sell send seven shall she shoot short shot should
-show shut side sign sin sir sit six sleep slow small snow so some son song
-soon sorry soul sound south north east west speak stand star start stay still
-stone stop story such sun sure take talk tell ten test than thank that the
-their them then there these they thing think third this those three time tiny
-to today told too took town tree true truth try turn two uncle under until up
-upon use very voice wait wake walk wall want war was watch water way we week
-well went were wet what when where which while white whole whose why wide wife
-wild will wind wine wish with woman women wood word words work world worst
-would write wrong year yes yet you young your
-adam alice anna anne ben bob david emma frank grace harry henry jack james
-jane john kate laura lucy luke mark mary max mike nick paul peter romeo rose
-ruth sam sarah simon susan tom
-""".upper().split())
+# a chapter or as a speaker's name. Those that are also said letter by letter
+# (US, IT, WHO, SAT) are left out of data/en_common_words.yaml on purpose.
+@functools.lru_cache(maxsize=1)
+def _ordinary_words() -> frozenset[str]:
+    from src._yaml_data import load_yaml
+    raw = load_yaml("en_common_words") or {}
+    return frozenset(" ".join(map(str, raw.values())).upper().split())
+
+
+# "IT WAS late", "LEAVE US alone", "WHO IS there?": the word beside them says
+# that these are words.
+_IT_AFTER_RE = re.compile(
+    r"\s(?:WAS|IS|HAD|HAS|DID|DOES|WILL|WOULD|CAN|COULD|MAY|MIGHT|MUST|SAID|MADE"
+    r"|GOT|TOOK|CAME|WENT|SEEMS|SEEMED|FELT|ALL|ISN|WASN|DOESN|DIDN|WON|JUST)\b")
+_VERB_BEFORE = (
+    r"(?:LEAVE|LET|GIVE|GAVE|TELL|TOLD|HELP|SAVE|TAKE|TOOK|WANT|NEED|LOVE|HATE"
+    r"|MAKE|MADE|PUT|GET|GOT|SEE|SAW|SHOW|KEEP|FOR|OF|TO|WITH|AT|FROM|ABOUT|AND"
+    r"|IF|AS|BUT|THAT|KILL|KILLED|KNOW|KNEW)")
+_US_BEFORE_RE = re.compile(rf"\b{_VERB_BEFORE}\s$")
+_IT_BEFORE_RE = re.compile(
+    rf"\b(?:{_VERB_BEFORE}|STOP|DO|DID|DONE|IS|WAS|LIKE|BUY|SAY|SAID|FIND|FOUND"
+    r"|FIX|DROP|HOLD|USE|MEAN|ON|IN|BY|OFF|OUT)\s$")
+_WHO_AFTER_RE = re.compile(
+    r"\s(?:IS|WAS|ARE|WERE|DID|DO|DOES|SAID|HAS|HAD|WILL|WOULD|CAN|COULD|THE|ELSE"
+    r"|KNOWS|KNEW|CARES|AM)\b")
 
 # Number words that the earlier passes have put into a line of capitals.
 _NUMBER_WORD_RE = re.compile(
@@ -111,11 +102,13 @@ def _heading_run_spans(text: str) -> list[tuple[int, int]]:
     n = len(tokens)
     while i < n:
         if _is_allcaps_neighbor(tokens[i][2]):
-            j = i
-            while j < n and _is_allcaps_neighbor(tokens[j][2]):
+            j, words = i, 0
+            # "A" and "I" do not end a run, but do not make one either.
+            while j < n and (tokens[j][2] in {"A", "I"}
+                             or _is_allcaps_neighbor(tokens[j][2])):
+                words += tokens[j][2] not in {"A", "I"}
                 j += 1
-            # Run is tokens[i..j-1]; length = j - i.
-            if j - i >= 3:
+            if words >= 3:
                 spans.append((tokens[i][0], tokens[j - 1][1]))
             i = j
         else:
@@ -130,7 +123,7 @@ def _capital_line_spans(text: str) -> list[tuple[int, int]]:
         line = _NUMBER_WORD_RE.sub("", m.group(0))
         if (len(re.findall(r"\b[A-Z]{2,}\b", line)) >= 2
                 and not re.search(r"[a-z]", line)
-                and any(len(w) > 5 or w in _ORDINARY_WORDS
+                and any(len(w) > 5 or w in _ordinary_words()
                         for w in re.findall(r"[A-Z]+", line))):
             spans.append((m.start(), m.end()))
     return spans
@@ -143,6 +136,15 @@ def _in_heading_run(spans: list[tuple[int, int]], start: int, end: int) -> bool:
     return False
 
 
+def _is_pronoun(token: str, before: str, after: str) -> bool:
+    if token == "IT":
+        return bool(_IT_AFTER_RE.match(after) or _IT_BEFORE_RE.search(before))
+    if token == "US":
+        return bool(_US_BEFORE_RE.search(before)
+                    and not re.match(r"\s[A-Z]{2}", after))
+    return token == "WHO" and bool(_WHO_AFTER_RE.match(after))
+
+
 def _pass_s_acronyms(text: str) -> str:
     """Spell out ALL-CAPS acronyms letter-by-letter.
 
@@ -153,11 +155,14 @@ def _pass_s_acronyms(text: str) -> str:
 
     heading_spans = _heading_run_spans(text) + _capital_line_spans(text)
     whitelist = _load_whitelist()
+    ordinary = _ordinary_words()
 
     def _sub(m: re.Match[str]) -> str:
         tok = m.group(0)
         # Whitelist: pronounceable acronyms stay as single word.
-        if tok in whitelist or tok in _ORDINARY_WORDS:
+        if tok in whitelist or tok in ordinary or _is_pronoun(
+                tok, text[max(0, m.start() - 9):m.start()],
+                text[m.end():m.end() + 9]):
             return tok
         # "DON'T", "YOU'RE"
         if re.match(r"'[A-Z]", text[m.end():m.end() + 2]) or re.search(

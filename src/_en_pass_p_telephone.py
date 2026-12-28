@@ -46,28 +46,28 @@ _NONDIGIT_RIGHT = r"(?!\d)"
 # International: +CC sep NNN sep NNN sep NNNN
 _RE_INTL = re.compile(
     _NONDIGIT_LEFT
-    + r"\+(\d{1,3})[-\s](\d{3})[-\s](\d{3})[-\s](\d{4})"
+    + r"\+(\d{1,3})[- ](\d{3})[- ](\d{3})[- ](\d{4})"
     + _NONDIGIT_RIGHT
 )
 
 # US with country code 1: 1 sep NNN sep NNN sep NNNN
 _RE_US_CC = re.compile(
     _NONDIGIT_LEFT
-    + r"1[-\s](\d{3})[-\s](\d{3})[-\s](\d{4})"
+    + r"1[- ](\d{3})[- ](\d{3})[- ](\d{4})"
     + _NONDIGIT_RIGHT
 )
 
 # Parenthesised area code: (NNN) optional-space NNN sep NNNN
 _RE_PARENS = re.compile(
     _NONDIGIT_LEFT
-    + r"\((\d{3})\)\s*(\d{3})[-\s](\d{4})"
+    + r"\((\d{3})\)\s*(\d{3})[- ](\d{4})"
     + _NONDIGIT_RIGHT
 )
 
 # Plain US 10-digit: NNN sep NNN sep NNNN
 _RE_US_10 = re.compile(
     _NONDIGIT_LEFT
-    + r"(\d{3})[-\s](\d{3})[-\s](\d{4})"
+    + r"(\d{3})([-. ])(\d{3})\2(\d{4})"
     + _NONDIGIT_RIGHT
 )
 
@@ -80,9 +80,23 @@ _RE_US_10 = re.compile(
 _RE_LOCAL_7 = re.compile(
     r"\b(call|phone|dial|fax|tel|telephone|ring)"
     r"(\s+(?:us|me|him|her|them|at|on)){0,2}[.:]?\s+"
-    + _NONDIGIT_LEFT + r"(\d{3})[-\s](\d{4})" + _NONDIGIT_RIGHT,
+    + _NONDIGIT_LEFT + r"(\d{3})[- ](\d{4})" + _NONDIGIT_RIGHT,
     re.IGNORECASE,
 )
+
+
+# National numbers outside North America: "0800 123 4567", "(020) 7946 0958".
+# Short groups only after a word that says it is a number to call.
+_RE_NATIONAL = re.compile(
+    r"(?<![\w.,/:+-])(?<!\d )(\(?0\d{2,4}\)?(?:[ -]\d{3,4}){2})"
+    r"(?![\w-]|[.,]\d| \d)")
+_RE_NATIONAL_CUED = re.compile(
+    r"\b((?:call|phone|dial|fax|tel|telephone|ring|mobile)[.:]?\s+)"
+    r"(0\d{1,4}(?:[ -]\d{2,4}){2,4})(?![\w-]|[.,]\d)", re.IGNORECASE)
+
+
+def _groups(number: str) -> str:
+    return ", ".join(_digits_to_words(g) for g in re.findall(r"\d+", number))
 
 
 _RE_EMERGENCY = re.compile(
@@ -122,7 +136,7 @@ def _pass_p_telephone(text: str) -> str:
         )
 
     def repl_us_10(m: re.Match[str]) -> str:
-        a, b, c = m.group(1), m.group(2), m.group(3)
+        a, b, c = m.group(1), m.group(3), m.group(4)
         return (
             f"{_digits_to_words(a)}, "
             f"{_digits_to_words(b)}, "
@@ -147,6 +161,9 @@ def _pass_p_telephone(text: str) -> str:
     text = _RE_PARENS.sub(repl_parens, text)
     text = _RE_US_10.sub(repl_us_10, text)
     text = _RE_LOCAL_7.sub(repl_local_7, text)
+    text = _RE_NATIONAL.sub(lambda m: _groups(m.group(1)), text)
+    text = _RE_NATIONAL_CUED.sub(
+        lambda m: m.group(1) + _groups(m.group(2)), text)
     text = _RE_EMERGENCY.sub(
         lambda m: m.group(1) + _digits_to_words(m.group(2)), text)
     return text

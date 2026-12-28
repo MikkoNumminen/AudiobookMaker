@@ -33,7 +33,12 @@ from __future__ import annotations
 import functools
 import re
 
-from src._en_pass_t_typed import AMOUNT, _pass_t_typed_numbers
+from src._en_pass_t_typed import (
+    AMOUNT,
+    MONTH,
+    _pass_t_typed_numbers,
+    plural_word,
+)
 from src.tts_symbols import expand_symbols
 
 # NOTE: _pass_o_dates is imported lazily inside normalize_english_text()
@@ -59,12 +64,16 @@ _EN_DOI_RE = re.compile(
 )
 
 # Copyright / Creative Commons / All rights reserved noise lines.
+# A line of its own goes as a whole. In a PDF the text of the next page may
+# follow on the same line, so there only the year and a few names go.
+_EN_YEARS = r"©\s*\d{4}(?:\s?[-\u2013,]\s?\d{4})*"
 _EN_COPYRIGHT_RE = re.compile(
-    r"©\s*\d{4}[^.\n]*",
+    rf"^[ \t]*{_EN_YEARS}(?![^.\n]*(?:\b[a-z]+ ){{3}})[^.\n]{{0,90}}\.?[ \t]*$"
+    rf"|{_EN_YEARS}(?:,?[ \t]+(?:by|and|of|the|&|[A-Z][\w'()&-]*)(?![\w'])){{0,5}}",
+    flags=re.MULTILINE,
 )
 _EN_CC_LICENSE_RE = re.compile(
-    r"\bCC[ -]BY(?:-[A-Z]{2})?(?:[ -]\d(?:\.\d)?)?\b",
-    flags=re.IGNORECASE,
+    r"\bCC[ -]BY(?:-[A-Z]{2})*(?:[ -]\d(?:\.\d)?)?\b",
 )
 _EN_ALL_RIGHTS_RE = re.compile(
     r"\bAll rights reserved\.?",
@@ -92,9 +101,11 @@ _SMART_QUOTES = {
     "\u201c": '"',  # left double
     "\u201d": '"',  # right double
     "\u2013": "-",  # en dash
-    "\u2014": " - ",  # em dash → spaced hyphen for sentence flow
+    # The em dash becomes a spaced hyphen after pass T, which must see that it
+    # is no "to": "in 1998—20 years earlier".
     "\u00a0": " ",  # NBSP
 }
+_EN_EM_DASH_RE = re.compile(r"[ \t]*\u2014[ \t]*")
 
 # "don´t", typed on a Nordic keyboard.
 _EN_ACCENT_APOSTROPHE_RE = re.compile(
@@ -113,8 +124,9 @@ _EN_TOC_DOT_LEADER_RE = re.compile(r"\s*\.{4,}\s*\d+\s*$", flags=re.MULTILINE)
 def _pass_b_whitespace_quotes(text: str) -> str:
     for src, dst in _SMART_QUOTES.items():
         text = text.replace(src, dst)
+    text = _EN_EM_DASH_RE.sub(" \u2014 ", text)
     text = _EN_ACCENT_APOSTROPHE_RE.sub("'", text)
-    text = _EN_TYPED_DASH_RE.sub(" - ", text)
+    text = _EN_TYPED_DASH_RE.sub(" \u2014 ", text)
     text = _EN_TOC_DOT_LEADER_RE.sub("", text)
     text = _EN_ELLIPSIS_RE.sub("\u2026", text)
     return text
@@ -143,7 +155,7 @@ _EN_ST_STREET_RE = re.compile(r"\bSt\.(?!\s+[A-Z])")
 # A name in front makes it a street or a drive. The listed words also stand
 # in front of a doctor or a saint.
 _EN_ROAD_RE = re.compile(
-    r"\b(?!(?:The|A|In|At|On|To|From|Of|And|But|Near|By|With|For|Is|Was|When"
+    r"\b(?!(?:The|A|In|At|On|To|From|Of|And|But|Near|By|With|For|Is|Was|When|Pope"
     r"|Then|So|If|As|Mr|Mrs|Ms|Yes|No|Dear|Thank|Ask|Call|See|Sir|Old|New)\b)"
     r"([A-Z][a-z]+|\d+(?:st|nd|rd|th))[ \t]+(St|Dr)\.(?=(\s+[A-Z])?)")
 _EN_HOUSE_NUMBER_RE = re.compile(r"\b\d+[A-Za-z]?\s+(?:[A-Z][a-z]*\.?\s+)?$")
@@ -158,17 +170,35 @@ _NUMBERED_ABBREVIATIONS = frozenset({
 # titles a capital is no proof, so there a typical first word is needed.
 _ENDS_BEFORE_CAPITAL = frozenset({"etc.", "a.m.", "p.m.", "A.M.", "P.M."})
 _EN_STARTER = (
-    r"(?:He|She|It|They|We|You|I|A|An|The|This|That|These|Those|There|Then"
+    r"(?:He|She|It|They|We|You|I(?!\.)|A(?!\.)|An|The|This|That|These|Those|There|Then"
     r"|But|And|So|If|In|On|At|As|After|Before|When|While|What|Why|How|His"
     r"|Her|Their|Its|My|Our|No|Yes|Now|Not|One|For|From)\b")
 _EN_END_RE = re.compile(r"[\"')]*(?:\s*$|[ \t]*\n)")
 _EN_CAPITAL_NEXT_RE = re.compile(r"[\"')]*\s+[\"'(]?[A-Z]")
 _EN_STARTER_NEXT_RE = re.compile(r"[\"')]*\s+[\"'(]?" + _EN_STARTER)
+# A name follows these, or the other half of a comparison: never a new sentence.
+_EN_TITLES = frozenset({
+    "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Rev.", "Hon.", "Mt.", "Ft.",
+    "Capt.", "Lt.", "Col.", "Gen.", "Sgt.", "Maj.", "Cpl.", "Pvt.", "Cmdr.",
+    "Adm.", "Gov.", "Sen.", "Rep.", "Pres.", "MR.", "MRS.", "DR.",
+})
+_NEVER_LAST = _EN_TITLES | {"vs.", "e.g.", "i.e.", "cf.", "viz."}
+# Words themselves in small letters, "col. 2" and "Gen. 1:1".
+_TITLES_BEFORE_NAMES = _EN_TITLES - {
+    "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Mt.", "Ft."}
+# Front matter is numbered in small Roman numerals.
+_SMALL_ROMAN = (
+    r"(?:(?=[ivxl]{2,}\b)(?:xl|l?x{0,3})(?:ix|iv|v?i{0,3})|[ivx])(?![\w'.])")
+_EN_SMALL_ROMAN_RE = re.compile(
+    rf"\b(pages?|volume|chapter) ({_SMALL_ROMAN})(?:\s?-\s?({_SMALL_ROMAN}))?")
+_EN_COMPANY_RE = re.compile(r"(\b[A-Z][\w.-]+|&|\band) Co\.(?!\w)")
 _EN_INITIALS_RE = re.compile(r"\b(?:[A-Z]\.){3,}")
 
 
 def _ends_sentence(text: str, end: int, abbr: str) -> bool:
     rest = text[end:end + 40]
+    if abbr in _NEVER_LAST:
+        return not rest.strip("\"') \n")
     pattern = (_EN_CAPITAL_NEXT_RE if abbr in _ENDS_BEFORE_CAPITAL
                else _EN_STARTER_NEXT_RE)
     return bool(_EN_END_RE.match(rest) or pattern.match(rest))
@@ -197,10 +227,20 @@ def _get_abbrev_re(abbr: str) -> re.Pattern[str]:
     lead = r"\b" if abbr[:1].isalnum() else ""
     if abbr in _NUMBERED_ABBREVIATIONS:
         # "No." is an answer unless a number follows it.
-        follows = r"\d|[IVXLC]{2,}\b|[VX]\b"
-        if abbr.lower() not in {"no.", "nos.", "p.", "pp."}:
-            follows += r"|[A-Z]\b"
+        follows = r"\(?\d|[IVXLC]{2,}\b|[VX]\b"
+        if abbr[0].isupper() and abbr not in {"No.", "Nos."}:
+            follows += r"|[A-HJ-Z]\b(?!')"  # "Fig. A", but "a fig. A bird"
+        if abbr in {"p.", "pp.", "vol.", "ch.", "Vol.", "Ch."}:
+            follows += "|" + _SMALL_ROMAN
+        if abbr == "sec.":  # "30 sec." is a time
+            lead = r"(?<!\d)(?<!\d\s)\b"
+        if abbr == "no.":  # "The answer was no. 12 people had died."
+            lead = "".join(rf"(?<!\b{w}\s)" for w in (
+                "was", "is", "said", "say", "says", "answered", "answer")
+            ) + r"(?<!,\s)\b"
         return re.compile(rf"{lead}{re.escape(abbr)}\s*(?={follows})")
+    if abbr in _TITLES_BEFORE_NAMES:
+        return re.compile(lead + re.escape(abbr) + r"(?=\s+[A-Z])")
     if abbr.endswith("."):
         # Not the start of a longer one: "U.S." in "U.S.S.R.".
         return re.compile(lead + re.escape(abbr) + r"(?![A-Za-z])")
@@ -224,7 +264,9 @@ def _pass_c_abbreviations(text: str) -> str:
 
     def _road(m: re.Match[str]) -> str:
         name, kind, capital_next = m.groups()
-        ends = _ends_sentence(source, m.end(), kind + ".")
+        if capital_next and re.fullmatch(MONTH, name):
+            return m.group(0)  # "On 3 May Dr. Smith arrived"
+        ends = _ends_sentence(source, m.end(), "")
         if capital_next and not ends and not _EN_HOUSE_NUMBER_RE.search(
                 source[max(0, m.start() - 24):m.start()]):
             return m.group(0)  # "Visit St. Peter's", "Meet Dr. Smith"
@@ -238,6 +280,17 @@ def _pass_c_abbreviations(text: str) -> str:
     for abbr, expansion in _load_abbreviations():
         if abbr in text:
             text = _expand_abbreviation(text, abbr, expansion)
+    source = text
+    text = _EN_COMPANY_RE.sub(
+        lambda m: f"{m.group(1)} Company"
+        + ("." if _ends_sentence(source, m.end(), "") else ""), text)
+
+    def _small_roman(m: re.Match[str]) -> str:
+        numbers = [_cardinal_word(_roman_to_int(r) or 0)
+                   for r in m.groups()[1:] if r]
+        return f"{m.group(1)} {' to '.join(numbers)}"
+
+    text = _EN_SMALL_ROMAN_RE.sub(_small_roman, text)
 
     # "U.S.S.R.", "J.R.R.": said letter by letter.
     source = text
@@ -333,13 +386,17 @@ def _cardinal_word(n: int) -> str:
     try:
         from num2words import num2words  # type: ignore
         return num2words(n, lang="en")
-    except ImportError:
+    except (ImportError, OverflowError):
         return str(n)
 
 
 _EN_TITLE_RE = re.compile(
     r"\b(?:King|Queen|Pope|Emperor|Empress|Tsar|Sultan|Prince|Saint)\s+"
     r"(?:\w+\s+)?\w+$")
+
+
+_EN_TITLED_NAME_RE = re.compile(
+    r"\b(?:King|Queen|Pope|Emperor|Empress|Tsar|Sultan)\s+[A-Z]\w+$")
 
 
 def _is_regnal(letter: str, before: str, after: str) -> bool:
@@ -352,13 +409,73 @@ def _is_regnal(letter: str, before: str, after: str) -> bool:
             r"\.\s+" + _EN_STARTER, after):
         return False
     if letter == "I" and re.match(r"'|\s+[a-z]", after):
-        return bool(_EN_TITLE_RE.search(before))
+        if _EN_TITLE_RE.search(before) or _EN_AFTER_KING_RE.match(after):
+            return True
+        return bool(_EN_FIRST_WORD_RE.search(before)
+                    and _EN_KING_DID_RE.match(after))
     return True
+
+
+# None of these can follow the pronoun ...
+_EN_AFTER_KING_RE = re.compile(
+    r"'s\b|\s+(?:of|in|and|or|to|by|with|who|were|the)\b")
+# ... and these only seldom, when the name opens the sentence.
+_EN_KING_DID_RE = re.compile(
+    r"\s+(?:was|is|died|ruled|reigned|became|married|succeeded)\b")
+_EN_FIRST_WORD_RE = re.compile(r"(?:^|\n|[.!?][\"')]*\s)\s*[\"'(]?[A-Z][a-z]+$")
+
+_ROMAN = r"[IVXLC]+"
+# "Chapters IV, V and VI", "Books I-IV", "Louis XIV and XV"
+_EN_ROMAN_LIST_RE = re.compile(
+    rf"\b([A-Z][A-Za-z]+) ({_ROMAN})((?:(?:,|,? and|,? or| to|\s?-|,? &) ?{_ROMAN}\b)+)"
+    r"(?!')")
+# A chapter number on a line of its own, "IV. The House"
+_EN_ROMAN_LINE_RE = re.compile(
+    r"^([ \t]*)([IVXL]+)(?:(\.?)(?=[ \t]*\n\s*\S)|(\.)(?=[ \t]+[A-Z]))",
+    flags=re.MULTILINE)
+
+
+def _roman_lines_and_lists(text: str) -> str:
+    cardinal_ctx, regnal_ctx = _load_roman_contexts()
+
+    def _line(m: re.Match[str]) -> str:
+        indent, roman, _stop, before_title = m.groups()
+        n = _roman_to_int(roman)
+        if n is None or (len(roman) == 1 and (
+                before_title  # "V. Smith wrote"
+                or not re.match(r"[ \t]*\n\s*(?:\n|[\"'(]?[A-Z])",
+                                text[m.end():m.end() + 80]))):
+            return m.group(0)
+        return f"{indent}{_cardinal_word(n)}."
+
+    def _list(m: re.Match[str]) -> str:
+        name, first, rest = m.groups()
+        word = name.capitalize()
+        plural = word.endswith("s") and word[:-1] in cardinal_ctx
+        regnal = word in regnal_ctx
+        if not plural and not regnal and word not in cardinal_ctx:
+            return m.group(0)
+        if not plural and re.search(r"(?:and|or) I$", rest):
+            return m.group(0)  # "World War II and I came home"
+        numbers = [_roman_to_int(r) for r in re.findall(_ROMAN, first + " " + rest)]
+        if None in numbers:
+            return m.group(0)
+
+        def _say(token: re.Match[str]) -> str:
+            n = _roman_to_int(token.group(0)) or 0
+            return f"the {_ordinal_word(n)}" if regnal else _cardinal_word(n)
+
+        spoken = re.sub(_ROMAN, _say, rest)
+        spoken = re.sub(r"\s?-\s?", " to ", spoken) if "-" in rest else spoken
+        return f"{name} {re.sub(_ROMAN, _say, first)}{spoken}"
+
+    return _EN_ROMAN_LIST_RE.sub(_list, _EN_ROMAN_LINE_RE.sub(_line, text))
 
 
 def _pass_d_roman_in_context(text: str) -> str:
     """Expand Roman numerals that are certain or follow a context word."""
     text = re.sub(r"\bWW(I{1,2})\b", r"World War \1", text)
+    text = _roman_lines_and_lists(text)
 
     def repl(m: re.Match[str]) -> str:
         roman = m.group(1)
@@ -380,7 +497,9 @@ def _pass_d_roman_in_context(text: str) -> str:
         cardinal_ctx, regnal_ctx = _load_roman_contexts()
         # Headings are often in capitals: "CHAPTER IV".
         name = prev_word.capitalize()
-        if name in regnal_ctx and prev_word[0].isupper():
+        titled = (len(roman) > 1 and name not in cardinal_ctx
+                  and _EN_TITLED_NAME_RE.search(before))
+        if (name in regnal_ctx or titled) and prev_word[0].isupper():
             if len(roman) == 1 and not _is_regnal(roman, before, after):
                 return roman
             return f"the {_ordinal_word(n)}"
@@ -413,7 +532,10 @@ _EN_ORDINAL_RE = re.compile(
 
 def _pass_e_ordinal_digits(text: str) -> str:
     def repl(m: re.Match[str]) -> str:
-        return _ordinal_word(int(m.group(1).replace(",", "")))
+        n = int(m.group(1).replace(",", ""))
+        if m.group(2) == "st" and (n % 10 != 1 or n % 100 == 11):
+            return f"{_cardinal_word(n)} stone"  # "12st 4lb"
+        return _ordinal_word(n)
     return _EN_ORDINAL_RE.sub(repl, text)
 
 
@@ -432,21 +554,46 @@ _EN_YEAR_RANGE = re.compile(
 _EN_DECADE_S = re.compile(r"\b(1\d{3}|20\d{2})s\b")
 _EN_DECADE_APOS = re.compile(r"'(\d{2})s\b")
 # What is counted is no year: "1500 people", "between 1200 and 1500 people".
-_COUNTED = (
-    r"\s+(?:people|men|women|children|persons?|soldiers|troops|members|votes"
-    r"|words?|pages?|copies|miles?|met(?:er|re)s?|feet|foot|pounds|dollars"
-    r"|euros|tons|tonnes|calories?|square|times|days|hours|years|more|others?"
-    r"|or so|strong|horsepower|seats?)\b"
-)
+_MEASURES = (
+    r"votes|words?|pages?|copies|miles?|met(?:er|re)s?|feet|foot|pounds"
+    r"|euros|tons|tonnes|calories?|square|times|days|hours|years|or so|strong"
+    r"|horsepower|hp|rpm|seats?|degrees|points|barrels|acres|hectares")
+_PERSONS = (
+    r"people|men|women|children|persons?|soldiers|troops|members|dollars|more"
+    r"|others?|victims|passengers|workers|students|residents")
+_COUNTED = rf"\s+(?:{_MEASURES}|{_PERSONS})\b"
+_NOT_MEASURED = (
+    rf"(?![.,]\d)(?!\s+(?:{_MEASURES})\b)"
+    rf"(?!\s+(?:and|or|to)\s+[\d,]+\s+(?:{_MEASURES})\b)")
 _NOT_A_YEAR = (
     rf"(?![.,]\d)(?!{_COUNTED})(?!\s+(?:and|or|to)\s+[\d,]+{_COUNTED})")
-# Year preceded by a preposition or sentence start.
-_EN_YEAR_PREP_RE = re.compile(
-    r"\b(in|by|of|since|until|from|to|around|circa|ca\.?|c\.|"
-    r"during|after|before|between)\s+(1\d{3}|20\d{2})\b" + _NOT_A_YEAR,
-    flags=re.IGNORECASE,
+_Y = r"(?:1[1-9]\d{2}|20\d{2})"
+# After these a year is meant, and the noun begins the next phrase: "In 1920
+# women won the right to vote". After "of" or "from" it may be a count.
+_EN_YEAR_PREP_RES = (
+    re.compile(
+        r"\b((?:in|by|since|until|during|after|before"
+        r"|(?:spring|summer|autumn|fall|winter|beginning|end|start) of)\s+)"
+        r"(1\d{3}|20\d{2})\b" + _NOT_MEASURED, flags=re.IGNORECASE),
+    re.compile(
+        r"((?:^|[.!?][\"')]*\s+)From\s+)(1\d{3}|20\d{2})\b" + _NOT_MEASURED,
+        flags=re.MULTILINE),
+    re.compile(
+        r"\b((?:of|from|to|around|circa|ca\.?|c\.|between)\s+)"
+        r"(1\d{3}|20\d{2})\b" + _NOT_A_YEAR, flags=re.IGNORECASE),
 )
-_YEAR = r"(1[1-9]\d{2}|20\d{2})\b" + _NOT_A_YEAR
+# "between 1939 and 1945 people starved": exact numbers are years, round ones
+# ("between 1200 and 1500 people") a count.
+_EN_YEAR_SPAN_RE = re.compile(
+    rf"\b((?:between|from)\s+)({_Y})(\s+(?:and|to)\s+)({_Y})\b(?=\s+(?:{_PERSONS})\b)",
+    flags=re.IGNORECASE)
+# "1914, 1915 and 1916", "1998 to 2002"
+_EN_YEAR_LIST_RE = re.compile(
+    rf"(?<![\w.,$£€/-]){_Y}(?:(?:, {_Y})+(?:,? (?:and|or) {_Y})?"
+    rf"|(?: (?:to|through|until) ){_Y})\b" + _NOT_A_YEAR)
+_EN_YEAR_SLASH_RE = re.compile(rf"(?<![\w/])({_Y})/(\d{{2}}|{_Y})(?![\w/])")
+_YEAR = rf"({_Y})\b" + _NOT_A_YEAR
+_DATED_YEAR = rf"({_Y})\b" + _NOT_MEASURED
 _EN_YEAR_SHORT_RANGE_RE = re.compile(r"\b(1[1-9]\d{2})-(\d{2})\b(?!-)")
 _EN_YEAR_CONTEXT_RES = (
     # "May 1945", "Spring 1968", "the year 1945", "late 1944", "born 1889"
@@ -454,10 +601,20 @@ _EN_YEAR_CONTEXT_RES = (
         r"(\b(?:January|February|March|April|May|June|July|August|September"
         r"|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?"
         r"|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?|[Ss]pring|[Ss]ummer|[Aa]utumn"
-        r"|[Ff]all|[Ww]inter|[Yy]ears?|[Ee]arly|[Ll]ate|[Mm]id|[Bb]orn|[Dd]ied"
-        r"|[Pp]ublished|and|or),?[ -])" + _YEAR),
-    # "(1889)"
+        r"|[Ff]all|[Ww]inter|[Yy]ears?|[Ee]arly|[Ll]ate|[Mm]id|[Pp]re|[Pp]ost"
+        r"|Christmas|Easter|Thanksgiving|Halloween|Q ?[1-4]|[Cc]opyright"
+        r"|(?:[Bb]orn|[Dd]ied|[Pp]ublished):?),?[ -])" + _DATED_YEAR),
+    re.compile(r"(\b(?:and|or),?[ -])" + _YEAR),
+    # "(1889)", "(Smith, 1998)", "(Smith 1998: 12)"
     re.compile(r"(\((?:b\. |d\. |c\. )?)" + _YEAR + r"(?=\))"),
+    re.compile(rf"(\([^()\n]{{0,80}}?[A-Za-z.],? )({_Y})(?=[a-z]?[),;:])"),
+    # "London, 1942."
+    re.compile(rf"([A-Za-z]{{2}}, )({_Y})(?=\)|,(?!\d)|\.(?!\d)|;|[ \t]*$)",
+               flags=re.MULTILINE),
+    # "It was 1945", "the year was 1945", "as early as 1920", "through 1945"
+    re.compile(
+        r"(\b(?:(?:it|year|date) (?:was|is)|as (?:early|late) as|through) )"
+        + _YEAR, flags=re.IGNORECASE),
     # "1945 was a hard year."
     re.compile(
         r"((?:^|[.!?][\"')]*\s+)[\"'(]?)" + _YEAR
@@ -502,12 +659,22 @@ def _pass_f_years(text: str) -> str:
         lambda m: _short_decade_to_words(int(m.group(1))),
         text,
     )
-    # Singleton year after a preposition.
-    text = _EN_YEAR_PREP_RE.sub(
-        lambda m: f"{m.group(1)} {_year_to_words(int(m.group(2)))}",
-        text,
-    )
-    for pattern in _EN_YEAR_CONTEXT_RES:
+
+    def _all_years(m: re.Match[str]) -> str:
+        return re.sub(r"\d{4}", lambda y: _year_to_words(int(y.group(0))),
+                      m.group(0))
+
+    text = _EN_YEAR_SPAN_RE.sub(
+        lambda m: _all_years(m)
+        if int(m.group(2)) % 10 or int(m.group(4)) % 10 else m.group(0), text)
+    text = _EN_YEAR_LIST_RE.sub(_all_years, text)
+    text = _EN_YEAR_SLASH_RE.sub(
+        lambda m: f"{_year_to_words(int(m.group(1)))} "
+                  + (_year_to_words(int(m.group(2))) if len(m.group(2)) == 4
+                     else _cardinal_word(int(m.group(2))))
+        if int(m.group(2)) % 100 == (int(m.group(1)) + 1) % 100
+        else m.group(0), text)
+    for pattern in (*_EN_YEAR_PREP_RES, *_EN_YEAR_CONTEXT_RES):
         text = pattern.sub(
             lambda m: m.group(1) + _year_to_words(int(m.group(2))), text)
     return text
@@ -592,15 +759,16 @@ _AMOUNT_FRAGMENT = AMOUNT
 
 # "$1,234.56" / "$5" / "$1.5M" / "£3 million" / "US$500"
 _EN_CURRENCY_SYMBOL_RE = re.compile(
-    r"(?:\b(US|A|C|NZ|HK|S)(?=\$))?([$£€¥₹₽])\s*(" + _AMOUNT_FRAGMENT + r")"
+    r"(?:\b(US|A|C|NZ|HK|S)(?=\$))?([$£€¥₹₽])[ \t]*(" + _AMOUNT_FRAGMENT + r")"
     r"(?:([KkBbTt]|[Mm][Nn]?|[Bb][Nn]|[Tt][Nn])(?![A-Za-z\d])"
-    r"|[ -](thousand|million|billion|trillion)\b)?"
+    r"|[ -]?((?i:thousand|million|billion|trillion))\b)?"
 )
 # "5 €" / "50¢"
 _EN_CURRENCY_AFTER_RE = re.compile(
     r"(?<![\w.,])(" + _AMOUNT_FRAGMENT
-    + r")\s?(?:(thousand|million|billion)\s)?([€£¢])(?!\s?\d)"
+    + r")[ \t]?(?:((?i:thousand|million|billion))[ \t])?([€£$¥¢])(?![ \t]?\d)"
 )
+_EN_NOTES_RE = re.compile(r"([$£€])(1|5|10|20|50|100)s\b")  # "a wad of $20s"
 _EN_DOLLARS = {
     "US": "US", "A": "Australian", "C": "Canadian", "NZ": "New Zealand",
     "HK": "Hong Kong", "S": "Singapore",
@@ -613,9 +781,25 @@ _EN_DESCRIBED_RE = re.compile(
     r"|than|that|which|as|if|but|each|every|when|while)\b)[a-z]{2,}")
 
 
+# "the 35mm film", but "give me the $5 now": here only certain nouns.
+_EN_THE_BEFORE_RE = re.compile(
+    r"\b(?:the|this|that|his|her|its|their|our|my)\s$", re.IGNORECASE)
+_EN_MEASURED_THING_RE = re.compile(
+    r"-?\s?(?:films?|lens(?:es)?|final|race|run|sprint|dash|relay|hurdles|bill"
+    r"|note|coin|house|limit|bailout|deal|fee|fine|loan|budget|project)\b")
+# "per 100 km driven"
+_EN_DONE_RE = re.compile(r"\s(?:driven|sold|[a-z]+ed)\b")
+
+
 def _describes(text: str, start: int, end: int) -> bool:
-    return bool(_EN_ARTICLE_BEFORE_RE.search(text[max(0, start - 5):start])
-                and _EN_DESCRIBED_RE.match(text[end:end + 30]))
+    before = text[max(0, start - 7):start]
+    after = text[end:end + 30]
+    if _EN_THE_BEFORE_RE.search(before):
+        return bool(_EN_MEASURED_THING_RE.match(after))
+    if before.lower().endswith("per ") and _EN_DONE_RE.match(after):
+        return False
+    return bool(_EN_ARTICLE_BEFORE_RE.search(before)
+                and _EN_DESCRIBED_RE.match(after))
 
 
 # "5 USD" / "10.50 GBP"
@@ -734,7 +918,7 @@ def _pass_l_currency(text: str) -> str:
             spoken, value = _spoken_amount(amount)
             return f"{spoken} {'cent' if value == 1 else 'cents'}"
         return _verbalize_currency(
-            amount, _EN_MAGNITUDE_SUFFIXES.get(word or ""),
+            amount, _EN_MAGNITUDE_SUFFIXES.get((word or "").lower()),
             _EN_CURRENCY_SYMBOLS[symbol])
 
     def repl_code(m: re.Match[str]) -> str:
@@ -742,6 +926,8 @@ def _pass_l_currency(text: str) -> str:
         unit = _EN_CURRENCY_CODES[code]
         return _verbalize_currency(amount, mag, unit)
 
+    text = _EN_NOTES_RE.sub(
+        lambda m: plural_word(_cardinal_word(int(m.group(2)))), text)
     text = _EN_CURRENCY_SYMBOL_RE.sub(repl_symbol, text)
     text = _EN_CURRENCY_CODE_RE.sub(repl_code, text)
     text = _EN_CURRENCY_AFTER_RE.sub(repl_after, text)
@@ -779,7 +965,7 @@ def _get_unit_re() -> re.Pattern[str]:
         pattern = r"(?!x)x"
     return re.compile(
         r"(?<![\w.,])(" + _AMOUNT_FRAGMENT + r")([ \t]*)(" + pattern + r")\b"
-        r"(?:\.(?=\s+[a-z\d]))?",  # "10 ft. long"
+        r"(?:\.(?=\s+(?-i:[a-z])))?",  # "10 ft. long"
         flags=re.IGNORECASE,
     )
 
@@ -799,6 +985,29 @@ _EN_LABEL_RE = re.compile(
     r"\b(?:Room|Gate|Seat|Flat|Apt\.?|Apartment|Row|Unit|Suite|Exit)\s$", re.I)
 
 
+_EN_RACE_RE = re.compile(
+    r"\s(?:dash|race|sprint|final|hurdles|relay|freestyle|butterfly|backstroke"
+    r"|breaststroke|run|record|world)\b")
+# Read only as written: "a 3 v 3 game" and "In 1950 W. Smith" have no units.
+_WRITTEN_UNITS = {
+    "h": ("hour", "hours"), "W": ("watt", "watts"), "V": ("volt", "volts"),
+    "kW": ("kilowatt", "kilowatts"), "MW": ("megawatt", "megawatts"),
+    "kWh": ("kilowatt hour", "kilowatt hours"),
+}
+_WRITTEN_UNIT_RE = re.compile(
+    r"(?<![\w.,-])(" + _AMOUNT_FRAGMENT + r")[ \t]?(kWh|kW|MW|W|V|h)\b"
+    r"(?!\.?[ \t]+[A-Z]|[-'/&])")
+
+
+@functools.lru_cache(maxsize=1)
+def _hyphen_unit_re() -> re.Pattern[str]:
+    """In "a 10-km race" the unit before a noun is singular."""
+    units = "|".join(sorted(map(re.escape, _load_units()), key=len, reverse=True))
+    return re.compile(
+        rf"(?<![\w.,-])({_AMOUNT_FRAGMENT})-({units})(?=[ -](?-i:[a-z]))",
+        flags=re.IGNORECASE)
+
+
 def _pass_m_units(text: str) -> str:
     def repl_temp(m: re.Match[str]) -> str:
         amount, scale = m.group(1), m.group(2)
@@ -809,6 +1018,15 @@ def _pass_m_units(text: str) -> str:
 
     def repl_unit(m: re.Match[str]) -> str:
         amount, space, written = m.groups()
+        after = text[m.end():m.end() + 30]
+        if written == "HR" or (
+                written == "L" and re.match(r"\.\s+[A-Z][a-z]", after)):
+            return m.group(0)  # "In 2020 HR departments", "In 1950 L. Smith"
+        if written == "M" and _EN_RACE_RE.match(after):
+            written = "m"
+        if written == "M" and amount == "3" and re.search(
+                r"(?:^|[.!?][\"')]*\s)\s*$", text[:m.start()]):
+            return m.group(0)  # the company
         if written in {"G", "M", "S"} or (written == "L" and (
                 not space or _EN_LABEL_RE.search(text[:m.start()][-12:]))):
             # "10M users" is a count; "5G", "Room 5L" and "Gate 5M" are names.
@@ -826,7 +1044,19 @@ def _pass_m_units(text: str) -> str:
         return f"{spoken} {units[0] if one else units[1]}"
 
     text = _EN_TEMP_RE.sub(repl_temp, text)
+    text = _hyphen_unit_re().sub(
+        lambda m: m.group(0) if m.group(2) in {"M", "G", "S", "L", "HR"}
+        else f"{_spoken_amount(m.group(1))[0]} "
+             f"{_load_units()[m.group(2).lower()][0]}", text)
     text = _get_unit_re().sub(repl_unit, text)
+
+    def repl_written(m: re.Match[str]) -> str:
+        spoken, value = _spoken_amount(m.group(1))
+        one, many = _WRITTEN_UNITS[m.group(2)]
+        single = value == 1 or _describes(text, m.start(), m.end())
+        return f"{spoken} {one if single else many}"
+
+    text = _WRITTEN_UNIT_RE.sub(repl_written, text)
     return _say_per(text)
 
 
@@ -851,16 +1081,34 @@ _EN_RANGE_RE = re.compile(r"\b(\d{1,6})-(\d{1,6})\b")
 def _range_words(m: re.Match[str]) -> str:
     """"42-45" and "184-8" have a "to"; "50-50" and "747-400" do not."""
     first, last = int(m.group(1)), int(m.group(2))
-    if first == last or first > last > 99:
+    before = m.string[max(0, m.start() - 3):m.start()]
+    after = m.string[m.end():m.end() + 2]
+    if before[-1:] in {".", ","} or re.match(r"[.,]\d", after):
+        return f"{m.group(1)} to {m.group(2)}"  # "4.4-4.8"
+    aircraft = last % 100 == 0 and last > 99 and (
+        re.fullmatch("7[0-9]7", m.group(1))
+        or (first > 99 and re.search(r"\b[A-Z] ?$", before)))
+    if first == last or aircraft or (first, last) == (24, 7):
         return f"{m.group(1)} {m.group(2)}"
     return f"{m.group(1)} to {m.group(2)}"
+
+
+# "9-1-1", "a 4-4-2 formation"; "1-2-3" counts upwards
+_EN_DIGIT_CHAIN_RE = re.compile(r"(?<![\w.,-])\d(?:-\d){2,}(?![\w-]|[.,]\d)")
+
+
+def _chain_words(m: re.Match[str]) -> str:
+    digits = m.group(0).split("-")
+    rising = all(a < b for a, b in zip(digits, digits[1:]))
+    return m.group(0) if rising else " ".join(digits)
 
 
 # "Figure 3a", "1080p", "H2O": the letters would be welded to a number word.
 _EN_DIGIT_LETTER_RE = re.compile(
     r"(?<=\d)(?=[A-Za-z])|(?<=[A-Za-z])(?=\d)")
 
-_EN_RATIO_RE = re.compile(r"\b(\d{1,3}):(\d{1,3})\b")
+_EN_RATIO_RE = re.compile(
+    r"\b(\d{1,3}):(\d{1,3}(?:,\d{3})+|\d{1,6})\b")  # "1:50,000"
 
 # A colon welded between two lowercase words is a compound the writer built,
 # not punctuation: "the input:output price ratio". Left alone it reaches the
@@ -876,7 +1124,10 @@ _EN_WORD_COLON_RE = re.compile(r"(?<=[a-z]):(?=[a-z])")
 # Time-of-day pattern: HH:MM with hour 0-23, minute 0-59. Word boundaries
 # keep it from eating chapter:verse markers written without a colon, and
 # the explicit colon means ratios like "3 to 14" don't trigger here.
-_EN_TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+_EN_TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b(?![.,:]\d)")
+# "He ran the mile in 3:59.4."
+_EN_RACE_TIME_RE = re.compile(
+    r"(?<![\d:.,])(\d{1,2}):([0-5]\d)\.(\d{1,3})(?!\d|[.:]\d)")
 
 # Words for the "teens" part of a minute: 01-09 read as "oh one" ... "oh nine"
 # to keep the audiobook cadence natural ("nine oh five" beats "nine five").
@@ -931,6 +1182,12 @@ def _pass_n_time(text: str) -> str:
         # contexts: "three forty-five", "fifteen thirty", "nine oh five".
         return f"{_cardinal_word(hour)} {_minute_to_words(minute)}"
 
+    text = _EN_RACE_TIME_RE.sub(
+        lambda m: f"{_cardinal_word(int(m.group(1)))} "
+                  + (_minute_to_words(int(m.group(2))) if int(m.group(2))
+                     else "zero zero")
+                  + " point " + " ".join(
+                      _cardinal_word(int(d)) for d in m.group(3)), text)
     return _EN_TIME_RE.sub(repl, text)
 
 
@@ -974,7 +1231,7 @@ def _pass_g_cardinal(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 _EN_DECIMAL_RE = re.compile(
-    r"(?<![\d,])(-?)(\d{1,3}(?:,\d{3})+|\d+)\.(\d+)(?!\d)")
+    r"(?<![\d,])(" + _MINUS + r")(\d{1,3}(?:,\d{3})+|\d+)\.(\d+)(?!\d)")
 _EN_BARE_DECIMAL_RE = re.compile(r"(?<![\w.,])\.(\d+)(?!\d)")  # "a .38"
 
 
@@ -1118,9 +1375,9 @@ def normalize_english_text(
           ``5 km``, ``12:30``, ``March 3, 2020``. Running the broad year
           or cardinal sweeps first would consume the digits as generic
           numbers and the typed passes would have nothing to match.
-        - P must run before G: Pass P (telephone) owns phone-shaped digit
-          groups like ``555-1234``. If G ran first those digits would be
-          read as cardinals and the phone pattern would never fire.
+        - P must run before T: Pass P (telephone) owns phone-shaped digit
+          groups like ``212 555 0199``. Pass T reads ``0199`` as a code, and
+          the phone pattern would never fire.
         - F must run before G: Pass F (years) recognises four-digit year
           tokens via surrounding prepositions (``in 1917``). Pass G's
           cardinal regex would otherwise read ``1917`` as "one thousand
@@ -1171,9 +1428,13 @@ def normalize_english_text(
     # `Mr.` or `etc.` that share the period character.
     from src._en_pass_r_urls import _pass_r_urls_emails
     text = _pass_r_urls_emails(text)
+    # Phone numbers before everything that reads a group of digits.
+    from src._en_pass_p_telephone import _pass_p_telephone
+    text = _pass_p_telephone(text)
     # Pass T: times, decades, fractions, ranges and codes, while their
     # signs are still in the text.
     text = _pass_t_typed_numbers(text)
+    text = _EN_EM_DASH_RE.sub(" - ", text)
     # Pass Q — symbol expansion (−, ×, ±, ≈, +, = …). After R so a query
     # string's `=` and `+` are inside an already-verbalised URL span
     # instead of being read as arithmetic; before L/M/G so `−90` reaches
@@ -1213,9 +1474,6 @@ def normalize_english_text(
     text = _EN_WORD_COLON_RE.sub(" ", text)
     # Pass W — version numbers, after O (dates) and before H (decimals).
     text = _EN_VERSION_RE.sub(lambda m: m.group(0).replace(".", " point "), text)
-    # Telephone before G so phone-shaped digit groups don't get cardinal-read.
-    from src._en_pass_p_telephone import _pass_p_telephone
-    text = _pass_p_telephone(text)
     text = _pass_f_years(text)
     # Pass V — numeric ranges. The year pass handles `1914-1918`, but
     # nothing claimed `42-45`, so the hyphen stayed welded between two
@@ -1229,6 +1487,7 @@ def normalize_english_text(
     # second dash is left welded between two number words. Two passes
     # clear a three-part chain, and the loop is bounded because every pass
     # removes at least one dash.
+    text = _EN_DIGIT_CHAIN_RE.sub(_chain_words, text)
     for _ in range(4):
         rewritten = _EN_RANGE_RE.sub(_range_words, text)
         if rewritten == text:

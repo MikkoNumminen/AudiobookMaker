@@ -1,0 +1,154 @@
+# Words of two to five letters that are read as words when a text has them in
+# capitals: "I NEED you", "IT WAS late", "MOM!". Loaded by
+# src/_en_pass_s_acronyms.py, which spells every other short word in capitals
+# letter by letter.
+#
+# Do not add words that are also said letter by letter (AD, AM, ER, LA, SAT,
+# ACT, US, IT, WHO).
+
+words: >-
+  able about above acre add admit adult afar after again agree ah aha ahead
+  air alarm alike alive all allow aloft alone aloud also amid among an and
+  angel anger angle angry ankle annoy any apart apple apron arch are argue
+  arise arms army as aside ask asked asks at ate aunt aunts avoid awake
+  award aware away awful axe baby back backs bad baker bald ball band bang
+  bank bare bark barn base basic bath be beach beam bean bear beard beast
+  beat bed beds been beer beg began begin begun being bell belly below belt
+  bench bend bent berry best bet bid big bike bind bird birds birth bite
+  bits black blade blame bland blank blaze bleak bleed bless blew blind
+  block blond blood bloom blow blown blows blue blunt blush board boat boats
+  body boil bold bolt bomb bone bones boo book boot boots bored born boss
+  both bow bowl box boxes boy boys brain brand brass brave bread break bred
+  brick bride brief bring brink broad broke brook broom brow brush bug build
+  built bunch burn burnt burst bury bus bush busy but buy buys by cage cake
+  call calls calm came camp can candy canoe cape car cards care cared cares
+  carry cart carve cases cash cast catch cats cause cave cease cell cent
+  chain chair chalk charm chase cheap cheat check cheek cheer chess chest
+  chew chief child chill chin choir chose cigar city civil claim class claws
+  clay clean clear clerk click cliff climb clock close cloth cloud clown
+  club clue coach coal coast coat coin cold colds come cook cooks cool copy
+  cord core corn cost costs couch cough count court cover cow cows crack
+  craft crash crawl crazy cream creek creep crept crew cried cries crime
+  crop cross crow crowd crown cruel crush cry cup cups cure curl curse curve
+  cut cute cuts dad daily damn damp dance dare dark dash data date dates
+  dawn day days dead deaf deal dealt dear death debt decay deck deeds deep
+  deer delay deny depth desk devil dial dice did die died dies diet dig dine
+  dirt dirty dish dive dizzy do dock does dog doing doll dolls don doom door
+  doors dose doubt dove down dozen drag drain drama drank draw drawn draws
+  dread dream dress drew dried drift drink drive drop drops drove drown drug
+  drugs drum drunk dry duck due duel dug dull dumb dust duty each eager
+  early earn ears earth ease east easy eat eaten eats edge egg eggs eh eight
+  elbow elder else empty end ends enemy enjoy enter epic equal error essay
+  even ever every evil exact exams exist exit extra eye eyes face fact faded
+  fail faint fair faith fall falls false fame fancy far farm fast fatal fate
+  fault favor fear feast feed feel feet fell felt fence fetch fever few
+  field fiery fifth fifty fight films final find finds fine fire fires firm
+  first fish fist fists fit fits five fixed flag flame flash flat flee fleet
+  flesh flew flies float flock flood floor flour flow flows flute fly foam
+  focus fog fold folk folks fond food fool fools foot for force fork form
+  fort forth forts forty found four fox frame freak free fresh fried from
+  front frost fruit fuel full fully fun funny fury gain game gang gap gas
+  gate gates gave gaze gears get ghost giant gift gifts girl girls give
+  given gives glad glass globe gloom glory glove glow go goal goat god goes
+  going gone good goods goose got grab grade grain grand grant grape graph
+  grass grave gray graze great greed greet grew grey grief grim grin grip
+  groan gross group grow grown grows guard guess guest guide guilt gun guns
+  guy guys ha habit had hah hair half hall halt hand handy hang happy hard
+  harm harsh has haste hat hate hated hats haunt have hay he head heads heal
+  heap hear heard heart heat heavy heel heirs held hell hello help hence her
+  herd here hero hers hey hide hides high hill hills him hint hire his hiss
+  hit hits hmm hold hole holes holy home honey honor hood hook hope hopes
+  horn horse hosts hot hotel hour hours house how hug huge huh hum human
+  humor hung hunt hurry hurt hush ice icy idea ideal idiot idle if image in
+  inch inner input into iron is issue item items its jail jaw jewel job jobs
+  join joint joke jokes joy judge juice july jump june jury just keen keep
+  keeps kept key keys kick kid kids kill kind kinds king kiss kite knee
+  kneel knees knelt knew knife knit knock knot know known knows label labor
+  lack lad lady laid lake lamb lame lamp land lands lane large last late
+  later laugh law lawn laws lay layer lazy lead leaf lean leap learn least
+  leave left leg legs lemon lend less let level liar lie lied lies life
+  lift light like likes limb limit line lined lines lion lions lips list
+  lists live liver lives loan lock locks lodge log logic long look loose
+  lord lorry lose loser loss lost lot lots loud love lover loves low lower
+  loyal luck lucky lump lunch lung lungs lying mad made magic maid mail main
+  major make maker male mama man manor many march marry mask mass match mate
+  may maybe mayor me meal meals mean means meant meat medal meet melt men
+  mercy mere merry mess messy metal midst mild mile miles milk mill mind
+  mine minor minus mirth miss misty mix mob model mom money month mood moon
+  moral more most motor mount mouse mouth move movie much mud mum mummy
+  music must my myth nah nail naked name nasty near neat neck need needs
+  nerve nest nests never new news next nice night nine no noble nod noise
+  none noon nope nor north nose not note notes novel now nurse nuts oak oath
+  obey ocean odd odds of off offer often oh oi oil okay old olive on once
+  one onion only onto ooh oops open opens opera or orbit order other ouch
+  ought ounce our out outer over owe owed own owner pace pack page paid pain
+  paint pair pale palm panic pants papa paper park part party past patch
+  path paths pause paw pay pays peace peak pearl pen penny pens phew phone
+  photo piano pick piece pig pigs pile pilot pinch pine pink pipe pitch pity
+  place plain plan plane plans plant plate play plays plead plot plus poem
+  poems poet point poked polar pole pond pool poor pope porch pork port pose
+  post pot pots pound pour power pray press pride pried prime print prize
+  proof prose proud prove psst pull pulls pulse punch pupil pure purse push
+  put queen quest quick quiet quit quite quote race radio rage raid rail
+  rain raise ran ranch range rank rapid rare rat rate rats raw reach react
+  read ready real realm rear rebel red refer reign relax reply rest rests
+  rice rich ride rider ridge rifle right ring rings riot ripe rise risen
+  risk risky rival river road roads roar roast rob robe rock rocks rode roll
+  roof room roomy root rope rough round route row royal rub rude rugby ruin
+  rule ruled rules run runs rush rust sack sad sadly safe said sail saint
+  salad sale salt same sand sang sank sauce save saved saw say scale scare
+  scary scene scent scold score scorn scout scrap sea seal seat seats see
+  seek seem seems seen sees seize self sell send sends sense sent serve sets
+  seven shade shaft shake shaky shall shame shape share sharp shave she shed
+  sheep sheet shelf shell shh shine shiny ship ships shirt shock shoe shoes
+  shone shook shoot shop shops shore short shot shout show shown shows shut
+  shy sick side sides sigh sight sign silk silly sin since sing sings sink
+  sins sir sit sits six sixes sixth sixty size skies skill skin skip skirt
+  skull sky slam slap slave sleep slept slice slid slide slip slope slow
+  smack small smart smell smile smoke snack snake snap snow snowy so soap
+  sob sober sock socks sofa soft soil sold solid solve some son song soon
+  sore sorry sort sorts soul souls sound soup sour south space spade spare
+  spark speak spear speed spell spend spent spice spill spin spine spit
+  spite split spoil spoke spoon sport spot spray spy squad stack staff stage
+  stain stair stake stale stall stamp stand star stare stars start state
+  stay stays steak steal steam steel steep steer stem step steps stick stiff
+  still sting stir stock stole stone stood stool stop stops store storm
+  story stove straw stray strip stuck study stuff style such sugar suit
+  suite sun sunny super sure surge swamp swear sweat sweep sweet swell swept
+  swift swim swing sword swore sworn table tail take taken takes tale tales
+  talk talks tall tank tape task taste tasty taxi teach team tear tears
+  teeth tell tells ten tend tense tent tenth term terms test than thank that
+  the their them then there these they thick thief thigh thin thing think
+  third this those three threw throw thumb thus tide tidy tie tied tiger
+  tight till time timer times tin tiny tip tired title to toast today toe
+  toes told tomb tone too took tool tools tooth top topic torch torn toss
+  total touch tough tour towel tower town toy toys trace track trade trail
+  train trap trash tread treat tree trees trial tribe trick tried tries trip
+  troop truck true truly trunk trust truth try tub tube tune turn turns
+  twice twin twins twist two ugh ugly uh um uncle under undo union unit
+  unite unity until up upon upper upset urban urge use used uses usual utter
+  vague vain valid value vast veil verse very vice video view vile villa
+  vine visit vital vivid voice vow wages waist wait waits wake walk wall
+  want war was watch water waved waves way we weak wear wears weary weed
+  week weeks weep weigh weird well wells went were west wet what wheat wheel
+  when where which while whip whoa whole whom whose why wide wider widow
+  wife wild will wills win wind wine wing wings winks wins wipe wire wise
+  wish witch with wives woke wolf woman women won wood wool word words wore
+  work world worn worry worse worst worth would wound wow wrap wrath wreck
+  wrist write wrong wrote yard yards yay yeah year yell yep yes yet you
+  young your youth zero zone
+
+# Speakers and places: "JONES: Good evening."
+names: >-
+  adam alice amy andy anna anne asia bella ben betty bill billy bob brown
+  carl chile china clara clark cole cuba daisy dan danny david davis dean
+  diana donna doris eddie egypt ella ellen emily emma eric evans felix frank
+  fred gary grace green greg harry helen henry india iowa iran iraq irene
+  italy ivan jack jacob james jane janet japan jason jean jenny jerry jesse
+  jim jimmy joan joe joel john jones josh joyce judy julia julie karen kate
+  katie keith kelly ken kenya kevin larry laura leo lewis lily linda lisa
+  logan louis lucy luke lynn maine maria mark mary mason matt max megan
+  miami mike molly moore nancy nick nina nora ohio oscar otto paris paul
+  peggy percy perry peru peter ralph robin roger rome romeo ron rosa rose
+  ruth ryan sally sam sara sarah scott sean simon smith sofia spain steve
+  sue susan terry texas tim tina toby tom tommy tony wales wendy white york
