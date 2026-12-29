@@ -290,26 +290,3 @@ def test_finished_chunks_stay_when_ffmpeg_is_the_trouble(tmp_path):
         tts_engine.text_to_speech(f"A sentence {time.time()}.", tmp_path / "b.mp3")
     folder = kept[0].parent
     assert [p for p in folder.iterdir() if p.stat().st_size == 6000]
-
-
-def test_parts_of_a_cut_off_joining_are_removed(tmp_path):
-    names = ["book.mp3.123.part", "book.mp3.part", "other.mp3.5.part", "book.mp3"]
-    for name in names:
-        (tmp_path / name).write_bytes(b"x")
-    tts_audio._remove_parts_left_behind(str(tmp_path / "book.mp3"))
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(names[1:])
-
-
-@needs_ffmpeg
-def test_kept_audio_stays_until_the_next_joining_has_worked(tmp_path):
-    kept = tmp_path / "book.mp3.123.part"
-    kept.write_bytes(b"whole audio")
-    broken = tmp_path / "chunk.mp3"
-    broken.write_bytes(b"not audio")
-    with pytest.raises(Exception):
-        tts_audio.combine_audio_files([str(broken)], str(tmp_path / "book.mp3"))
-    assert kept.exists()
-    good = tmp_path / "good.mp3"
-    tts_audio.AudioSegment.silent(300).export(good, format="mp3").close()
-    tts_audio.combine_audio_files([str(good)], str(tmp_path / "book.mp3"))
-    assert (tmp_path / "book.mp3").exists() and not kept.exists()

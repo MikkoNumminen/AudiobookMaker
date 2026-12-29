@@ -10,7 +10,6 @@ when pydub built the combined PCM buffer in RAM).
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -125,21 +124,6 @@ def can_decode() -> bool:
             return len(AudioSegment.from_file(probe)) > 0
         except Exception:
             return False
-
-
-def _remove_parts_left_behind(output_path: str) -> None:
-    """Delete "<output>.<process id>.part" files of runs that were cut off.
-
-    Windows refuses to delete one that an ffmpeg is still writing.
-    """
-    output = Path(output_path)
-    name = re.compile(re.escape(output.name) + r"\.\d+\.part")
-    try:
-        for path in output.parent.iterdir():
-            if name.fullmatch(path.name):
-                path.unlink(missing_ok=True)
-    except OSError:
-        pass
 
 
 def combine_audio_files(
@@ -287,9 +271,6 @@ def combine_audio_files(
                 f"ffmpeg concat failed (exit {proc.returncode}): {stderr}"
             )
         move_into_place(part, output_path)
-        # Not before: one of them can be whole audio that a KeptPartError
-        # pointed the user to.
-        _remove_parts_left_behind(output_path)
     except KeptPartError:
         raise  # hours of audio: the message says where it is
     except BaseException:
