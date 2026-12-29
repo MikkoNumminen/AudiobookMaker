@@ -188,13 +188,25 @@ class TestForceReinstall:
         mock_install.assert_called_once()
         assert mock_install.call_args.kwargs.get("force") is True
 
-    def test_base_force_reinstall_delegates_to_plain_install(self) -> None:
+    def test_a_repair_of_piper_replaces_a_damaged_voice(self) -> None:
         inst = PiperInstaller()
-        with mock.patch.object(PiperInstaller, "install") as mock_install:
+        names = ("fi_FI-harri-medium.onnx", "fi_FI-harri-medium.onnx.json")
+        for name in names:
+            (inst._voice_dir / name).write_bytes(b"cut short")
+
+        def download(_url, dest, **_kw):
+            dest.write_bytes(b"complete")
+
+        with mock.patch("src.engine_installer._download_file",
+                        side_effect=download) as fetched:
+            inst.install(_noop_progress, threading.Event())
+            fetched.assert_not_called()
             inst.force_reinstall(_noop_progress, threading.Event())
-        mock_install.assert_called_once()
-        # Base path passes no force kwarg — a plain reinstall.
-        assert "force" not in mock_install.call_args.kwargs
+        try:
+            assert all((inst._voice_dir / n).read_bytes() == b"complete"
+                       for n in names)
+        finally:
+            inst.remove()
 
 
 # ---------------------------------------------------------------------------

@@ -33,6 +33,7 @@ def _steps(inst, **overrides):
         _require_network=lambda: None,
         _pip_works=lambda: True,
         _pip_install=lambda *a, **k: None,
+        _import_error=lambda *a: None,
         _prefetch_models=lambda *a: None,
         _apply_patch=lambda *a: None,
         _smoke_test=lambda *a: None,
@@ -108,14 +109,24 @@ def test_half_deleted_is_not_installed(installed):
         assert not installed.is_installed()
 
 
-def test_repair_needs_less_disk_than_a_first_install(installed, tmp_path):
+def test_repair_needs_less_disk_than_a_first_install(
+    installed, tmp_path, monkeypatch,
+):
     gpu = GpuInfo(has_nvidia=True, vram_mb=8192)
     disk = DiskInfo(free_gb=9.0, total_gb=500.0)
     with patch.object(ei, "detect_gpu", return_value=gpu), \
             patch.object(ei, "check_disk_space", return_value=disk):
-        assert installed.check_prerequisites("en") == []
+        assert "12 GB" in installed.check_prerequisites("en")[0]
         fresh = ChatterboxInstaller(venv_path=tmp_path / "other")
         assert "16 GB" in fresh.check_prerequisites("en")[0]
+        # With the models on the disk only the packages are left.
+        monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+        for folder, names in ei._model_snapshots():
+            for name in names:
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_bytes(b"x")
+        assert installed.check_prerequisites("en") == []
+        assert fresh.check_prerequisites("en") == []
 
 
 def test_progress_is_in_the_users_language(installed):

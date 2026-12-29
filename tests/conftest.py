@@ -270,7 +270,20 @@ def _keep_the_real_engine_out_of_reach(tmp_path_factory):
             raise AssertionError(f"a test tried to delete {target}")
         return real_rmtree(path, *args, **kwargs)
 
+    def guarded(function):
+        # These delete single files before the folder, past the guard above.
+        def call(folder):
+            target = Path(folder).resolve()
+            if not target.is_relative_to(temp):
+                raise AssertionError(f"a test tried to delete {target}")
+            return function(folder)
+        return call
+
     with pytest.MonkeyPatch.context() as mp:
+        for name in ("_delete_venv", "_delete_snapshot"):
+            mp.setattr(engine_installer, name, guarded(getattr(engine_installer, name)))
+        # The downloaded models of this machine, wherever they are.
+        mp.setenv("HF_HUB_CACHE", str(tmp_path_factory.mktemp("hf_hub")))
         mp.setattr(shutil, "rmtree", guarded_rmtree)
         mp.setattr(engine_installer, "DEFAULT_VENV_PATH",
                    tmp_path_factory.mktemp("engine") / ".venv-chatterbox")

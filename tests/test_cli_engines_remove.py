@@ -25,6 +25,7 @@ def _make_fake_installer(engine_id: str = "piper", *, remove_return: bool = True
     inst = mock.MagicMock()
     inst.is_installed.return_value = True
     inst.remove.return_value = remove_return
+    inst.models_size.return_value = 0
     return inst
 
 
@@ -42,6 +43,20 @@ def _run(args: list[str]) -> tuple[int, str, str]:
 # ---------------------------------------------------------------------------
 # --yes --json: removes engine, emits {"ok": true, "id": ...}, exit 0
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flags", [[], ["--models"]])
+def test_the_model_files_are_mentioned_or_deleted(flags):
+    import src.engine_installer as ei
+
+    fake = _make_fake_installer("chatterbox_grandmom")
+    fake.models_size.return_value = 5 * 1024 ** 3
+    with mock.patch.object(ei, "get_installer", return_value=fake):
+        rc, out, _ = _run(
+            ["engines", "remove", "--yes", *flags, "chatterbox_grandmom"])
+    assert rc == 0
+    assert fake.remove_models.called is bool(flags)
+    assert ("5.0 GB" in out) is not bool(flags)
 
 
 class TestEnginesRemoveJson:

@@ -25,8 +25,17 @@ class _Installer:
         self.installed = False
         return True
 
+    leftovers = False
+    models = 0
+
     def is_installed(self):
         return self.installed
+
+    def has_leftovers(self):
+        return self.leftovers
+
+    def models_size(self):
+        return self.models
 
     def get_steps(self):
         return [InstallStep("a", "A", estimated_size_mb=2048)]
@@ -134,6 +143,30 @@ def test_engine_files_are_left_alone_while_they_are_in_use(page, action):
     assert boxes.showerror.call_count == 2
     installer.remove.assert_not_called()
     assert not view.is_installing()
+
+
+@pytest.mark.parametrize("answers, deleted", [
+    ([True, True], True), ([True, False], False)])
+def test_uninstall_asks_about_the_model_files(page, answers, deleted):
+    view, installer, boxes = page
+    installer.models = 5 * 1024 ** 3
+    installer.remove_models = MagicMock()
+    boxes.askyesno.side_effect = answers
+    view._on_uninstall(installer)
+    _wait(view, lambda: boxes.showinfo.called)
+    assert "5.0" in boxes.askyesno.call_args.args[1]
+    assert installer.remove.called
+    assert installer.remove_models.called is deleted
+
+
+def test_an_unfinished_install_can_be_removed(page):
+    view, installer, _boxes = page
+    installer.installed = False
+    view.refresh()
+    assert len(view._engine_rows["fake"]["btns"]) == 1
+    installer.leftovers = True
+    view.refresh()
+    assert view._engine_rows["fake"]["btns"][1].cget("text") == view._s("uninstall_btn")
 
 
 def test_both_languages_have_every_text():

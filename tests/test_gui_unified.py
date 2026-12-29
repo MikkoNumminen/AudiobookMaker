@@ -844,6 +844,9 @@ class TestEngineRowRepairButton:
         def get_steps(self):
             return []
 
+        def has_leftovers(self):
+            return False
+
     def test_installed_engine_shows_repair_and_uninstall(self, app):
         view = app._settings_view
         view._build_installer_row(self._FakeInstaller("fake_installed", True), 0)

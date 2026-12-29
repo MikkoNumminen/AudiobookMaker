@@ -47,6 +47,7 @@ _ENGINE_MGR_STRINGS = {
         "back": "Takaisin",
         "prereq_fail": "Esivaatimukset eivät täyty:",
         "confirm_uninstall": "Haluatko varmasti poistaa moottorin?",
+        "confirm_models": "Poistetaanko myös moottorin mallitiedostot ({gb} Gt)? Muut ohjelmat voivat käyttää samoja tiedostoja. Säilytä ne, jos aiot asentaa moottorin uudelleen.",
         "uninstall_done": "Poistettu.",
         "install_done": "Asennus valmis.",
         "install_failed": "Asennus epäonnistui:",
@@ -82,6 +83,7 @@ _ENGINE_MGR_STRINGS = {
         "back": "Back",
         "prereq_fail": "Prerequisites not met:",
         "confirm_uninstall": "Really uninstall this engine?",
+        "confirm_models": "Delete the engine's model files too ({gb} GB)? Other programs may use the same files. Keep them if you plan to install the engine again.",
         "uninstall_done": "Uninstalled.",
         "install_done": "Install complete.",
         "install_failed": "Install failed:",
@@ -393,6 +395,15 @@ class EngineManagerView(ctk.CTkFrame):
             )
             install_btn.pack(side=tk.LEFT)
             btns = [install_btn]
+            if installer.has_leftovers():
+                # A cancelled or failed install left gigabytes behind.
+                uninstall_btn = ctk.CTkButton(
+                    btn_box, text=self._s("uninstall_btn"),
+                    command=lambda inst=installer: self._on_uninstall(inst),
+                    width=90,
+                )
+                uninstall_btn.pack(side=tk.LEFT, padx=(4, 0))
+                btns.append(uninstall_btn)
 
         self._engine_rows[installer.engine_id] = {
             "row": row, "status": status_lbl, "size": size_lbl, "btns": btns,
@@ -485,6 +496,11 @@ class EngineManagerView(ctk.CTkFrame):
             self._cancel_btn.configure(
                 state="disabled", text=self._s("cancelling"))
 
+    def wait_for_install(self, seconds: float) -> None:
+        """Wait for the work on an engine to end. Its thread never calls Tk."""
+        if self._install_thread is not None:
+            self._install_thread.join(seconds)
+
     def _poll_progress(self) -> None:
         # Asked before the queue is emptied: whatever the thread put there
         # last is read below.
@@ -566,7 +582,12 @@ class EngineManagerView(ctk.CTkFrame):
             self._s("title"), self._s("confirm_uninstall"), parent=self,
         ):
             return
-        if self._refuse_now():  # started while the question was open
+        size = installer.models_size()
+        models = bool(size) and messagebox.askyesno(
+            self._s("title"),
+            self._s("confirm_models").format(gb=f"{size / 1024 ** 3:.1f}"),
+            parent=self)
+        if self._refuse_now():  # started while the questions were open
             return
         # On a thread: an engine folder takes a while to delete.
         self._show_progress(self._s("uninstalling"))
@@ -576,7 +597,9 @@ class EngineManagerView(ctk.CTkFrame):
         def work() -> None:
             try:
                 with BusyMark():
-                    result["removed"] = installer.remove()
+                    result["removed"] = installer.remove() or models
+                    if models:
+                        installer.remove_models()
             except Exception as exc:
                 logger.exception("Uninstall failed: %s", installer.engine_id)
                 result["error"] = str(exc)

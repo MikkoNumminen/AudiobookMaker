@@ -22,6 +22,7 @@ import argparse
 import json
 import sys
 import threading
+from typing import Callable
 
 from src.cli._common import (
     EXIT_BAD_INPUT,
@@ -102,6 +103,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     rem = sub.add_parser("remove", help="Remove an installed TTS engine's assets.")
     rem.add_argument("engine_id", metavar="ID", help="Engine id to remove.")
     rem.add_argument("--yes", action="store_true", default=False, help="Skip confirmation.")
+    rem.add_argument(
+        "--models", action="store_true", default=False,
+        help="Also delete the engine's downloaded model files.")
     add_output_mode_flags(
         rem,
         json_help=(
@@ -195,6 +199,38 @@ def _run_repair(args: argparse.Namespace) -> int:
     return _run_install_or_repair(args, repair=True)
 
 
+def _call_interruptibly(
+    work: Callable[[], None], cancel_event: threading.Event,
+) -> None:
+    """Call *work* so that Ctrl-C stops it at once.
+
+    On this thread the key would wait for the next line that pip prints. The
+    end is announced by an event: after an interrupted join() Python takes a
+    thread that still runs for a finished one.
+    """
+    finished = threading.Event()
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as exc:  # raised again below
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    threading.Thread(target=run, daemon=True, name="engine-install").start()
+    try:
+        while not finished.wait(0.2):
+            pass
+    except KeyboardInterrupt:
+        cancel_event.set()
+        finished.wait(30)
+        raise
+    if errors:
+        raise errors[0]
+
+
 def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
     """Shared install/repair driver.
 
@@ -282,8 +318,11 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
     runner = installer.force_reinstall if repair else installer.install
     try:
         with BusyMark():
-            runner(_progress, cancel_event)
-    except InterruptedError:
+            _call_interruptibly(lambda: runner(_progress, cancel_event),
+                                cancel_event)
+        if cancel_event.is_set():
+            raise InterruptedError  # stopped between two steps
+    except (InterruptedError, KeyboardInterrupt):
         print(f"{verb} cancelled.", file=sys.stderr)
         return EXIT_CANCELLED
     except Exception as exc:
@@ -355,11 +394,15 @@ def _run_remove(args: argparse.Namespace) -> int:
         if hasattr(installer, "remove"):
             with BusyMark():
                 removed_any = bool(installer.remove())
+                left = installer.models_size()
+                if left and getattr(args, "models", False):
+                    installer.remove_models()
+                    removed_any, left = True, 0
         else:
             # Defensive fallback for any installer that predates the public
             # remove() contract — surface as "not installed" rather than
             # silently doing nothing.
-            removed_any = False
+            removed_any, left = False, 0
     except Exception as exc:
         return _err(f"Remove failed: {exc}", EXIT_INTERNAL)
 
@@ -370,6 +413,10 @@ def _run_remove(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "id": engine_id}), flush=True)
     elif not quiet:
         print(f"Removed: {engine_id}")
+        if left:
+            print(f"Its model files ({left / 1024 ** 3:.1f} GB) are still in the "
+                  "Hugging Face cache, which other programs may use too. "
+                  "'engines remove --models' deletes them.")
     return EXIT_OK
 
 

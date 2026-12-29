@@ -430,6 +430,7 @@ audiobookmaker-cli engines repair chatterbox_grandmom
 |------|-------------|
 | `ID` | Engine id to remove. |
 | `--yes` | Skip confirmation. |
+| `--models` | Also delete the engine's downloaded model files. |
 | `--json` | Emit a single result object with fields: ok, id. Also bypasses the interactive confirmation prompt. |
 | `--quiet` | Suppress the removal confirmation message. |
 
