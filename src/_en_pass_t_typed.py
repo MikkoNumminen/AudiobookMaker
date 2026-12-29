@@ -62,7 +62,9 @@ def _count_of_amounts_re() -> re.Pattern[str]:
 # --- groups of digits -------------------------------------------------------
 
 _SPACED_THOUSANDS_RE = re.compile(
-    r"(?<![\w.,:+-])(?<!\d )[1-9]\d{0,2}(?:[ \u202f]\d{3})+(?![\w-]|[ ,]?\d)")
+    # "At 10:30 200 people" is a time and a count, "1:50 000" a scale.
+    r"(?<![\w.,+-])(?:(?<!\d:)|(?<=\b1:))(?<!\d )"
+    r"[1-9]\d{0,2}(?:[ \u202f]\d{3})+(?![\w-]|[ ,]?\d)")
 _INTERNATIONAL_RE = re.compile(
     r"(?<!\w)\+(\d{1,3}(?:[ -]?\(0\)(?:\d{1,4})?)?(?:[ -]\d{2,4}){2,5})(?![\w-])")
 # Longer than a number has a name for: a key, or the digits of a constant.
@@ -71,17 +73,12 @@ _ENDLESS_RE = re.compile(r"(?:\d{1,3}(?:,\d{3}){12,}|\d{40,})(?:\.\d+)?")
 _PLURAL_NOUN = (
     r"\s+(?!(?:was|has|is|as|this|its|his|does|across|always|perhaps|towards"
     r"|less|times|plus|minus|per)\b)[a-z]+s\b")
-# Without "000" at the end a small-letter noun, a sign or one of these words
-# shows that the groups are one number and not the cells of a table.
-_AMOUNT_BEFORE_RE = re.compile(
-    r"(?:[$£€]|\b(?:of|about|around|over|nearly|almost|than|to|from|between"
-    r"|approximately|some|only|reached)\s)$", re.IGNORECASE)
-_ROW_NAME_RE = re.compile(
-    r"\b(?!(?:The|A|An|In|At|On|To|From|Of|And|But|Nearly|By|With|For|Is|Was"
-    r"|When|Then|So|If|As|All|These|Those|Some|About|Over|Around|Almost|Only"
-    r"|Between|Another|More|Up)\b)[A-Z][\w.]*\s$")
+# A row of a table: a name of up to three words, and nothing but numbers.
+_TABLE_ROW_RE = re.compile(
+    r"[ \t]*(?!.*\b(?:of|was|is|were|are|about|to)\b)(?:[A-Za-z][\w.'-]*[ \t]+){0,3}"
+    r"[\d.,%-]*[\d%](?:[ \t]+[\d.,%-]*[\d%])+[ \t]*")
 # "at 1400 hours", "from 1400 hours to 1600 hours", "before 0600 hrs"
-_HOURS = r"\s*(?:hours|hrs?|h)\b(?!\s+(?:of|an?|per|each)\b)(?:\.(?=\s+[a-z]))?"
+_HOURS = r"\s*(?:hours|hrs?|h)\b(?!\s+(?:of|an?|per|each)\b)(?:\.(?=\s+(?-i:[a-z])))?"
 _MILITARY = r"([01]\d|2[0-3])([0-5]\d)"
 _MILITARY_RE = re.compile(
     rf"\b((?:at|by|until|since)\s+){_MILITARY}{_HOURS}", re.IGNORECASE)
@@ -119,11 +116,10 @@ def _digit_groups(text: str) -> str:
                 or re.search(r"\b[Ff]light\s$", before)
                 or _count_of_amounts_re().match(after)):
             return m.group(0)
-        if _ROW_NAME_RE.search(before) or not (
-                _AMOUNT_BEFORE_RE.search(before)
-                or re.match(r"\s?[$£€%°]|\s(?!(?:and|or|to|vs)\b)[A-Za-z]", after)):
-            return m.group(0)
-        return joined
+        start = m.string.rfind("\n", 0, m.start()) + 1
+        end = m.string.find("\n", m.end())
+        row = m.string[start:end if end >= 0 else len(m.string)]
+        return m.group(0) if _TABLE_ROW_RE.fullmatch(row) else joined
 
     text = _ENDLESS_RE.sub(_endless, text)
     text = _MILITARY_SPAN_RE.sub(
@@ -193,8 +189,9 @@ _TRAIN_TIME_RE = re.compile(
     r"(?<![\w$£€.,])(1\d|2[0-3]|[1-9])\.([0-5]\d)"
     r"(?=\s+(?:train|bus|boat|ferry|flight)\b)")
 _PRICE_RE = re.compile(
-    r"\b(?:prices?d?|stood|stands?|trad\w+|valued|rated?|rates|ratings?|ratios?"
-    r"|shares?|scored?|speeds?|version|average\w*|alpha|measured|peaked|pH)\b",
+    r"\b(?:prices?d?|stood|trad\w+|valued|rated|ratings?"
+    r"|shares?|scored?|speeds?|version|average\w*|alpha|pH)\b|\b(?:stands?|peaked|measured)\s$"
+    r"|(?<!any )(?<!-)\b(?:rates?|ratios?)\s+(?:\w+\s+){0,3}$",
     re.IGNORECASE)
 # "a 2h 30m flight", "in 4m 32s", "1hr 30m"
 _DURATION_RE = re.compile(
@@ -406,7 +403,8 @@ _MIXED_RE = re.compile(
 # "on 1/2 the island" are parts.
 _DAY_PAIR_RE = re.compile(
     r"\b(on|since|until)\s+"
-    r"(?!(?:1/2|[12]/3|[13]/4)\s+(?:full|empty|done|cooked|baked|gone|an?|the|is"
+    # At the start of a sentence it is a date: "On 1/4 the bank was closed".
+    r"(?!(?<!(?-i:O)n )(?:1/2|[12]/3|[13]/4)\s+(?:full|empty|done|cooked|baked|gone|an?|the|is"
     r"|are|was|were|has|have|had|remains?|remained|voted|majority|his|her|its"
     r"|their|my|our|your)\b)"
     r"(\d{1,2})/(\d{1,2})(?![\d/]|\s+of\b"

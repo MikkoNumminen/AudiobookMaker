@@ -868,7 +868,9 @@ _FI_ENDLESS_DIGITS_RE = re.compile(r"\d{40,}")
 # read.
 _SENTENCE_MARK = "\u2063"
 _FI_NEXT_SENTENCE_RE = re.compile(
-    r"(?<=\d)\.(?=[ \t]+(?:[A-ZÅÄÖ][a-zäö]{0,4}\.\s|\d{1,2}\.\d{1,2}\."
+    # but "1. Luku." is a heading
+    r"(?<=\d)\.(?=[ \t]+(?:(?!(?:Luku|Osa|Kirja)\.)[A-ZÅÄÖ][a-zäö]{0,4}\.\s"
+    r"|\d{1,2}\.\d{1,2}\."
     r"|\d{1,2}/\d|[½¼¾⅓⅔+±≈~#<>−]))")
 
 # Pass F: decimals (comma or dot separator).

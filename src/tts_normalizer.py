@@ -203,7 +203,9 @@ def _unwrap_lines(text: str) -> str:
             and not (all_wrapped and usual <= _LONGEST_WRAP)):
         def goes_on(before: str, line: str) -> bool:
             return (line.lstrip()[0].islower() or bool(_DIVIDED_RE.search(before))
-                    or usual >= 50 and len(before) > 0.6 * min(usual, 90)
+                    or not (line.lstrip()[0].isupper() and len(line) > _LONGEST_WRAP
+                            and len(before) <= _LONGEST_WRAP)
+                    and usual >= 50 and len(before) > 0.6 * min(usual, 90)
                     and not _SENTENCE_DONE_RE.search(before))
 
         return out[0] + "".join(

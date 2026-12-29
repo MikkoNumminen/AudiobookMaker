@@ -124,6 +124,8 @@ def _pass_b_whitespace_quotes(text: str) -> str:
     text = _EN_EM_DASH_RE.sub(" \u2014 ", text)
     text = _EN_ACCENT_APOSTROPHE_RE.sub("'", text)
     text = _EN_TYPED_DASH_RE.sub(" \u2014 ", text)
+    text = _EN_YEARS_DASH_RE.sub(
+        lambda m: f"{m[1]}-{m[2]}" if m[1] < m[2] else m[0], text)
     text = drop_page_numbers(text, "")
     text = _EN_ELLIPSIS_RE.sub("\u2026", text)
     return text
@@ -553,7 +555,13 @@ _EN_NAMED_THING_RE = re.compile(
 
 def _is_pronoun(before: str, after: str) -> bool:
     """Is the I after a word such as Chapter or War a person?"""
-    if _EN_PERSON_DOES_RE.match(after):
+    # A war or a group saw, needed and preferred things too, so for most verbs
+    # the words before the noun have to show that the sentence goes on.
+    if _EN_PERSON_DOES_RE.match(after) and (
+            _EN_ONLY_PERSON_RE.match(after) or _EN_THE_ONE_RE.search(before)
+            or _EN_NAMED_THING_RE.search(before)
+            or not before.endswith("World War")
+            and _EN_IN_CHAPTER_RE.search(before)):
         return True
     if _EN_THE_ONE_RE.search(before) and _EN_ANYONE_DOES_RE.match(after):
         return True
@@ -561,6 +569,16 @@ def _is_pronoun(before: str, after: str) -> bool:
         return False
     return bool(_EN_NAMED_THING_RE.search(before) or re.search(
         r"\b(?:this|that|the|each|every)\s+\w+$", before, re.IGNORECASE))
+
+
+_EN_ONLY_PERSON_RE = re.compile(r"\s+(?:have|am|do|don't|think|know|believe)\b")
+_EN_IN_CHAPTER_RE = re.compile(
+    r"\b(?:in|of|at|as|from|after|before|during|since|for|with|on|to)"
+    r"\s+(?:\w+\s+)?\w+$", re.IGNORECASE)
+# "The war (1939\u20141945)", but "1998\u201420 years earlier"
+_EN_YEARS_DASH_RE = re.compile(
+    r"(?<![\w.,-])(1\d{3}|20\d{2}) \u2014 (1\d{3}|20\d{2})(?!\w|[.,]\d)"
+    r"(?!\s+(?:years|people|men|miles)\b)")
 
 
 def _pass_d_roman_in_context(text: str) -> str:
@@ -1059,7 +1077,7 @@ def _get_unit_re() -> re.Pattern[str]:
         # fires (the unit pass becomes a no-op).
         pattern = r"(?!x)x"
     return re.compile(
-        r"(?<![\w.,:])(" + _AMOUNT_FRAGMENT + r")([ \t]*)(" + pattern + r")\b"
+        r"(?<![\w.,])(?<!\d:)(" + _AMOUNT_FRAGMENT + r")([ \t]*)(" + pattern + r")\b"
         r"(?:\.(?=\s+(?-i:[a-z])))?",  # "10 ft. long"
         flags=re.IGNORECASE,
     )
@@ -1090,7 +1108,7 @@ _WRITTEN_UNITS = {
     "kWh": ("kilowatt hour", "kilowatt hours"),
 }
 _WRITTEN_UNIT_RE = re.compile(
-    r"(?<![\w.,:-])(" + _AMOUNT_FRAGMENT + r")[ \t]?(kWh|kW|MW|W|V|h)\b"
+    r"(?<![\w.,-])(?<!\d:)(" + _AMOUNT_FRAGMENT + r")[ \t]?(kWh|kW|MW|W|V|h)\b"
     r"(?!\.?[ \t]+[A-Z]|(?<=W)\.[ \t]+\d|[-'/&])")  # "55 W. 42nd St."
 # "In 2019 TB killed", "a 1952 MG": letters behind a year
 _EN_AFTER_YEAR_RE = re.compile(
@@ -1233,7 +1251,7 @@ _EN_WORD_COLON_RE = re.compile(r"(?<=[a-z]):(?=[a-z])")
 # keep it from eating chapter:verse markers written without a colon, and
 # the explicit colon means ratios like "3 to 14" don't trigger here.
 _EN_TIME_RE = re.compile(
-    r"\b([01]?\d|2[0-3]):([0-5]\d)\b(?![.,:]\d)"
+    r"\b([01]?\d|2[0-3]):([0-5]\d)(?:\b|(?=h\b))(?![.,:]\d)"
     r"(?:\s?(hours|hrs?|h|mins?)\b(?:\.(?=\s+[a-z]))?)?")
 # "He ran the mile in 3:59.4."
 _EN_RACE_TIME_RE = re.compile(

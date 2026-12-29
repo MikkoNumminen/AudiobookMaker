@@ -241,7 +241,9 @@ _ESSIVE_RE = re.compile(
 # "Toukokuun 5. pidettiin", "Kilpailun 1. saa": a verb, which has no case. In
 # "2. maailmansotaan" and "5. minuuttiin" the same endings belong to a noun.
 _VERB_RE = re.compile(
-    r"(?!\w*(?:sotaan|minuuttiin|instituuttiin)$)"
+    r"(?!\w*(?:sotaan|hautaan|lauttaan|minuuttiin|instituuttiin|settiin"
+    r"|kabinettiin|[kv]intettiin|kvartettiin|duettiin|sonettiin|balettiin"
+    r"|konsulaattiin|pakettiin|bittiin|planeettaan)$)"
     r"(?:\w+(?:[eiou]t(?:aan|ään)|d(?:aan|ään)|[aeiouyäö]ttiin)"
     r"|saa|sai|alkaa|alkoi|voittaa|voitti|ottaa|otti|päättyy|päättyi|tapahtuu"
     r"|tapahtui|järjestetään|syntyi|kuoli|jää|jäi|pääsee|pääsi)")
@@ -503,9 +505,13 @@ _DATE_RE = re.compile(
 )
 # A noun in the partitive counts: "5.3. 1500 miestä". A participle does not:
 # "5.3. 1940 solmittua rauhaa".
+_LISTED_NEXT = (
+    r"\s+(?:euroa|markkaa|ihmistä|henkeä|metriä|kappaletta|asukasta"
+    r"|miestä|naista|lasta|sotilasta)\b")
 _COUNTED_NEXT = (
-    r"(?:-luvu|\s+(?:euroa|markkaa|ihmistä|henkeä|metriä|kappaletta|asukasta"
-    r"|miestä|naista|lasta|sotilasta)\b"
+    # No nouns that are counted: "eduskunta", "alkaa", "mutta"
+    r"(?!\s+(?:\w*kunta|\w*taa|\w*tää|\w*kaa|mutta|jotta|kohta|monta)\b)"
+    rf"(?:-luvu|{_LISTED_NEXT}"
     r"|\s+(?!\w*(?:ttua|ttyä|nutta|nyttä|vaa|vää|tua|tyä)\b)"
     r"[a-zäö]{3,}(?:lla|llä|ssa|ssä|sta|stä)(?!\w)(?<![a-zäö])"
     r"|\s+(?!\w*(?:ttua|ttyä|nutta|nyttä|vaa|vää|tua|tyä|lla|llä|ssa|ssä|sta"
@@ -514,7 +520,8 @@ _COUNTED_NEXT = (
 _SPACED_DATE_RE = re.compile(
     r"(?<![\w.,])(\d{1,2})\.(?:[ \u00a0](\d{1,2})\.[ \u00a0]?|(\d{1,2})\.[ \u00a0])"
     r"((?:1\d|20)\d{2})(?![\d.,]\d|\d)"
-    rf"(?!{_COUNTED_NEXT})")
+    # Three numbers with spaces between them are a date before other nouns.
+    rf"(?!{_LISTED_NEXT})(?(3)(?!{_COUNTED_NEXT}))")
 # "5. ja 6.12.": the days in front share the month.
 _DAYS_BEFORE_DATE_RE = re.compile(
     rf"(?<![\w.,])((?:\d{{1,2}}\.\s*(?:,|ja|tai|sekä|että)\s*){{1,20}})"
@@ -525,13 +532,19 @@ _SHORT_YEAR_RE = re.compile(
     r"|syntynyt|kuoli|kuollut|allekirjoitettu|voimassa|\w+(?:nantai|stai"
     r"|orstai|rjantai|uantai|unnuntai)\w*)\.?:?\s+)?"
     r"(?<![\w.,])(?P<d>\d{1,2})\.(?P<m>\d{1,2})\.(?P<y>\d{2})(?![\d.]*\d)")
+# "1.1:stä alkaen", "31.12:een asti"
+_DATE_ENDING_RE = re.compile(
+    r"(?<![\w.,:-])(\d{1,2})\.([1-9]|1[0-2])\.?:(?:sta|stä|lta|ltä|een|hin|lle)"
+    r"(?=\s+(?:alkaen|lähtien|asti|saakka|mennessä)\b)")
 # After these the letters above are a matter of the past.
 _PAST_RE = re.compile(
     r"\b(?:päivätty|syntyi|syntynyt|kuoli|kuollut|allekirjoitettu)\b",
     re.IGNORECASE)
 # "ajassa 2.05.12", "Voittoaika oli 2.08.15"
 _RESULT_BEFORE_RE = re.compile(
-    r"(?:aika|ajassa|ajalla|aikaa|kesto)(?:\s+(?:on|oli|noin|vain))*\s+$",
+    # but "Toimitusaika 12.05.24" is a date
+    r"(?<!toimitus)(?<!kokous)(?<!tapaamis)(?<!alkamis)(?<!aloitus)(?<!lähtö)"
+    r"(?<!saapumis)(?<!määrä)(?:aika|ajassa|ajalla|aikaa|kesto)(?:\s+(?:on|oli|noin|vain))*\s+$",
     re.IGNORECASE)
 # "5.12:sta 7.12:een". One alone may be a version ("4.9:n") or an average.
 _DATE_PAIR_ENDING_RE = re.compile(
@@ -646,24 +659,36 @@ def expand_dates(text: str) -> str:
     text = _SPACED_DATE_RE.sub(_spaced, text)
     text = _say_heading_numbers(text)
 
-    def _pair(m: re.Match[str]) -> str:
-        d1, m1, gap, d2, m2 = m.groups()
+    def _named(m: re.Match[str]) -> bool:
+        """After a name, as in "Python 3.11:stä", it is a version."""
         name = re.search(r"(?<![.!?])(?<![.!?\n] )\b[A-ZÅÄÖ]\S*\s+$",
                          text[max(0, m.start() - 40):m.start()])
+        return bool(name and name.start()) or numbering_before(text, m.start())
+
+    def _pair(m: re.Match[str]) -> str:
+        d1, m1, gap, d2, m2 = m.groups()
         if (not (_valid(d1, m1) and _valid(d2, m2))
                 or (int(m1), int(d1)) >= (int(m2), int(d2))
-                or name and name.start() or numbering_before(text, m.start())):
+                # "24.12:sta 6.1:een" goes over the new year
+                and not (int(m1) >= 11 and int(m2) <= 2
+                         and max(int(d1), int(d2)) > 12)
+                or _named(m)):
             return m.group(0)
         return f"{d1}.{m1}.{gap}{d2}.{m2}."
 
     text = _DATE_PAIR_ENDING_RE.sub(_pair, text)
 
+    text = _DATE_ENDING_RE.sub(
+        lambda m: m.group(0) if not _valid(m[1], m[2]) or _named(m)
+        else f"{m[1]}.{m[2]}.", text)
+
     def _short_year(m: re.Match[str]) -> str:
         day, month = m.group("d", "m")
         # "2.05.30" is a finishing time: an hour has one digit, its minutes two.
         padded = len(day) == 2 and "0" in (day[0], month[0])
-        if not m.group("sign") and _RESULT_BEFORE_RE.search(
-                text[max(0, m.start() - 40):m.start()]):
+        if (not m.group("sign") and not re.match(r"\s+klo\b", text[m.end():])
+                and _RESULT_BEFORE_RE.search(
+                    text[max(0, m.start() - 40):m.start()])):
             return m.group(0)
         if not _valid(day, month) or not (m.group("sign") or padded):
             return m.group(0)
@@ -693,8 +718,10 @@ def expand_dates(text: str) -> str:
         d1, m1, d2, m2 = m.group("d1", "m1", "d2", "m2")
         if not (_valid(d1, m1) and _valid(d2, m2)):
             return m.group(0)
-        if not (m.group("y1") or m.group("y2")) and numbering_before(
-                text, m.start()):
+        # "Kuvat 2.1.-2.4." are numbers, "Jakso 1.1.-31.3." is a time.
+        if (not (m.group("y1") or m.group("y2"))
+                and (d1 == d2 or max(int(d1), int(d2)) <= 12)
+                and numbering_before(text, m.start())):
             return m.group(0)
         start = ordinal(int(d1), "elative")
         if m1:
@@ -918,14 +945,19 @@ _ABBREVIATED_UNIT_RE = re.compile(
     r"(\d[ \t\u00a0]*(?:v|kk|vk|vrk|kpl|tl|rkl|min))\."
     # "5 min. 30 s", but "Paista 10 min. 2. Lisää vettä"
     r"(?=\s+[a-zäöå]|\s+\d+(?:[.,]\d+)?[ \t\u00a0]*"
-    r"(?:v|kk|vk|vrk|kpl|tl|rkl|min|h|s|pv)\b|[,;)])"
+    r"(?:v|kk|vk|vrk|kpl|tl|rkl|min|h|s|pv|sek|sekuntia|minuuttia|tuntia|päivää"
+    r"|viikkoa|kuukautta)\b|[,;)])"
 )
 # "25 000 v. 1920" is an amount and a year.
 _YEAR_AFTER_V_RE = re.compile(r"\.?\s+(?:1\d|20)\d\d\b")
 # "osa 2 s. 45", "1999 s. 45": a page
 _PAGE_AFTER_RE = re.compile(r"\.\s*\d")
 _PAGED_BEFORE_RE = re.compile(
-    r"\b(?:osa|nro|numero|nide|vsk|lehti|liite)\.?\s+$", re.IGNORECASE)
+    r"\b(?:(?:osa|nro|numero|nide|vsk|lehti|liite)\.?\s+"
+    r"|(?:luku|luvu\w+|kuva\w*|kuvio\w*|taulukko|tauluko\w+|kaavio\w*|tehtäv\w+"
+    r"|teht\.|harjoitu\w+|harj\.|kappale(?:en|essa)?|kpl|koh(?:ta|da\w+)"
+    r"|esimerk\w+|esim\.|kart(?:ta|a\w+)|virsi|virret|liittee\w+|sivu\w*"
+    r"|kirjan?)\s+(?:\d+(?:\s*[-–,]\s*|\s+(?:ja|sekä)\s+))*)$", re.IGNORECASE)
 # "Klo 9.30 V. Virtanen", "Sija 1 W. Virtanen"
 _PLACED_BEFORE_RE = re.compile(
     r"\b(?:klo|kello|sija|sivu|huone|nro|numero)\.?\s+(?:\d{1,2}[.:])?$",
@@ -980,7 +1012,7 @@ def _is_no_unit(text: str, m: re.Match[str]) -> bool:
     """True when the letters after a number are an abbreviation."""
     symbol = m.group("unit")
     after = text[m.end():m.end() + 12]
-    before = text[max(0, m.start() - 16):m.start()]
+    before = text[max(0, m.start() - 30):m.start()]
     if symbol == "v" and _YEAR_AFTER_V_RE.match(after):
         return True
     if symbol == "s" and _PAGE_AFTER_RE.match(after):
@@ -1096,7 +1128,12 @@ _PAIR_LABEL_RE = re.compile(
 _GRADE_BEFORE_RE = re.compile(
     r"\b(?:arvosana\w*|tulos|pisteet)(?:\s+(?:on|oli))?\s+$", re.IGNORECASE)
 # "Hän syntyi 2/3 1918", "Katu 1, 5/6 krs."
-_NO_SHARE_AFTER_RE = re.compile(r"\s+(?:(?:1[5-9]|20)\d\d\b|krs|kerro)")
+_NO_SHARE_AFTER_RE = re.compile(
+    r"\s+(?:(?:1[5-9]|20)\d\d\b(?!-luvu|\s+(?:euro|henge|henke|ihmi))|krs|kerro)")
+# Fifths are common shares. Near one of these they are a mark: "Annan sille 4/5."
+_MARK_NEAR_RE = re.compile(
+    r"arvos|arvio|tähte|piste|koke|tentti|testi|tulos|tuomio|kirja|elokuva|annan"
+    r"|antoi|\bsai", re.IGNORECASE)
 _POINTS_AFTER_RE = re.compile(r"\s+(?:pistettä|tähteä|pisteen|tähden)\b")
 _HALF_FORMS = {
     "genitive": "puolen", "partitive": "puolta", "inessive": "puolessa",
@@ -1141,7 +1178,8 @@ def expand_fractions(text: str) -> str:
         # "Sain kokeesta 80/100", "Kirja on 8/10."
         if not whole and not m.group(4) and (
                 _NO_SHARE_AFTER_RE.match(after) or top > 1 and (
-                    bottom == 100 or bottom in {5, 10, 20}
+                    bottom == 100 or (bottom in {10, 20} or bottom == 5
+                                      and _MARK_NEAR_RE.search(before))
                     and re.match(r"\s*(?:[.,;:!?)]|$)", after))):
             return f"{top} {bottom}"
         if not whole and _PAIR_LABEL_RE.search(before) and not re.match(

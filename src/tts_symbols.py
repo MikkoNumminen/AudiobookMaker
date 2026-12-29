@@ -102,7 +102,9 @@ RULE_LINE_RE = re.compile(
 # ² and ³ are powers after a number, a unit or a variable. After anything
 # else they are note marks, like every other raised digit.
 _POWER_RE = re.compile(
-    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z\u0370-\u03ff])(?:[A-Za-z\u0370-\u03ff]"
+    # "σ²", and "r²" also in "πr²"
+    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z\u0370-\u03ff])[\u0370-\u03ff]"
+    r"|(?<![A-Za-z])(?:[A-Za-z]"
     r"|[kcdm]m|ft|mi|yd|sec|sin|cos|tan|log))"
     r"([²³])(?![⁰¹²³⁴-⁹])"
 )
@@ -114,11 +116,12 @@ _ANY_POWER_RE = re.compile(
     r"(?![⁰¹²³⁴-⁹])")
 # "klo 18³⁰", "Open 9³⁰ to 17⁰⁰": the minutes of a clock time
 _RAISED_MINUTES = r"(?<![\w.,:])(1?\d|2[0-4])([⁰¹²³⁴⁵][⁰⁵])(?![⁰¹²³⁴-⁹])"
-_CLOCK_WORD = (
-    r"\b(?:klo|kello|kello on|at|from|until|till|by|before|after|between"
-    r"|[Oo]pen|[Aa]voinna|[Aa]uki)\.?\s")
 _RAISED_TIME_RES = (
-    re.compile(rf"({_CLOCK_WORD}){_RAISED_MINUTES}", re.IGNORECASE),
+    re.compile(r"(\b(?:klo|kello|kello on|open|avoinna|auki)\.?\s)"
+               + _RAISED_MINUTES, re.IGNORECASE),
+    # "between 10¹⁵ and 10²⁰ atoms", "from 2¹⁰" are powers.
+    re.compile(r"(\b(?:at|from|until|till|by|before|after|between)\s)"
+               r"(?!(?:2|10)[⁰¹²³⁴⁵])" + _RAISED_MINUTES, re.IGNORECASE),
     re.compile(r"((?:\d[.:]\d\d)\s?(?:[-–]|to|and|until|till|ja|tai)\s?)"
                + _RAISED_MINUTES),
     re.compile(r"()" + _RAISED_MINUTES.replace("[⁰¹²³⁴⁵][⁰⁵]", "⁰[⁰⁵]")),
@@ -160,9 +163,26 @@ _HEART_RE = re.compile(
     r"[!.]*)[ \t]*<3+(?=[ \t]*(?:[.!?)]|$))", re.IGNORECASE | re.MULTILINE)
 
 
+_MENU_NAMES = frozenset(
+    "File Edit View Tools Settings Start Insert Format Help Options Preferences"
+    " Tiedosto Muokkaa Näytä Työkalut Asetukset Käynnistä Lisää Muotoile Ohje".split())
+_MENU_VERB_RE = re.compile(
+    r"\b(?:click|choose|open|select|go to|tap|press|use|under|via|menu|see"
+    r"|valitse|avaa|napsauta|klikkaa|napauta|paina|siirry|valikko|valikosta|katso)\b",
+    re.IGNORECASE)
+
+
 def _menu_step(m: re.Match[str]) -> str:
-    named = any(len(word) > 1 and word[0].isupper() for word in m.groups())
-    return f"{m.group(1)}, " if named else m.group(0)
+    if not any(len(word) > 1 and word[0].isupper() for word in m.groups()):
+        return m.group(0)
+    # "Women > Men" compares. A menu has more steps, a known name, or a verb.
+    text = m.string
+    end = text.find("\n", m.end())
+    line = text[text.rfind("\n", 0, m.start()) + 1:end if end >= 0 else len(text)]
+    if (line.count(" > ") > 1 or m.group(1) in _MENU_NAMES
+            or _MENU_VERB_RE.search(text[max(0, m.start() - 60):m.start()])):
+        return f"{m.group(1)}, "
+    return m.group(0)
 
 
 # Comparisons, longest first. An arrow is only decoration.
@@ -251,13 +271,20 @@ def _split_digit_capital(text: str) -> str:
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 
 # "The Mill ........ 14"
-# In "He waited.... 5, he said" the sentence goes on: no page number.
-_LEADER_RE = re.compile(r"\s*\.{4,}\s*(\d+)\b(?!\s+[a-zäöå]|[.:]\d|[,;:!?])")
+# The number ends the line, or the next row follows in the same line. It is no
+# page in "He waited.... 5, he said", "It was .... 1812. Snow fell" and
+# "Voltage ........ 230 V".
+_LEADER_RE = re.compile(
+    r"\s*(?:(?P<long>\.{6,})|\.{4,5})\s*(?P<page>\d+)\b(?=\.?[ \t]*$"
+    # A long row of dots is no ellipsis: "The Mill ............ 3. The Bridge"
+    r"|(?(long)\.?)[ \t]+(?![VWA]\b|[kKMGT]?[WBV]\b)[A-ZÅÄÖ])", re.MULTILINE)
 _CONTENTS_HEADING_RE = re.compile(
     r"^[ \t]*(?:table of contents|contents|sisällys(?:luettelo)?|sisältö)[.:]?[ \t]*$",
     re.IGNORECASE | re.MULTILINE)
 # "Coffee ........ 3 €"
 _PRICE_NEXT_RE = re.compile(r"\s?(?:[€$£%]|(?:eur|euroa?|mk|kpl)\b)", re.IGNORECASE)
+
+
 
 
 def drop_page_numbers(text: str, fill: str) -> str:
@@ -270,7 +297,7 @@ def drop_page_numbers(text: str, fill: str) -> str:
     rows = list(_LEADER_RE.finditer(text))
     if not rows:
         return text
-    pages = [int(m[1]) for m in rows]
+    pages = [int(m["page"]) for m in rows]
     heading = _CONTENTS_HEADING_RE.search(text)
     growing = pages == sorted(pages) and (
         len(rows) < 3 or len(set(pages)) > 0.7 * len(pages))

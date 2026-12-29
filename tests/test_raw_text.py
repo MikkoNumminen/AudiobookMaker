@@ -198,6 +198,12 @@ def test_a_number_after_four_dots_is_read_when_the_sentence_goes_on(
     assert number in normalize_text(written, language)
 
 
+def test_joined_rows_of_contents_lose_their_page_numbers():
+    spoken = normalize_text(
+        "Contents\nThe Mill ............ 3. The Bridge ............ 14.", "en")
+    assert "three" not in spoken and "fourteen" not in spoken
+
+
 def test_short_lines_of_dialogue_stay_paragraphs():
     said = ["Tule tänne, sanoi äiti", "En tule", "Hän nousi ja avasi oven",
             "Kello löi kuusi", "Ulkona satoi"]
