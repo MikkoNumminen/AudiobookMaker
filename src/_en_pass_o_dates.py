@@ -72,7 +72,11 @@ def _day_range_res() -> tuple[re.Pattern[str], re.Pattern[str]]:
     return (
         re.compile(rf"(?<![\w.,/-]){days}\s+({alt})\b\.?(?:\s+(\d{{4}})\b)?",
                    flags=re.IGNORECASE),
+        # "On May 5 - 3 weeks later": with space around it the dash joins two
+        # days only when nothing more is counted.
         re.compile(rf"\b({alt})\.?\s+{days}\b(?!,\d{{3}}\b|-)"
+                   r"(?:(?<=\d-\d)|(?<=\d-\d\d)|(?<=[a-z]-\d)|(?<=[a-z]-\d\d)"
+                   r"|(?<=[a-z])|(?=\s*,?\s*\d{4}\b|\s*[,.;:!?)]|\s*(?:\n|$)))"
                    r"(?:\s*,?\s*(\d{4})\b)?", flags=re.IGNORECASE),
     )
 

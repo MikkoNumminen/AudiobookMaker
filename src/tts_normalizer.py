@@ -122,6 +122,9 @@ def fix_hyphenation(text: str) -> str:
 # What starts a new item or a new speaker, never the rest of a sentence.
 _ITEM_START_RE = re.compile(
     r"[-*\u2013\u2014]\s|[\u2022\u00b7\u25aa\u25cf\u25cb\u25e6\u204e\ue000-\uf8ff]|\d{1,3}[.)]\s+(?![a-zäöå])")
+# The word goes on in the next line.
+_DIVIDED_RE = re.compile("[^\\W\\d_][-\u00ad]$")
+_SENTENCE_DONE_RE = re.compile(r"[.!?:;\u2026][\"'\u201d\u2019\u00bb)\]]*$")
 _LONGEST_WRAP = 120
 _SHORTEST_WRAP = 30
 
@@ -156,6 +159,9 @@ def _join_wrapped_block(
     out = [lines[0]]
     for is_full, raw in zip(full, lines[1:]):
         line = raw.lstrip()
+        if _DIVIDED_RE.search(out[-1]):
+            out.append(line)  # fix_hyphenation needs this line break
+            continue
         # Outside a list, a line further in than the others opens a paragraph.
         new_paragraph = _ITEM_START_RE.match(line) or (
             _indent(raw) > margin and not has_items)
@@ -191,10 +197,18 @@ def _unwrap_lines(text: str) -> str:
     out.pop()
     # A word processor saves every paragraph as one long line, without blank
     # lines between them. Some books only indent their paragraphs.
-    if all(out) and max(map(len, out)) > _LONGEST_WRAP:
+    # In wrapped text only the joined lines are that long. There, a line that
+    # is about full and does not end a sentence goes on.
+    if (all(out) and max(map(len, out)) > _LONGEST_WRAP
+            and not (all_wrapped and usual <= _LONGEST_WRAP)):
+        def goes_on(before: str, line: str) -> bool:
+            return (line.lstrip()[0].islower() or bool(_DIVIDED_RE.search(before))
+                    or usual >= 50 and len(before) > 0.6 * min(usual, 90)
+                    and not _SENTENCE_DONE_RE.search(before))
+
         return out[0] + "".join(
-            ("\n" if line.lstrip()[0].islower() else "\n\n") + line
-            for line in out[1:])
+            ("\n" if goes_on(before, line) else "\n\n") + line
+            for before, line in zip(out, out[1:]))
     return "\n".join(out)
 
 
@@ -213,9 +227,12 @@ def prepare_raw_text(text: str) -> str:
     from src.tts_symbols import RULE_LINE_RE
     for _ in range(5):
         before = text
-        text = fix_hyphenation(RULE_LINE_RE.sub("", text))
+        # The lines first: a word put together makes one line of two, and the
+        # width of the text could not be seen any more.
+        text = RULE_LINE_RE.sub("", text)
         if "\n" in text:
             text = _unwrap_lines(text)
+        text = fix_hyphenation(text)
         if text == before:
             break
     return text
@@ -260,8 +277,9 @@ def fold_unicode_spaces(text: str) -> str:
     return text
 
 
+# "a 500ft2 flat", but "6ft2" is a height
 _TYPED_POWER_RE = re.compile(
-    r"(?<=\d)(\s?(?:(?:\w{1,3}/)?(?:[kcdm]?m|ft|mi|yd|in)|\w{1,3}/s))([23])"
+    r"(?<=\d)(?!(?<![\d.,]\d)ft[23])(\s?(?:(?:\w{1,3}/)?(?:[kcdm]?m|ft|mi|yd|in)|\w{1,3}/s))([23])"
     r"(?![\w-]|[.,]\d)")
 
 

@@ -99,9 +99,16 @@ def _groups(number: str) -> str:
     return ", ".join(_digits_to_words(g) for g in re.findall(r"\d+", number))
 
 
+# "He called 999 times" and "called 112 witnesses" count.
 _RE_EMERGENCY = re.compile(
-    r"\b((?:call|dial|phone|ring|called|dialled|dialed|rang)\s+)(911|999|112)\b",
+    r"\b((?:call|dial|phone|ring|called|dialled|dialed|rang)\s+)(911|999|112)\b"
+    r"(?!\s+(?:times|people|voters?|witness(?:es)?|men|women|children|members?"
+    r"|customers?|homes|households|numbers|names|companies|doctors|schools"
+    r"|friends|clients|patients|others|more)\b)",
     re.IGNORECASE)
+_RE_EMERGENCY_CALL = re.compile(
+    r"(?<![\w.,/-])()(911|999|112)(?=\s+(?:call|caller|operator|dispatcher"
+    r"|emergency)\b)")
 
 
 def _pass_p_telephone(text: str) -> str:
@@ -164,6 +171,7 @@ def _pass_p_telephone(text: str) -> str:
     text = _RE_NATIONAL.sub(lambda m: _groups(m.group(1)), text)
     text = _RE_NATIONAL_CUED.sub(
         lambda m: m.group(1) + _groups(m.group(2)), text)
-    text = _RE_EMERGENCY.sub(
-        lambda m: m.group(1) + _digits_to_words(m.group(2)), text)
+    for pattern in (_RE_EMERGENCY, _RE_EMERGENCY_CALL):
+        text = pattern.sub(
+            lambda m: m.group(1) + _digits_to_words(m.group(2)), text)
     return text

@@ -54,18 +54,45 @@ def _unit_alternatives() -> str:
     return "|".join(sorted(map(re.escape, _load_units()), key=len, reverse=True))
 
 
+@functools.lru_cache(maxsize=1)
+def _count_of_amounts_re() -> re.Pattern[str]:
+    return re.compile(rf"\s?(?:{_unit_alternatives()})\b{_PLURAL_NOUN}")
+
+
 # --- groups of digits -------------------------------------------------------
 
 _SPACED_THOUSANDS_RE = re.compile(
-    r"(?<![\w.,+-])(?<!\d )[1-9]\d{0,2}(?:[ \u202f]\d{3})+(?![\w-]|[ ,]?\d)")
+    r"(?<![\w.,:+-])(?<!\d )[1-9]\d{0,2}(?:[ \u202f]\d{3})+(?![\w-]|[ ,]?\d)")
 _INTERNATIONAL_RE = re.compile(
     r"(?<!\w)\+(\d{1,3}(?:[ -]?\(0\)(?:\d{1,4})?)?(?:[ -]\d{2,4}){2,5})(?![\w-])")
 # Longer than a number has a name for: a key, or the digits of a constant.
 _ENDLESS_RE = re.compile(r"(?:\d{1,3}(?:,\d{3}){12,}|\d{40,})(?:\.\d+)?")
-# "at 1400 hours"
+# "Take 2 500 mg tablets" is a count and a dose.
+_PLURAL_NOUN = (
+    r"\s+(?!(?:was|has|is|as|this|its|his|does|across|always|perhaps|towards"
+    r"|less|times|plus|minus|per)\b)[a-z]+s\b")
+# Without "000" at the end a small-letter noun, a sign or one of these words
+# shows that the groups are one number and not the cells of a table.
+_AMOUNT_BEFORE_RE = re.compile(
+    r"(?:[$£€]|\b(?:of|about|around|over|nearly|almost|than|to|from|between"
+    r"|approximately|some|only|reached)\s)$", re.IGNORECASE)
+_ROW_NAME_RE = re.compile(
+    r"\b(?!(?:The|A|An|In|At|On|To|From|Of|And|But|Nearly|By|With|For|Is|Was"
+    r"|When|Then|So|If|As|All|These|Those|Some|About|Over|Around|Almost|Only"
+    r"|Between|Another|More|Up)\b)[A-Z][\w.]*\s$")
+# "at 1400 hours", "from 1400 hours to 1600 hours", "before 0600 hrs"
+_HOURS = r"\s*(?:hours|hrs?|h)\b(?!\s+(?:of|an?|per|each)\b)(?:\.(?=\s+[a-z]))?"
+_MILITARY = r"([01]\d|2[0-3])([0-5]\d)"
 _MILITARY_RE = re.compile(
-    r"\b((?:at|by|until|since)\s+)([01]\d|2[0-3])([0-5]\d)(?=\s+hours\b)",
-    re.IGNORECASE)
+    rf"\b((?:at|by|until|since)\s+){_MILITARY}{_HOURS}", re.IGNORECASE)
+_MILITARY_SPAN_RE = re.compile(
+    rf"\b((?:from|between)\s+){_MILITARY}{_HOURS}(\s+(?:to|and|until|till)\s+)"
+    rf"{_MILITARY}{_HOURS}", re.IGNORECASE)
+_MILITARY_ZERO_RE = re.compile(rf"(?<![\w.,/:$£€-])()(0\d)([0-5]\d){_HOURS}")
+# "Vol. 01", "Chapter 01": the zero only fills up the column.
+_PADDED_NUMBER_RE = re.compile(
+    r"\b(?:[Vv]ols?|[Nn]os?|pp?|[Ff]igs?|[Cc]h|[Ss]ec)\.\s$"
+    r"|\b(?:Chapter|Volume|Part|Book|Section|Figure|Table|Page|Lesson|Unit)\s$")
 _NATIONAL_RE = re.compile(r"(?<![\w.,/:-])0\d{1,3}-\d{5,8}(?![\w-])")
 _CODE_RE = re.compile(r"(?<![\w.,/:-])0\d+(?!\w|[.,/:-]\d)")
 _MONTH_NEXT_RE = re.compile(r"\s+(?:of\s+)?" + MONTH)
@@ -77,16 +104,34 @@ def _digit_groups(text: str) -> str:
         whole, _, part = m.group(0).partition(".")
         return f" {_digits(whole)}{' point ' + _digits(part) if part else ''} "
 
-    def _military(m: re.Match[str]) -> str:
-        hour, minute = int(m.group(2)), int(m.group(3))
+    def _military(cue: str, hours: str, minutes: str) -> str:
+        hour, minute = int(hours), int(minutes)
         spoken = ("zero " if hour < 10 else "") + _words(hour)
-        return f"{m.group(1)}{spoken} " + (
-            _minute(minute) if minute else "hundred")
+        return f"{cue}{spoken} {_minute(minute) if minute else 'hundred'} hours"
+
+    def _thousands(m: re.Match[str]) -> str:
+        before = m.string[max(0, m.start() - 24):m.start()]
+        after = m.string[m.end():m.end() + 40]
+        joined = re.sub(r"\D", "", m.group(0))
+        if joined.endswith("000"):
+            return joined
+        if (_LABEL_RE.search(before) or _MONTH_BEFORE_RE.search(before)
+                or re.search(r"\b[Ff]light\s$", before)
+                or _count_of_amounts_re().match(after)):
+            return m.group(0)
+        if _ROW_NAME_RE.search(before) or not (
+                _AMOUNT_BEFORE_RE.search(before)
+                or re.match(r"\s?[$£€%°]|\s(?!(?:and|or|to|vs)\b)[A-Za-z]", after)):
+            return m.group(0)
+        return joined
 
     text = _ENDLESS_RE.sub(_endless, text)
-    text = _MILITARY_RE.sub(_military, text)
-    text = _SPACED_THOUSANDS_RE.sub(
-        lambda m: re.sub(r"\D", "", m.group(0)), text)
+    text = _MILITARY_SPAN_RE.sub(
+        lambda m: _military(*m.group(1, 2, 3)) + _military(*m.group(4, 5, 6)),
+        text)
+    for pattern in (_MILITARY_RE, _MILITARY_ZERO_RE):
+        text = pattern.sub(lambda m: _military(*m.groups()), text)
+    text = _SPACED_THOUSANDS_RE.sub(_thousands, text)
 
     def _spoken(number: str) -> str:
         return ", ".join(_digits(g) for g in re.findall(r"\d+", number))
@@ -97,6 +142,8 @@ def _digit_groups(text: str) -> str:
                 _MONTH_NEXT_RE.match(source, m.end())
                 or _MONTH_BEFORE_RE.search(source[max(0, m.start() - 12):m.start()])):
             return m.group(0)
+        if _PADDED_NUMBER_RE.search(source[max(0, m.start() - 9):m.start()]):
+            return m.group(0).lstrip("0") or "0"
         return _digits(m.group(0))
 
     text = _INTERNATIONAL_RE.sub(lambda m: "plus " + _spoken(m.group(1)), text)
@@ -125,16 +172,30 @@ _SENTENCE_END_RE = re.compile(
     r"|When|While|What|Why|How|His|Her|Their|Its|My|Our|No|Yes|Now|Not|One|For"
     r"|From)\b)")
 # "at 9.30", "the 9.15 train"; "the price stood at 7.30" is a decimal
-_DOTTED_TIME_RE = re.compile(
-    r"\b(at|until|till) (1[0-2]|[1-9])\.([0-5][05])(?![\d%]|\.\d)"
-    r"(?!\s?(?:[$£€°]|per\b|percent|million|billion|each|a share|stars?|dollars"
-    r"|euros|pounds|points|times|degrees|volts|met(?:er|re)s?|miles?|kilo\w+"
-    r"|k?m\b|k?g\b|k?W\b|V\b))")
+
+
+@functools.lru_cache(maxsize=1)
+def _dotted_time_re() -> re.Pattern[str]:
+    from src.tts_normalizer_en import _load_units
+    # "at 7.30 in the morning", "at 9.30 hrs" and "at 9.30 s" stay times.
+    units = {word for unit, names in _load_units().items()
+             if unit not in {"s", "hr", "hrs", "min", "mins"}
+             for word in (unit, *names)}
+    return re.compile(
+        r"\b(at|until|till) (1[0-2]|[1-9])\.([0-5][05])(?![\d%]|\.\d)"
+        r"(?!\s?(?:[$£€°]|per\b|percent|million|billion|each|a share|stars?"
+        r"|dollars|euros|pounds|points|times|degrees|volts|inch(?:es)?|micro\w+"
+        r"|\w*met(?:er|re)s?\b|lit(?:er|re)s?\b|kilo\w+|[KkMm]?[WVA]\b"
+        rf"|(?i:{'|'.join(sorted(map(re.escape, units), key=len, reverse=True))})\b))")
+
+
 _TRAIN_TIME_RE = re.compile(
-    r"\b(1\d|2[0-3]|[1-9])\.([0-5]\d)(?=\s+(?:train|bus|boat|ferry|flight)\b)")
+    r"(?<![\w$£€.,])(1\d|2[0-3]|[1-9])\.([0-5]\d)"
+    r"(?=\s+(?:train|bus|boat|ferry|flight)\b)")
 _PRICE_RE = re.compile(
-    r"\b(?:prices?d?|stood|trad\w+|valued|rated|ratings?|shares?|scored?|speeds?"
-    r"|version|average\w*)\b", re.IGNORECASE)
+    r"\b(?:prices?d?|stood|stands?|trad\w+|valued|rated?|rates|ratings?|ratios?"
+    r"|shares?|scored?|speeds?|version|average\w*|alpha|measured|peaked|pH)\b",
+    re.IGNORECASE)
 # "a 2h 30m flight", "in 4m 32s", "1hr 30m"
 _DURATION_RE = re.compile(
     r"(?<![\w.,])(\d+)\s?(?:h|hrs?)\.?\s?(\d{1,2})\s?(?:m|mins?)\b"
@@ -176,7 +237,8 @@ def _times(text: str) -> str:
     text = _AMPM_RE.sub(_ampm, source)
 
     def _dotted(m: re.Match[str]) -> str:
-        if _PRICE_RE.search(m.string[max(0, m.start() - 40):m.start()]):
+        before = m.string[max(0, m.start() - 40):m.start()]
+        if _PRICE_RE.search(re.split(r"[.!?]\s", before)[-1]):
             return m.group(0)
         return f"{m.group(1)} {_clock(int(m.group(2)), int(m.group(3)))}"
 
@@ -187,7 +249,7 @@ def _times(text: str) -> str:
             f"{_words(int(n))} {name}{'' if one or int(n) == 1 else 's'}"
             for n, name in zip(m.groups(), names) if n)
 
-    text = _DOTTED_TIME_RE.sub(_dotted, text)
+    text = _dotted_time_re().sub(_dotted, text)
     text = _TRAIN_TIME_RE.sub(
         lambda m: _clock(int(m.group(1)), int(m.group(2))), text)
     text = _DURATION_RE.sub(
@@ -206,7 +268,7 @@ _VERSE_RE = re.compile(
     r"|Ezekiel|Daniel|Hosea|Joel|Amos|Jonah|Micah|Zechariah|Malachi|Matthew"
     r"|Mark|Luke|John|Acts|Romans|Corinthians|Galatians|Ephesians|Philippians"
     r"|Colossians|Thessalonians|Timothy|Titus|Hebrews|James|Peter|Jude"
-    r"|Revelation|Matt|Gen|Ps|Cor)\.?\s+\d{1,3}):(?=\d{1,3}(?![\d:]))")
+    r"|Revelation|Gen|Ps|Cor)\.?\s+\d{1,3}):(?=\d{1,3}(?![\d:]))")
 
 
 _BOOKS = {
@@ -227,15 +289,30 @@ _BOOKS = {
 _SHORT_BOOK_RE = re.compile(
     rf"\b({'|'.join(sorted(_BOOKS, key=len, reverse=True))})\b\.?"
     r"(?=\s+\d{1,3}:\d{1,3}(?![\d:]))")
+# "Lunch with Tim 12:30" names a friend, "2 Tim 3:16" and "Tim. 3:16" a book.
+_BOOKS_LIKE_NAMES = frozenset({"Dan", "Tim", "Sam", "Phil", "Josh", "Matt"})
+
+
+def _short_book(m: re.Match[str]) -> str:
+    short = m.group(1)
+    if (short in _BOOKS_LIKE_NAMES and not m.group(0).endswith(".")
+            and not re.search(r"\b[1-3]\s$",
+                              m.string[max(0, m.start() - 3):m.start()])):
+        return m.group(0)
+    return _BOOKS[short]
 
 
 # --- decades and ages -------------------------------------------------------
 
 _FULL_DECADE_RE = re.compile(r"\b(1\d{3}|20\d{2})'?s\b")
 _SHORT_DECADE_RE = re.compile(r"'(\d0)'?s\b")
+# "the 30s rest", "three 30s planks"
+_TIMED = (
+    r"(?!\s(?:rests?|timers?|planks?|holds?|sprints?|breaks?|intervals?|pauses?"
+    r"|bursts?|exposures?|delays?|timeouts?|laps?|clips?|videos?|countdowns?)\b)")
 _AGE_RE = re.compile(
     r"\b((?:his|her|their|my|our|your|its|the|early|late|mid|lower|upper|high"
-    r"|low)[ -])([2-9]0)'?s\b(?! of\b)", re.IGNORECASE)
+    rf"|low)[ -])([2-9]0)'?s\b(?! of\b){_TIMED}", re.IGNORECASE)
 # "the twenties and 30s", "sixties, 70s and 80s": the rest of the list
 _NEXT_DECADE_RE = re.compile(
     r"\b((?:twen|thir|for|fif|six|seven|eigh|nine)ties"
@@ -247,12 +324,17 @@ _DECADE_THING_RE = re.compile(
 # "two 747s", "a couple of 20s", "in 2s and 3s"
 _COUNTED_PLURAL_RE = re.compile(
     r"\b((?:two|three|four|five|six|seven|eight|nine|ten|dozen|several|many|few"
-    r"|both|these|those|some|couple of|pair of) )(\d{1,4})s\b(?! (?:of|each)\b)",
+    r"|both|these|those|some|couple of|pair of) )(\d{1,4})s\b(?! (?:of|each)\b)"
+    + _TIMED,
     re.IGNORECASE)
 _IN_GROUPS_RE = re.compile(r"\b(in )(\d)s( and | or )(\d)s\b")
 _ROUND_PLURAL_RE = re.compile(r"\b(10|100|1000)s(?=\s+of\b)")
 _NAMED_PLURAL_RE = re.compile(r"\b([A-Z][A-Za-z]*-?)(\d{1,4})s\b")
 _OLD_MONEY_RE = re.compile(r"£(\d+) (\d{1,2})s\b\.?(?: (\d{1,2})d\b\.?)?")
+# "He paid 10s. for the hat", "It cost 2s. 6d."
+_SHILLINGS_RE = re.compile(
+    r"\b(?:((?:paid|pays?|costs?|charged|owed|worth|price (?:was|is|of))\s)"
+    r"(\d{1,2})s\.|()(\d{1,2})s\.(?=\s?\d{1,2}d\b))(?:\s?(\d{1,2})d\b\.?)?")
 _COUNTS = {"10": "tens", "100": "hundreds", "1000": "thousands"}
 
 
@@ -260,12 +342,23 @@ def _decades(text: str) -> str:
     from src.tts_normalizer_en import _decade_to_words, _short_decade_to_words
 
     def _old_money(m: re.Match[str]) -> str:
-        spoken = f"£{m.group(1)} {_words(int(m.group(2)))} shillings"
-        if m.group(3):
-            spoken += f" and {_words(int(m.group(3)))} pence"
-        return spoken
+        if m.re is _OLD_MONEY_RE:
+            front, shillings, pence = f"£{m.group(1)} ", m.group(2), m.group(3)
+        else:
+            front = m.group(1) or ""
+            shillings, pence = m.group(2) or m.group(4), m.group(5)
+        spoken = (f"{front}{_words(int(shillings))} "
+                  f"shilling{'' if int(shillings) == 1 else 's'}")
+        if pence:
+            spoken += f" and {_words(int(pence))} " + (
+                "penny" if int(pence) == 1 else "pence")
+        # The full stop of "6d." is also the sentence's when one ends here.
+        ends = m.group(0).endswith(".") and re.match(
+            r"\s*$|\s*\n|\s+[\"'(]?[A-Z]", m.string[m.end():m.end() + 8])
+        return spoken + ("." if ends else "")
 
     text = _OLD_MONEY_RE.sub(_old_money, text)
+    text = _SHILLINGS_RE.sub(_old_money, text)
     text = _ROUND_PLURAL_RE.sub(lambda m: _COUNTS[m.group(1)], text)
     text = _FULL_DECADE_RE.sub(
         lambda m: _decade_to_words(int(m.group(1))), text)
@@ -300,13 +393,23 @@ def _decades(text: str) -> str:
 _GLYPHS = {"½": (1, 2), "⅓": (1, 3), "⅔": (2, 3), "¼": (1, 4), "¾": (3, 4),
            "⅛": (1, 8), "⅜": (3, 8), "⅝": (5, 8), "⅞": (7, 8), "⅕": (1, 5)}
 _GLYPH_CLASS = f"[{''.join(_GLYPHS)}]"
+# "2-2½ hours", "2½-3 hours"
+_MIXED_NUMBER = rf"\d{{1,3}}(?: \d{{1,2}}/\d{{1,2}}(?![\d/])| ?{_GLYPH_CLASS})"
+_MIXED_RANGE_RE = re.compile(
+    rf"(?<![\w.,/$£€-])(?:({_MIXED_NUMBER}|{_GLYPH_CLASS}) ?- ?(?=\d|{_GLYPH_CLASS})"
+    rf"|(\d{{1,3}}) ?- ?(?={_MIXED_NUMBER}))")
 _NINE_ELEVEN_RE = re.compile(r"(?<![\d/])9/11(?![\d/])")
 _MIXED_RE = re.compile(
     r"(?<![\w.,/$£€-])(\d{1,3})(?:[ -](\d{1,2})/(\d{1,2})(?![\d/])"
     rf"|[ -]?({_GLYPH_CLASS}))(?:\s?([A-Za-z]{{1,4}})\b)?")
-# After these a pair of numbers is a date: "on 5/12".
+# After these a pair of numbers is a date: "on 5/12". "Until 2/3 full" and
+# "on 1/2 the island" are parts.
 _DAY_PAIR_RE = re.compile(
-    r"\b(on|since|until)\s+(\d{1,2})/(\d{1,2})(?![\d/]|\s+of\b"
+    r"\b(on|since|until)\s+"
+    r"(?!(?:1/2|[12]/3|[13]/4)\s+(?:full|empty|done|cooked|baked|gone|an?|the|is"
+    r"|are|was|were|has|have|had|remains?|remained|voted|majority|his|her|its"
+    r"|their|my|our|your)\b)"
+    r"(\d{1,2})/(\d{1,2})(?![\d/]|\s+of\b"
     r"|[ -](?:acres?|inch(?:es)?|miles?|cups?|pay|time|hours?|teaspoons?"
     r"|tablespoons?|pounds?|ounces?|scale|power|speed|rations?)\b)",
     re.IGNORECASE)
@@ -337,8 +440,18 @@ def _fractions(text: str) -> str:
     def _value(top: str, bottom: str, glyph: str) -> tuple[int, int]:
         return _GLYPHS[glyph] if glyph else (int(top), int(bottom))
 
+    def _mixed_range(m: re.Match[str]) -> str:
+        before = m.string[max(0, m.start() - 12):m.start()]
+        if " - " in m.group(0) and _LABEL_RE.search(before):
+            return m.group(0)  # "Step 2 - 2½ cups of flour"
+        return f"{m.group(1) or m.group(2)} to "
+
     def _mixed(m: re.Match[str]) -> str:
         whole, top, bottom, glyph, word = m.groups()
+        before = m.string[max(0, m.start() - 24):m.start()]
+        if m.group(0)[len(whole)] == " " and (
+                _LABEL_RE.search(before) or _MONTH_BEFORE_RE.search(before)):
+            return m.group(0)  # "In group 2 1/3 of the patients"
         a, b = _value(top, bottom, glyph)
         if not 0 < a < b:
             return m.group(0)
@@ -369,6 +482,7 @@ def _fractions(text: str) -> str:
 
     text = _NINE_ELEVEN_RE.sub("nine eleven", text)
     text = _DAY_PAIR_RE.sub(r"\1 \2 \3", text)
+    text = _MIXED_RANGE_RE.sub(_mixed_range, text)
     text = _MIXED_RE.sub(_mixed, text)
     text = _fraction_of_unit_re().sub(_of_unit, text)
     return _BIG_DENOMINATOR_RE.sub(_big, text)
@@ -401,13 +515,18 @@ _GLUED_INCHES_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)in\b(?!\.\w)")
 _INCH_MARK_RE = re.compile(
     r"(?<![\w.'])(\d+(?:\.\d+)?)\"(?=(?P<noun>[ -][a-z])|[,.;:)]|\s*$)",
     re.MULTILINE)
+_GLUED_HEIGHT_RE = re.compile(  # "He was 6ft2"
+    r"(?<![\w.,])(\d)ft(\d|1[01])(?:in)?(?![\w\u00b2\u00b3]|[.,]\d)")
 _HEIGHT_RE = re.compile(r"(?<![\w.'])(\d)'\s?(\d|1[01])(?:\"|'')")
 _FEET_RE = re.compile(r"(?<![\w.'])(\d)'(?=\s+(?:tall|high|long|wide|deep)\b)")
 _DEGREE_ADJECTIVE_RE = re.compile(r"\b(an?\s\d+)\s?°(?=[ -][a-z])")
 _TIMES_RE = re.compile(
     r"(?<=\d)\s?\u00d7\s?(?=10(?:\^|[\u2070-\u207e\u00b9\u00b2\u00b3])"
     r"|[\d.,]+(?:\s?\u00d7\s?[\d.,]+)*\s?=)")
-_MINUS_RE = re.compile(r"(?<![\w%°)\]\-.,'\"^])-(?=[$£€]?\.?\d)")
+_MINUS_RE = re.compile(r"(?<![\w%°)\]\-.,'\"^?])-(?=[$£€]?\.?\d)")
+# "1939 -1945", set or wrapped with the space on one side only
+_LOOSE_RANGE_RE = re.compile(
+    rf"(?<![\w.,$£€-])({AMOUNT})([ \t]-)(?=({AMOUNT})(?![\w.,]*\d|[ \t]-\d))")
 
 
 @functools.lru_cache(maxsize=1)
@@ -433,9 +552,9 @@ def _range(m: re.Match[str]) -> str:
     return f"{first} to {sign}"
 
 
-# "3m people", "7.8bn"; "3m of rope" is a length
+# "3m people", "7.8bn"; "3m of rope" and "After 100 m people cheered" are lengths
 _MILLIONS_RE = re.compile(
-    rf"(?<![\w.,$£€¥-])({AMOUNT})\s?(?:(mn|bn)\b|(m)(?=\s(?:new |more |other "
+    rf"(?<![\w.,$£€¥-])({AMOUNT})(?:\s?(mn|bn)\b|(m)(?=\s(?:new |more |other "
     r"|young |extra |additional )?(?:people|homes|jobs|users|copies|votes|voters"
     r"|women|men|children|residents|viewers|readers|listeners|Americans|Britons"
     r"|Europeans|dead|tonnes|tons|euros|pounds|dollars|barrels|refugees|workers"
@@ -460,6 +579,9 @@ def _ranges(text: str) -> str:
         many = "" if m.group("noun") or m.group(1) == "1" else "es"
         return f"{m.group(1)} inch{many}"
 
+    text = _GLUED_HEIGHT_RE.sub(
+        lambda m: f"{_words(int(m.group(1)))} foot {_words(int(m.group(2)))}",
+        text)
     text = _FEET_INCHES_RE.sub(_feet_inches, text)
     text = _GLUED_INCHES_RE.sub(
         lambda m: f"{m.group(1)} inch"
@@ -472,7 +594,7 @@ def _ranges(text: str) -> str:
                   f"{'billion' if m.group(2) == 'bn' else 'million'}", text)
     text = _FEET_RE.sub(lambda m: f"{_words(int(m.group(1)))} feet", text)
     for pattern in (_MONEY_RANGE_RE, _MONEY_AFTER_RANGE_RE, _PERCENT_RANGE_RE,
-                    _unit_range_re(), _SPACED_RANGE_RE):
+                    _unit_range_re(), _SPACED_RANGE_RE, _LOOSE_RANGE_RE):
         text = pattern.sub(_range, text)
     text = _DEGREE_ADJECTIVE_RE.sub(r"\1 degree", text)
     return _MINUS_RE.sub("minus ", text)
@@ -484,7 +606,7 @@ def _pass_t_typed_numbers(text: str) -> str:
         return text
     text = _digit_groups(text)
     text = _times(text)
-    text = _SHORT_BOOK_RE.sub(lambda m: _BOOKS[m.group(1)], text)
+    text = _SHORT_BOOK_RE.sub(_short_book, text)
     text = _VERSE_RE.sub(r"\1, ", text)
     text = _decades(text)
     text = _fractions(text)

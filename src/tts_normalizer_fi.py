@@ -33,7 +33,7 @@ from src.tts_normalizer_fi_forms import (
     ordinal_case,
 )
 from src.tts_normalizer_fi_legal import expand_legal_citations
-from src.tts_symbols import expand_symbols
+from src.tts_symbols import drop_page_numbers, expand_symbols
 
 
 # ---------------------------------------------------------------------------
@@ -161,11 +161,6 @@ _FI_METADATA_PAREN_RE = re.compile(
 # Pass J1 — ellipsis collapse.
 # Replace 3+ ASCII periods surrounded by whitespace/boundary with Unicode ellipsis.
 _FI_ELLIPSIS_RE = re.compile(r"(?<!\S)\.{3,}(?!\S)")
-
-# Pass J2 — TOC dot-leader drop.
-# Matches 4+ consecutive dots followed by optional whitespace and a digit.
-# "Hän odotti.... 5 minuuttia" goes on with a small letter.
-_FI_TOC_DOT_LEADER_RE = re.compile(r"\s*\.{4,}\s*\d+\b(?!\s+[a-zäöå])")
 
 # Pass J3 — ISBN strip.
 # Thirteen digits from 978 or 979, or a number after the word ISBN. A shorter
@@ -1640,7 +1635,7 @@ def normalize_finnish_text(
 
     # Pass J2 — TOC dot-leader drop (4+ dots followed by page number).
     # Before J1, which would take the dots alone.
-    text = _FI_TOC_DOT_LEADER_RE.sub(" ", text)
+    text = drop_page_numbers(text, " ")
 
     # Pass J1 — ellipsis collapse (3+ dots surrounded by whitespace → …).
     text = _FI_ELLIPSIS_RE.sub("…", text)

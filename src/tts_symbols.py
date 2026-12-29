@@ -102,11 +102,30 @@ RULE_LINE_RE = re.compile(
 # ² and ³ are powers after a number, a unit or a variable. After anything
 # else they are note marks, like every other raised digit.
 _POWER_RE = re.compile(
-    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z])(?:[A-Za-z]|[kcdm]m|ft|mi|yd|sec|sin|cos|tan|log))"
+    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z\u0370-\u03ff])(?:[A-Za-z\u0370-\u03ff]"
+    r"|[kcdm]m|ft|mi|yd|sec|sin|cos|tan|log))"
     r"([²³])(?![⁰¹²³⁴-⁹])"
 )
 _TEN_POWER_RE = re.compile(r"(?<=\b10)(?:\^(-?\d+)|(⁻?[⁰¹²³⁴-⁹]+))")
 _RAISED_RE = re.compile(r"[⁰¹²³⁴-⁹⁻]+")
+# "2¹²⁸", "r⁴". After any other number a raised digit is a note mark.
+_ANY_POWER_RE = re.compile(
+    r"(?<![\w.,/'’-])([2-9]|1[0-26]|[b-hj-z])(⁻[¹²³⁴-⁹][⁰¹²³⁴-⁹]*|[⁴-⁹]|[¹²³⁴-⁹][⁰¹²³⁴-⁹]+)"
+    r"(?![⁰¹²³⁴-⁹])")
+# "klo 18³⁰", "Open 9³⁰ to 17⁰⁰": the minutes of a clock time
+_RAISED_MINUTES = r"(?<![\w.,:])(1?\d|2[0-4])([⁰¹²³⁴⁵][⁰⁵])(?![⁰¹²³⁴-⁹])"
+_CLOCK_WORD = (
+    r"\b(?:klo|kello|kello on|at|from|until|till|by|before|after|between"
+    r"|[Oo]pen|[Aa]voinna|[Aa]uki)\.?\s")
+_RAISED_TIME_RES = (
+    re.compile(rf"({_CLOCK_WORD}){_RAISED_MINUTES}", re.IGNORECASE),
+    re.compile(r"((?:\d[.:]\d\d)\s?(?:[-–]|to|and|until|till|ja|tai)\s?)"
+               + _RAISED_MINUTES),
+    re.compile(r"()" + _RAISED_MINUTES.replace("[⁰¹²³⁴⁵][⁰⁵]", "⁰[⁰⁵]")),
+    re.compile(r"()" + _RAISED_MINUTES
+               + r"(?=\s?(?:[-–]|to|and|until|till|ja|tai)\s?\d{1,2}[.:]\d\d"
+                 r"|\s?[ap]\.?m\b)"),
+)
 _RAISED_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
 _LOWERED_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 _POWER_WORDS = {"en": "to the power of", "fi": "potenssiin"}
@@ -118,11 +137,32 @@ def _read_powers(text: str, lang: str) -> str:
         power = m.group(1) or m.group(2).translate(_RAISED_DIGITS)
         return f" {_POWER_WORDS[lang]} {power}"
 
-    text = _TEN_POWER_RE.sub(ten, text.translate(_LOWERED_DIGITS))
     idx = 0 if lang == "en" else 1
+    text = text.translate(_LOWERED_DIGITS)
+    for pattern in _RAISED_TIME_RES:
+        text = pattern.sub(
+            lambda m: f"{m[1]}{m[2]}{':.'[idx]}{m[3].translate(_RAISED_DIGITS)}",
+            text)
+    text = _TEN_POWER_RE.sub(ten, text)
+    text = _ANY_POWER_RE.sub(
+        lambda m: f"{m[1]} {_POWER_WORDS[lang]} "
+                  f"{m[2].translate(_RAISED_DIGITS)}", text)
     text = _POWER_RE.sub(
         lambda m: f"{m.group(1)} {_SHARED_TABLE[m.group(2)][idx]}", text)
     return _RAISED_RE.sub("", text)
+
+
+# "File > Open > Recent" is a path through menus, "length > width" compares.
+_MENU_RE = re.compile(r"\b([^\W_][\w.&-]*)[ \t]+>[ \t]+(?=([^\W\d_]\w*))")
+# "Love you <3"
+_HEART_RE = re.compile(
+    r"(\b(?:you|u|it|this|her|him|them|all|guys|sinua|sua|tätä|teitä|kaikille)"
+    r"[!.]*)[ \t]*<3+(?=[ \t]*(?:[.!?)]|$))", re.IGNORECASE | re.MULTILINE)
+
+
+def _menu_step(m: re.Match[str]) -> str:
+    named = any(len(word) > 1 and word[0].isupper() for word in m.groups())
+    return f"{m.group(1)}, " if named else m.group(0)
 
 
 # Comparisons, longest first. An arrow is only decoration.
@@ -210,6 +250,39 @@ def _split_digit_capital(text: str) -> str:
 
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 
+# "The Mill ........ 14"
+# In "He waited.... 5, he said" the sentence goes on: no page number.
+_LEADER_RE = re.compile(r"\s*\.{4,}\s*(\d+)\b(?!\s+[a-zäöå]|[.:]\d|[,;:!?])")
+_CONTENTS_HEADING_RE = re.compile(
+    r"^[ \t]*(?:table of contents|contents|sisällys(?:luettelo)?|sisältö)[.:]?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
+# "Coffee ........ 3 €"
+_PRICE_NEXT_RE = re.compile(r"\s?(?:[€$£%]|(?:eur|euroa?|mk|kpl)\b)", re.IGNORECASE)
+
+
+def drop_page_numbers(text: str, fill: str) -> str:
+    """Take the page numbers off the lines of a table of contents.
+
+    The rows of a price list or a table look the same, and there the number
+    is what the row says. Rows are contents under a heading that says so, one
+    or two at a time, or when the numbers only grow.
+    """
+    rows = list(_LEADER_RE.finditer(text))
+    if not rows:
+        return text
+    pages = [int(m[1]) for m in rows]
+    heading = _CONTENTS_HEADING_RE.search(text)
+    growing = pages == sorted(pages) and (
+        len(rows) < 3 or len(set(pages)) > 0.7 * len(pages))
+
+    def _drop(m: re.Match[str]) -> str:
+        if _PRICE_NEXT_RE.match(text, m.end()):
+            return m.group(0)
+        return fill if growing or heading and heading.end() <= m.start() + 1 \
+            else m.group(0)
+
+    return _LEADER_RE.sub(_drop, text)
+
 
 def expand_symbols(text: str, lang: str) -> str:
     """Replace meaning-carrying symbols with their spoken words.
@@ -240,6 +313,9 @@ def expand_symbols(text: str, lang: str) -> str:
         text = re.sub(r"(?<=inches)([²³])",
                       lambda m: f" {_SHARED_TABLE[m[1]][0]}", text)
     text = _read_powers(text, lang)
+    # The old spelling of "etc."; the abbreviations go on from there.
+    text = re.sub(r"(?<!\w)&c\b\.?", ("etc.", "jne.")[idx], text)
+    text = _HEART_RE.sub(r"\1", _MENU_RE.sub(_menu_step, text))
     for pattern, words in _COMPARISONS:
         text = pattern.sub(f" {words[idx]} ", text)
 

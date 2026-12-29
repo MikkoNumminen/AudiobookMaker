@@ -148,3 +148,73 @@ def test_dialogue_is_cut_between_sentences(opening, closing):
     chunks = split_text_into_chunks(" ".join(said * 6), 150)
     assert all(c.rstrip(opening + closing)[-1] in ".!?" for c in chunks)
     assert not any(c.startswith("asked") for c in chunks)
+
+
+FI_PARAGRAPHS = (
+    "Matkustajat saapuivat Tampereelle myöhään illalla. Rautatieasemalla heitä "
+    "odotti Kalle Nieminen, joka oli järjestänyt kuljetuksen Hämeenlinnaan asti. "
+    "Matka kesti noin kolme tuntia, eikä kukaan valittanut.",
+    "Rakennustöiden arvioitiin maksavan 1 250 000 euroa. Kustannukset kuitenkin "
+    "ylittyivät, koska perustukset jouduttiin tekemään uudelleen. Lopullinen "
+    "hinta oli paljon suurempi, ja velkaa maksettiin pitkään.",
+)
+
+
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+@pytest.mark.parametrize("width", [62, 66, 70])
+def test_a_divided_word_does_not_stop_the_joining(gap, width):
+    """One divided word made a line of two, and no other line was joined."""
+    def wrapped(paragraph: str) -> str:
+        lines, line = [], ""
+        for word in paragraph.split():
+            if len(line) + len(word) + 1 > width:
+                room = width - len(line) - 2
+                if len(word) > 8 and room > 3:  # divide it
+                    lines.append(f"{line} {word[:room]}-")
+                    line = word[room:]
+                    continue
+                lines.append(line)
+                line = word
+            else:
+                line = f"{line} {word}".strip()
+        return "\n".join([*lines, line])
+
+    text = gap.join(map(wrapped, FI_PARAGRAPHS))
+    assert "-\n" in text
+    prepared = prepare_raw_text(text)
+    assert prepared.split() == " ".join(FI_PARAGRAPHS).split()
+    assert len(prepared.split("\n\n")) == 2 or gap == "\n"
+    assert all(line.rstrip()[-1] == "." for line in prepared.split("\n") if line)
+    assert prepare_raw_text(prepared) == prepared
+
+
+@pytest.mark.parametrize("written, language, number", [
+    ("He waited.... 5, he said.", "en", "five"),
+    ("Hän odotti.... 5, sanoi hän.", "fi", "viisi"),
+    ("Hän odotti.... 5! Sitten hän lähti.", "fi", "viisi"),
+])
+def test_a_number_after_four_dots_is_read_when_the_sentence_goes_on(
+        written, language, number):
+    assert number in normalize_text(written, language)
+
+
+def test_short_lines_of_dialogue_stay_paragraphs():
+    said = ["Tule tänne, sanoi äiti", "En tule", "Hän nousi ja avasi oven",
+            "Kello löi kuusi", "Ulkona satoi"]
+    lines = said * 8 + [" ".join(FI_PARAGRAPHS)] + said * 8
+    assert len(split_into_blocks(prepare_raw_text("\n".join(lines)))) == 81
+
+
+def test_uneven_lines_are_not_cut_inside_a_sentence():
+    """Pasted from a PDF viewer: a line may break before a name."""
+    text = (
+        "In the evening the whole family sat by the fire, and when the\n"
+        "clock struck nine my brother went out to the yard to look for\n"
+        "Thomas. Nobody had seen him since the morning, although\n"
+        "Anna believed that he was only asleep somewhere in the old barn by\n"
+        "the river. Then I went to the kitchen, where\n"
+        "Maria was making coffee and the dog slept under the table as\n"
+        "usual. It was a quiet night.")
+    spoken = normalize_text(text, "en")
+    assert "although Anna" in spoken.replace("\n", " ")
+    assert "for Thomas" in spoken.replace("\n", " ")
