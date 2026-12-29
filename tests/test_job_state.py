@@ -8,6 +8,7 @@ whether a job is worth continuing.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -229,6 +230,7 @@ class TestSeveralJobs:
         first, second = (self._job(tmp_path, n) for n in ("a.pdf", "b.pdf"))
         job_state.start(first)
         job_state.release_all()
+        os.utime(job_state._file_of(first), (1000, 1000))  # not the same tick
         job_state.start(second)
         assert job_state.load_resumable().job_id == "b"
         job_state.forget(second)

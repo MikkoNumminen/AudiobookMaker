@@ -1,6 +1,7 @@
 """Installing and repairing the engine when something is in the way."""
 from __future__ import annotations
 
+import ntpath
 import subprocess
 import sys
 import threading
@@ -171,10 +172,12 @@ def test_the_card_with_the_most_memory_counts():
 def test_the_temporary_folder_needs_room_too():
     """Edge keeps its working files on the system drive."""
     def disk(path):
-        full = str(path).startswith("C:")
+        full = str(path) == "C:/Temp"
         return DiskInfo(free_gb=1.0 if full else 500.0, total_gb=1000.0)
 
     with patch("src.system_checks.check_disk_space", side_effect=disk), \
+            patch("src.system_checks.os.path.splitdrive", ntpath.splitdrive), \
+            patch("src.system_checks.os.path.abspath", str), \
             patch("src.system_checks.tempfile.gettempdir", return_value="C:/Temp"):
         assert not check_output_disk_space("D:/book.mp3", 1_000_000, "edge")[0]
         assert check_output_disk_space("D:/book.mp3", 1_000_000,

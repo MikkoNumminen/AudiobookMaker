@@ -1,8 +1,10 @@
 """The engine page in a real window: rows, sizes, cancel and uninstall."""
 from __future__ import annotations
 
+import sys
 import threading
 import time
+import traceback
 from unittest.mock import MagicMock, patch
 
 import customtkinter as ctk
@@ -76,11 +78,18 @@ def page(_root, tmp_path, monkeypatch):
 
 
 def _wait(view, condition):
-    end = time.monotonic() + 10
+    end, rounds = time.monotonic() + 10, 0
     while not condition() and time.monotonic() < end:
         view.update()
         time.sleep(0.01)
-    assert condition()
+        rounds += 1
+    if not condition():
+        names = {t.ident: t.name for t in threading.enumerate()}
+        stacks = "\n".join(
+            f"--- {names.get(ident)}\n" + "".join(traceback.format_stack(frame)[-6:])
+            for ident, frame in sys._current_frames().items())
+        pytest.fail(f"nothing after {rounds} rounds, install thread "
+                    f"{view._install_thread}\n{stacks}")
 
 
 def test_an_installed_engine_shows_what_it_takes_on_disk(page):
