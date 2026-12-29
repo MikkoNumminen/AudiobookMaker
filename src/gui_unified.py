@@ -49,7 +49,7 @@ from src.gui_builders import (
     build_header_bar,
     build_settings_frame,
 )
-from src.file_moves import copy_into_place
+from src.file_moves import copy_into_place, long_path
 from src.gui_synth_mixin import MAX_CHUNK_CHARS, MIN_CHUNK_CHARS, SynthMixin
 from src.gui_update_mixin import UpdateMixin
 from src.ffmpeg_path import get_ffmpeg_dir, setup_ffmpeg_path
@@ -68,6 +68,7 @@ from src.synthesis_orchestrator import (
     default_output_dir,
     needs_ocr,
     next_available_numbered_path,
+    note_delivered,
     read_opening,
     reserve_output_path,
     parse_book,
@@ -650,6 +651,27 @@ def _fit_window(
     x = max(0, int(area_w - width * scale) // 2)
     y = max(0, int(area_h - (height + title_bar) * scale) // 2)
     return width, height, x, y
+
+
+def _one_line(message: str) -> str:
+    """*message* for the status line, which has room for one short line. The
+    log and the dialog have the whole."""
+    first = message.strip().split("\n")[0]
+    return first if len(first) <= 90 else f"{first[:89].rstrip()}…"
+
+
+def _has_parts_of(folder: str, book: Optional[str]) -> bool:
+    """Does *folder* hold a work folder with finished parts of *book*? None is
+    typed text."""
+    def key(name: str) -> str:
+        return "".join(c for c in name.lower() if c.isalnum())[:24]
+
+    wanted = key(Path(book).stem) if book else "abmtext"
+    try:
+        return any(key(p.name).startswith(wanted) and (p / ".chunks").is_dir()
+                   for p in Path(folder).iterdir()) if folder else False
+    except OSError:
+        return False
 
 
 class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
@@ -1327,8 +1349,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         about the speed, so the clock starts after the last of them.
         """
         now = datetime.now()
-        last_time, last_done = self._eta_last or (
-            getattr(self, "_synth_started_at", None) or now, 0)
+        # The first event may already count chapters made by an earlier run.
+        last_time, last_done = self._eta_last or (now, done)
         if self._eta_start is None:
             self._eta_start = (last_time, last_done)
         if done > last_done and (now - last_time).total_seconds() < 0.25:
@@ -2227,6 +2249,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         :func:`synthesis_orchestrator.suggest_output_path`; this method
         only syncs the widget + state.
         """
+        # Another book may really be called book_2.
+        self._numbered_name = None
         try:
             suggested = suggest_output_path(
                 self._input_mode, self._pdf_path, self._user_out_dir)
@@ -2960,7 +2984,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             else:
                 bundled = self._bundled_voice_sample(options["language"])
             if bundled is not None:
-                self._safe_play_sample(bundled)
+                if (Path(bundled).suffix.lower() in (".m4a", ".aac")
+                        and sys.platform == "win32"):
+                    # The app's own player cannot read these; Windows can.
+                    os.startfile(bundled)
+                else:
+                    self._safe_play_sample(bundled)
                 return
             messagebox.showinfo(
                 self._s("voice_sample_title"),
@@ -3513,8 +3542,16 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
 
     def _save_current_config(self) -> None:
         """Snapshot current UI state into on-disk config."""
-        self._saved_choices = self._choices()
-        for key, value in self._saved_choices.items():
+        now = self._choices()
+        self._store(now)
+        self._saved_choices = now
+
+    def _store(self, values: dict[str, Any]) -> None:
+        """Save *values*, and leave every other setting as it is in the file:
+        another window or the command line may have changed it."""
+        if not app_config.file_problem():
+            self._user_cfg = app_config.load()
+        for key, value in values.items():
             setattr(self._user_cfg, key, value)
         app_config.save(self._user_cfg)
 
@@ -3530,9 +3567,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                        if self._saved_choices.get(key) != value}
             if not changed:
                 return
-            for key, value in changed.items():
-                setattr(self._user_cfg, key, value)
-            app_config.save(self._user_cfg)
+            self._store(changed)
             self._saved_choices = now
         except Exception:  # noqa: BLE001 - closing must always work
             logger.exception("could not save the settings")
@@ -3744,6 +3779,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                         self._s("error"),
                         self._s("disk_space_msg").format(**sizes)):
                     return
+                if self._synth_running:
+                    return  # the automatic retry started behind the question
             disk_note = self._s("disk_space_ok").format(**sizes)
         except Exception as exc:
             self._append_log_warning(f"Disk check skipped: {exc}")
@@ -4015,7 +4052,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._finalize_chatterbox_output_if_needed()
                 wanted = self._current_run_target()
                 if (self._chatterbox_runner is not None and wanted
-                        and not os.path.exists(wanted)):
+                        and not os.path.exists(long_path(wanted))):
                     # Never "Saved" for a file that is not there.
                     self._fail(self._s("output_missing").format(
                         folder=self._chatterbox_runner.out_dir))
@@ -4053,7 +4090,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._log_skipped_chunks()
                 if self._copy_problem:
                     problem = self._copy_problem
-                    self._status_label_val.configure(text=problem)
+                    self._status_label_val.configure(text=_one_line(problem))
                     self.after(0, lambda: messagebox.showwarning(
                         self._s("error"), problem))
                 # Finished for real: nothing left to continue.
@@ -4077,7 +4114,8 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 if origin is not None:
                     # The engine's process says more after this line, often
                     # the real cause. Report the failure when it has ended.
-                    self._run_error = message
+                    # The first one has the reason; Python's own report follows.
+                    self._run_error = self._run_error or message
                     continue
                 self._fail(message)
                 return  # Stop pumping.
@@ -4167,7 +4205,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._append_log(f"Chatterbox output not found: {src_path}")
             return
 
-        if os.path.exists(dst_path):
+        if os.path.exists(long_path(dst_path)):
             # The name was free when the run started. Somebody used it since.
             dst_path = Path(next_available_numbered_path(str(dst_path)))
             self._run_target = str(dst_path)
@@ -4176,6 +4214,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             _audio_player.get_player().release(dst_path)
             copy_into_place(src_path, dst_path)
+            note_delivered(src_path)
             self._append_log(f"Saved: {dst_path}")
             self._chatterbox_last_mp3 = ""
         except OSError as exc:
@@ -4601,8 +4640,15 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         """
         from src import job_state
 
-        # Everything below rewrites the settings a running conversion uses.
-        if self._synth_running:
+        # Everything below rewrites the settings a running conversion uses. What
+        # would stop Convert must stop here, before anything is changed.
+        if self._synth_running or self._listening:
+            return
+        if self._refuse_while_updating():
+            return
+        if self._engine_install_in_progress():
+            messagebox.showerror(
+                self._s("error"), self._s("engine_installing_wait"))
             return
 
         # The job on the button, read again. Not load_resumable(): one whose
@@ -4670,6 +4716,9 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             if self._pending_ready_path != state.pdf_path:
                 self._start_ready_estimate(state.pdf_path)
                 self._pending_ready_chars = state.text_chars or None
+        # The job's own values, for this run only. The user may have chosen
+        # others for the next book.
+        chosen = self._ref_audio_var.get(), self._chunk_chars_var.get()
         self._ref_audio_var.set(state.reference_audio or "")
         if state.chunk_chars:
             self._chunk_chars_var.set(state.chunk_chars)
@@ -4693,7 +4742,12 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         self._resume_out_dir = out_dir
         self._resume_share = state.progress_fraction()
         self._resume_pack = state.voice_pack_path
-        self._on_convert_click()
+        try:
+            self._on_convert_click()
+        finally:
+            self._ref_audio_var.set(chosen[0])
+            self._chunk_chars_var.set(chosen[1])
+            self._save_changed_choices()
         self._resume_pack = None
         self._resume_out_dir = None
         self._resume_share = 0.0
@@ -4705,20 +4759,22 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
     def _where_to_continue(self, state: Any) -> tuple[Optional[str], Optional[str]]:
         """The MP3 to make, and the folder with the job's finished parts.
 
-        Where the job was. When that folder is gone, for example a USB stick
-        with another drive letter, the one that the user has picked since;
-        ``(None, None)`` when they have not.
+        Where the job was. When the Save to folder is gone, for example a USB
+        stick with another drive letter: the folder with the finished parts if
+        it is still there, or else the one that the user has picked since, when
+        the parts are in it. ``(None, None)`` otherwise: starting from zero
+        somewhere else would also forget the parts on the stick.
         """
         saved = state.output_path_hint
         if not saved or os.path.isdir(os.path.dirname(saved)):
             return saved or self._output_path or "", state.out_dir
-        chosen = os.path.dirname(self._output_path or "")
-        if not os.path.isdir(chosen):
-            return None, None
-        out_dir = state.out_dir
-        if not out_dir or not os.path.isdir(out_dir):
-            out_dir = chosen
-        return os.path.join(chosen, os.path.basename(saved)), out_dir
+        picked = str(self._user_out_dir or "")
+        if state.out_dir and os.path.isdir(state.out_dir):
+            folder = picked if os.path.isdir(picked) else state.out_dir
+            return os.path.join(folder, os.path.basename(saved)), state.out_dir
+        if _has_parts_of(picked, state.pdf_path):
+            return os.path.join(picked, os.path.basename(saved)), picked
+        return None, None
 
     def _auto_retry_or_offer_continue(self) -> bool:
         """Silently resume once; afterwards leave it to the user.
@@ -4906,7 +4962,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             else self._current_engine_id()
         )
         self._set_idle_state()
-        self._status_label_val.configure(text=message)
+        self._status_label_val.configure(text=_one_line(message))
         # Revert the sticky strip: no green "done", no lingering progress.
         if hasattr(self, "_status_strip_frame"):
             self._set_status_strip("idle")

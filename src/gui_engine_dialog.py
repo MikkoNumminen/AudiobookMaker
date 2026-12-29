@@ -566,6 +566,8 @@ class EngineManagerView(ctk.CTkFrame):
             self._s("title"), self._s("confirm_uninstall"), parent=self,
         ):
             return
+        if self._refuse_now():  # started while the question was open
+            return
         # On a thread: an engine folder takes a while to delete.
         self._show_progress(self._s("uninstalling"))
         self._cancel_btn.configure(state="disabled")

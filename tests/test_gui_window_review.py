@@ -96,7 +96,8 @@ def test_the_saved_folder_is_used_for_pasted_text_after_a_restart(app, tmp_path)
 
 def test_closing_saves_only_what_was_changed(app):
     cfg = app_config.UserConfig(voice_id="voicepack:away_just_now")
-    with patch.object(app, "_user_cfg", cfg), \
+    with patch.object(app_config, "load", return_value=cfg), \
+            patch.object(app, "_user_cfg", app_config.UserConfig()), \
             patch.object(app_config, "save") as save:
         app._saved_choices = app._choices()
         app._save_changed_choices()
@@ -311,3 +312,113 @@ def test_continue_refuses_a_pack_that_was_replaced(app, tmp_path):
     assert "pack" in app._what_is_missing(job)
     job.voice_pack_sha256 = ""  # saved by an older version
     assert app._what_is_missing(job) == ""
+
+
+# ---------------------------------------------------------------- third review
+
+
+def test_a_book_really_called_two_keeps_its_name(app, tmp_path):
+    app._user_out_dir = tmp_path
+    (tmp_path / "saga.mp3").write_bytes(b"x")
+    for name, wanted in (("saga.pdf", "saga_2.mp3"), ("saga_2.pdf", "saga_2_2.mp3")):
+        app._pdf_path = name
+        app._auto_output_path()
+        app._bump_output_path_if_exists()
+        app._release_output_name()
+        assert Path(app._output_path).name == wanted
+        Path(app._output_path).write_bytes(b"x")
+
+
+def test_finished_chapters_do_not_shorten_the_time_left(app):
+    app._eta_start = app._eta_last = None
+    app._synth_started_at = datetime.now() - timedelta(seconds=30)
+    assert app._time_left(1500, 2000) is None
+    app._eta_start = app._eta_last = (datetime.now() - timedelta(seconds=10), 1500)
+    assert app._time_left(1510, 2000) == pytest.approx(490, rel=0.05)
+
+
+def test_the_other_windows_settings_survive(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(app_config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(app_config, "CONFIG_FILE", tmp_path / "config.json")
+    app._saved_choices = app._choices()
+    app_config.save(app_config.UserConfig(output_dir="D:/elsewhere"))
+    app._chunk_chars_var.set(200)
+    app._save_changed_choices()
+    saved = app_config.load()
+    assert (saved.output_dir, saved.chunk_chars) == ("D:/elsewhere", 200)
+
+
+def test_a_retry_that_started_behind_the_question_is_the_only_run(app, monkeypatch):
+    from src import gui_unified
+
+    def answer(*_a, **_k):
+        app._synth_running = True
+        return True
+
+    gui_unified.messagebox.askyesno.side_effect = answer
+    monkeypatch.setattr("src.system_checks.check_output_disk_space",
+                        lambda *a, **k: (False, 1, 2))
+    with patch.object(app, "_ready_to_run", return_value=True), \
+            patch.object(app, "_bump_output_path_if_exists"), \
+            patch.object(app, "_set_running_state") as start:
+        app._on_convert_click()
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["_listening", "updating", "installing"])
+def test_a_refused_continue_changes_nothing(app, state):
+    with patch.object(app, "_listening", state == "_listening"), \
+            patch.object(app, "_refuse_while_updating",
+                         return_value=state == "updating"), \
+            patch.object(app, "_engine_install_in_progress",
+                         return_value=state == "installing"), \
+            patch.object(job_state, "load") as load:
+        app._on_continue_click()
+    load.assert_not_called()
+
+
+def test_where_an_unfinished_book_goes_on(app, tmp_path):
+    here, picked = tmp_path / "here", tmp_path / "picked"
+    here.mkdir()
+    picked.mkdir()
+
+    def where(out_dir):
+        return app._where_to_continue(JobState(
+            input_mode="pdf", pdf_path="D:/My book.pdf", out_dir=str(out_dir),
+            output_path_hint=str(tmp_path / "away" / "My book.mp3")))
+
+    # The parts are in the app's own folder, only the MP3's place is away.
+    assert where(here) == (str(here / "My book.mp3"), str(here))
+    # The whole stick is away. A folder for another book is no place for it.
+    app._output_path = str(picked / "next.mp3")
+    app._user_out_dir = picked
+    assert where(tmp_path / "away") == (None, None)
+    # The stick again, under another letter.
+    (picked / "My book" / ".chunks").mkdir(parents=True)
+    assert where(tmp_path / "away") == (str(picked / "My book.mp3"), str(picked))
+
+
+def test_the_status_line_stays_one_short_line(app):
+    app._fail("The engine broke. " + "x" * 200 + "\nTraceback\n  File")
+    text = app._status_label_val.cget("text")
+    assert text.startswith("The engine broke.") and len(text) <= 90
+    assert "\n" not in text
+
+
+def test_a_phone_recording_is_played_by_windows(app, tmp_path, monkeypatch):
+    clip = tmp_path / "me.m4a"
+    clip.write_bytes(b"x")
+    opened = []
+    monkeypatch.setattr("src.gui_unified.sys.platform", "win32")
+    monkeypatch.setattr("src.gui_unified.os.startfile", opened.append, raising=False)
+    app._ref_audio_var.set(str(clip))
+    engine = SimpleNamespace(uses_subprocess=True)
+    with patch.object(app, "_current_engine", return_value=engine), \
+            patch.object(app, "_current_voice"), \
+            patch.object(app, "_selected_voice_pack", return_value=None), \
+            patch.object(app, "_voice_options", return_value={
+                "reference_audio": str(clip), "language": "fi"}), \
+            patch.object(app, "_safe_play_sample") as play:
+        app._on_test_voice()
+    assert opened == [str(clip)]
+    play.assert_not_called()

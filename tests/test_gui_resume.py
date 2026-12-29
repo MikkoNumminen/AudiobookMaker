@@ -186,7 +186,10 @@ class TestContinueKeepsTheReferenceVoice:
     another one starts over and deletes the finished parts."""
 
     def _continue(self, app):
-        with patch.object(app, "_on_convert_click") as convert, \
+        self.used = []
+        with patch.object(app, "_on_convert_click", side_effect=lambda:
+                          self.used.append(app._ref_audio_var.get())) as convert, \
+                patch.object(app, "_save_changed_choices"), \
                 patch("src.gui_unified.messagebox.showerror") as err:
             app._on_continue_click()
         return convert.call_count, err
@@ -202,13 +205,15 @@ class TestContinueKeepsTheReferenceVoice:
         ref = self._job_with_reference(tmp_path)
         app._ref_audio_var.set("another.wav")
         assert self._continue(app)[0] == 1
-        assert app._ref_audio_var.get() == str(ref)
+        assert self.used == [str(ref)]
+        # The next book gets the recording the user has chosen for it.
+        assert app._ref_audio_var.get() == "another.wav"
 
     def test_a_reference_added_later_is_removed(self, app, tmp_path):
         _saved_job(tmp_path)
         app._ref_audio_var.set("another.wav")
         assert self._continue(app)[0] == 1
-        assert app._ref_audio_var.get() == ""
+        assert self.used == [""]
 
     @pytest.mark.parametrize("damage", [
         lambda ref: ref.unlink(), lambda ref: ref.write_bytes(b"other voice")])
@@ -444,11 +449,14 @@ class TestReviewRegressions:
         _saved_job(tmp_path, chunk_chars=200)
         app._chunk_chars_var.set(300)
         try:
-            with patch.object(app, "_on_convert_click") as convert, \
+            used = []
+            with patch.object(app, "_on_convert_click", side_effect=lambda:
+                              used.append(app._chunk_chars())), \
+                    patch.object(app, "_save_changed_choices"), \
                     patch("src.gui_unified.messagebox.showerror") as err:
                 app._on_continue_click()
-            assert convert.call_count == 1 and err.call_count == 0
-            assert app._chunk_chars() == 200
+            assert used == [200] and err.call_count == 0
+            assert app._chunk_chars() == 300
         finally:
             app._chunk_chars_var.set(300)
 

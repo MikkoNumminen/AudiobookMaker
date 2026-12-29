@@ -502,7 +502,10 @@ def test_continue_follows_the_folder_to_its_new_place(app, tmp_path):
             (app._output_path, app._resume_out_dir))):
         app._on_continue_click()          # nothing picked yet
         assert seen == [] and not gone.exists()
-        app._output_path = str(new_place / "whatever.mp3")
+        app._user_out_dir = str(new_place)
+        app._on_continue_click()          # a folder without the finished parts
+        assert seen == []
+        (new_place / "old" / ".chunks").mkdir(parents=True)
         app._on_continue_click()
     assert seen == [(str(new_place / "old.mp3"), str(new_place))]
 
@@ -557,10 +560,17 @@ def test_a_failed_final_copy_is_told_and_leaves_no_half_file(app, tmp_path):
         Path(dst).write_bytes(b"whole")
         raise OSError(28, "No space left on device")
 
-    with patch.object(file_moves.shutil, "copyfile", side_effect=full):
-        _pump(app)
+    def soon(ms, call=None, *args):
+        if ms == 0:
+            call(*args)
+
+    with patch.object(file_moves.shutil, "copyfile", side_effect=full), \
+            patch.object(app, "after", side_effect=soon):
+        app._pump_events()
     assert [p.name for p in tmp_path.iterdir()] == ["work"]
-    assert str(made) in app._status_label_val.cget("text")
+    # One short line in the window, the whole of it in the dialog.
+    assert "could not be saved" in app._status_label_val.cget("text")
+    assert str(made) in gui_unified.messagebox.showwarning.call_args.args[1]
     assert app._last_playable_path == str(made)
     assert gui_unified.messagebox is not None
 

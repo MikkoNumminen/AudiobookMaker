@@ -99,6 +99,9 @@ class SynthMixin(_Base):
     def _set_running_state(self) -> None:
         self._synth_running = True
         # An update started from another window closes this one too.
+        held = self.__dict__.get("_busy_mark")
+        if held is not None:
+            held.release()
         self._busy_mark = BusyMark()
         self._busy_mark.hold()
         # The run now starting has recorded no job yet. Keeping the last one
