@@ -104,4 +104,4 @@ jobs:
           --ignore=tests/test_gui_temp_sample_cleanup.py
           --ignore=tests/test_gui_unified.py
           --ignore=tests/test_gui_update_mixin.py
-          -x -q --tb=short -p no:timeout
+          --maxfail=30 -q --tb=short -p no:timeout

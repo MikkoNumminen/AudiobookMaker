@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ from src import engine_installer as ei
 from src import tts_audio, tts_engine, tts_piper
 from src.cli import engines
 from src.engine_installer import ChatterboxInstaller
+from src.ffmpeg_path import get_ffmpeg_exe
 from src.synthesis_orchestrator import InprocessRequest, run_inprocess_synthesis
 from tests.test_engine_install_robust import _steps, installed  # noqa: F401
 
@@ -242,6 +244,11 @@ def test_a_preview_does_not_wait_out_an_outage(monkeypatch):
 
 # ------------------------------------------------------------- damaged chunks
 
+needs_ffmpeg = pytest.mark.skipif(
+    not (get_ffmpeg_exe() and shutil.which("ffprobe")), reason="ffmpeg not available")
+
+
+@needs_ffmpeg
 def test_a_damaged_kept_chunk_is_made_again_by_the_next_try(tmp_path):
     good = tmp_path / "good.mp3"
     tts_audio.AudioSegment.silent(300).export(good, format="mp3")
@@ -293,6 +300,7 @@ def test_parts_of_a_cut_off_joining_are_removed(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(names[1:])
 
 
+@needs_ffmpeg
 def test_kept_audio_stays_until_the_next_joining_has_worked(tmp_path):
     kept = tmp_path / "book.mp3.123.part"
     kept.write_bytes(b"whole audio")

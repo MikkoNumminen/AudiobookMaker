@@ -116,6 +116,7 @@ def test_the_join_list_survives_an_apostrophe(tmp_path, monkeypatch):
         open(cmd[-1], "wb").close()
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    monkeypatch.setattr("src.ffmpeg_path.get_ffmpeg_exe", lambda: "ffmpeg")
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(gca, "_cached_audio_seconds", lambda p: 2.0)
     gca._concat_to_full(parts, folder / "00_full.mp3", [0, 0])
