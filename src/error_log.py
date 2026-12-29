@@ -17,7 +17,9 @@ failure to set up logging degrades to a no-op.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
@@ -59,6 +61,31 @@ _LEVELS = {
 }
 
 _installed = False
+
+
+class _SharedLogHandler(RotatingFileHandler):
+    """Goes on in the same file while another window has it open.
+
+    Windows does not let the file be renamed then. The base class has moved
+    the older logs by that time, and drops the line; and it does so again for
+    every line after it, until no older log is left.
+    """
+
+    def doRollover(self) -> None:  # noqa: N802 - the base class's name
+        if self.stream:
+            self.stream.close()
+            self.stream = None  # type: ignore[assignment]
+        aside = f"{self.baseFilename}.new"
+        try:
+            os.replace(self.baseFilename, aside)
+        except OSError:
+            self.stream = self._open()
+            return
+        for i in range(self.backupCount, 0, -1):
+            newer = f"{self.baseFilename}.{i - 1}" if i > 1 else aside
+            with contextlib.suppress(OSError):
+                os.replace(newer, f"{self.baseFilename}.{i}")
+        self.stream = self._open()
 
 
 def log_file_path() -> Path:
@@ -105,7 +132,7 @@ def install() -> Path:
         root = logging.getLogger()
         if not any(getattr(h, "name", None) == _HANDLER_NAME
                    for h in root.handlers):
-            handler = RotatingFileHandler(
+            handler = _SharedLogHandler(
                 LOG_FILE, maxBytes=_MAX_BYTES, backupCount=_BACKUP_COUNT,
                 encoding="utf-8",
             )

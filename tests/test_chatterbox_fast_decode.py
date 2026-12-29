@@ -9,6 +9,7 @@ when it fails, with torch and chatterbox mocked out.
 from __future__ import annotations
 
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
@@ -232,6 +233,77 @@ def test_failure_falls_back_for_the_rest_of_the_run(marker, chatterbox_heads) ->
     assert not marker.exists()
 
 
+def test_an_input_neither_decoder_takes_keeps_the_fast_path(
+    marker, chatterbox_heads
+) -> None:
+    """One bad chunk used to slow down every chunk after it."""
+    engine = _engine()
+    original = engine.t3.inference
+    lines = []
+    with mock.patch.object(fd, "FastT3Decoder", return_value=_decoder()), \
+         mock.patch.object(fd, "cuda_rng_usable", return_value=True), \
+         mock.patch.object(fd, "fast_inference",
+                           side_effect=[IndexError("fast"), "fast tokens"]):
+        fd.install(engine, log=lines.append)
+        original.side_effect = IndexError("library")
+        with pytest.raises(IndexError, match="library"):
+            engine.t3.inference(text_tokens="bad")
+        assert engine.t3.inference(text_tokens="good") == "fast tokens"
+    assert engine.t3.inference.fast_decode_state == {"enabled": True}
+    assert not any("standard decoder" in line for line in lines)
+
+
+def test_running_out_of_vram_is_never_blamed_on_the_text(marker, chatterbox_heads) -> None:
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    engine = _engine()
+    original = engine.t3.inference
+    with mock.patch.object(fd, "FastT3Decoder", return_value=_decoder()), \
+         mock.patch.object(fd, "cuda_rng_usable", return_value=True), \
+         mock.patch.object(fd, "fast_inference", side_effect=OutOfMemoryError()):
+        fd.install(engine, log=lambda line: None)
+        original.side_effect = OutOfMemoryError()
+        with pytest.raises(OutOfMemoryError):
+            engine.t3.inference(text_tokens="a")
+    assert engine.t3.inference.fast_decode_state == {"enabled": False}
+
+
+def test_the_failed_attempt_is_freed_before_the_library_loop(marker, chatterbox_heads) -> None:
+    """Its tensors can be most of a small card's VRAM."""
+    class Tensor:
+        pass
+
+    seen = []
+
+    def fast(*_args, **_kwargs):
+        cache = Tensor()
+        seen.append(weakref.ref(cache))
+        raise RuntimeError("fast")
+
+    engine = _engine()
+    engine.t3.inference.side_effect = lambda **_k: seen.append(seen[0]())
+    with mock.patch.object(fd, "FastT3Decoder", return_value=_decoder()), \
+         mock.patch.object(fd, "cuda_rng_usable", return_value=True), \
+         mock.patch.object(fd, "fast_inference", fast):
+        fd.install(engine, log=lambda line: None)
+        engine.t3.inference(text_tokens="a")
+    assert seen[1] is None
+
+
+def test_a_different_library_error_still_turns_it_off(marker, chatterbox_heads) -> None:
+    engine = _engine()
+    original = engine.t3.inference
+    with mock.patch.object(fd, "FastT3Decoder", return_value=_decoder()), \
+         mock.patch.object(fd, "cuda_rng_usable", return_value=True), \
+         mock.patch.object(fd, "fast_inference", side_effect=IndexError("fast")):
+        fd.install(engine, log=lambda line: None)
+        original.side_effect = ValueError("library")
+        with pytest.raises(ValueError):
+            engine.t3.inference(text_tokens="a")
+    assert engine.t3.inference.fast_decode_state == {"enabled": False}
+
+
 def test_failure_that_breaks_cuda_stops_the_run_and_remembers(marker, chatterbox_heads) -> None:
     engine = _engine()
     original = engine.t3.inference
@@ -245,8 +317,35 @@ def test_failure_that_breaks_cuda_stops_the_run_and_remembers(marker, chatterbox
             engine.t3.inference(text_tokens="a")
     # Falling back in this process would only fail again in multinomial.
     original.assert_not_called()
+    # A driver update looks the same, so once is not enough to switch it off.
+    assert not marker.exists()
+    assert "Press Convert again" in lines[-1] and "finished parts are kept" in lines[-1]
+    with mock.patch.object(fd, "cuda_rng_usable", return_value=False), \
+         pytest.raises(fd.FastDecodeBrokeCuda):
+        fd._after_failure(MagicMock(), _decoder(), RuntimeError("again"),
+                          lines.append, worked=True)
     assert fd.marker_disables(marker)
     assert "Press Convert again" in lines[-1] and "finished parts are kept" in lines[-1]
+
+
+def test_an_old_lost_connection_is_forgotten(marker) -> None:
+    import os
+
+    suspect = marker.with_name(fd.SUSPECT_NAME)
+    fd.write_marker(suspect, "driver reset")
+    week_ago = suspect.stat().st_mtime - fd.SUSPECT_SECONDS - 1
+    os.utime(suspect, (week_ago, week_ago))
+    with mock.patch.object(fd, "cuda_rng_usable", return_value=False), \
+         pytest.raises(fd.FastDecodeBrokeCuda):
+        fd._after_failure(MagicMock(), _decoder(), RuntimeError("x"),
+                          lambda line: None, worked=True)
+    assert not marker.exists() and fd._suspected(suspect)
+
+
+def test_repair_brings_it_back(marker) -> None:
+    fd.write_marker(marker, "capture")
+    fd.clear_markers(marker.parent)
+    assert not marker.exists()
 
 
 def test_marker_turns_it_off_on_the_next_run(marker) -> None:

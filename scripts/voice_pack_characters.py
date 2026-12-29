@@ -57,6 +57,7 @@ from src.voice_pack.characters import (  # noqa: E402
     ClusterConfig,
     cluster_all_speakers,
 )
+from src.process_lock import LockHeld, single_ml_subprocess_lock  # noqa: E402
 from src.voice_pack.types import VoiceChunk  # noqa: E402
 
 # Type aliases for the injection seams. Kept at module scope so tests
@@ -115,11 +116,10 @@ def _default_slicer() -> AudioSlicer:
         clip = audio[int(start_s * 1000) : int(end_s * 1000)]
         clip = clip.set_channels(1).set_frame_rate(16000)
         samples = np.array(clip.get_array_of_samples(), dtype=np.float32)
-        # Normalise int16 PCM to [-1.0, 1.0] float, the shape the
-        # Chatterbox voice encoder expects.
-        if clip.sample_width == 2:
-            samples = samples / 32768.0
-        return samples, 16000
+        # Normalise PCM of any width to [-1.0, 1.0] float, the shape the
+        # Chatterbox voice encoder expects. Opus and 24-bit files decode to
+        # 32-bit samples.
+        return samples / float(1 << (8 * clip.sample_width - 1)), 16000
 
     return _slice
 
@@ -361,15 +361,16 @@ def _write_characters_report(
     lines.append(
         ".venv-chatterbox/Scripts/python.exe scripts/voice_pack_export.py \\"
     )
+    folder = path.parent.resolve()
     lines.append(
-        "  --transcripts transcripts_with_characters.jsonl \\"
+        f'  --transcripts "{(folder / "transcripts_with_characters.jsonl").as_posix()}" \\'
     )
     lines.append(
-        f"  --source {source_audio_path} \\"
+        f'  --source "{source_audio_path.resolve().as_posix()}" \\'
     )
     lines.append("  --speaker SPEAKER_00 \\")
     lines.append("  --character CHAR_A \\")
-    lines.append("  --out dataset_char_a/")
+    lines.append(f'  --out "{(folder / "dataset_char_a").as_posix()}"')
     lines.append("```")
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
@@ -472,17 +473,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        result = cluster_transcripts(
-            transcripts_path=args.transcripts,
-            source_audio_path=args.source,
-            out_dir=args.out,
-            distance_threshold=args.distance_threshold,
-            min_character_seconds=args.min_character_seconds,
-            min_character_chunks=args.min_character_chunks,
-            max_characters_per_speaker=args.max_characters_per_speaker,
-            max_chunks_per_speaker=args.max_chunks_per_speaker,
-            verbose=args.verbose,
-        )
+        # Only one heavy model run at a time fits on the GPU.
+        with single_ml_subprocess_lock():
+            result = cluster_transcripts(
+                transcripts_path=args.transcripts,
+                source_audio_path=args.source,
+                out_dir=args.out,
+                distance_threshold=args.distance_threshold,
+                min_character_seconds=args.min_character_seconds,
+                min_character_chunks=args.min_character_chunks,
+                max_characters_per_speaker=args.max_characters_per_speaker,
+                max_chunks_per_speaker=args.max_chunks_per_speaker,
+                verbose=args.verbose,
+            )
+    except LockHeld as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

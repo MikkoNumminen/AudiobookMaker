@@ -10,10 +10,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from typing import Optional
+from unittest.mock import patch
 
 import pytest
 
 from src.launcher_bridge import ProgressEvent
+from src.pdf_parser import BookMetadata, Chapter, ParsedBook
 from src.synthesis_orchestrator import (
     ChatterboxBuildError,
     ChatterboxRequest,
@@ -233,13 +235,22 @@ def test_bump_path_skips_over_existing_higher_numbers(tmp_path: Path):
     assert Path(result).name == "book_4.mp3"
 
 
-def test_bump_path_numbered_stem_skips_existing(tmp_path: Path):
-    (tmp_path / "book_5.mp3").write_bytes(b"")
-    (tmp_path / "book_6.mp3").write_bytes(b"")
+def test_bump_path_keeps_the_books_own_number(tmp_path: Path):
+    """A second take of volume one must not get the name of volume two."""
+    (tmp_path / "Saga_1.mp3").write_bytes(b"")
 
-    result = next_available_numbered_path(str(tmp_path / "book_5.mp3"))
+    result = next_available_numbered_path(str(tmp_path / "Saga_1.mp3"))
 
-    assert Path(result).name == "book_7.mp3"
+    assert Path(result).name == "Saga_1_2.mp3"
+
+
+def test_bump_path_counts_on_from_the_apps_own_number(tmp_path: Path):
+    (tmp_path / "texttospeech_5.mp3").write_bytes(b"")
+    (tmp_path / "texttospeech_6.mp3").write_bytes(b"")
+
+    result = next_available_numbered_path(str(tmp_path / "texttospeech_5.mp3"))
+
+    assert Path(result).name == "texttospeech_7.mp3"
 
 
 def test_bump_path_preserves_extension(tmp_path: Path):
@@ -641,19 +652,65 @@ def test_build_chatterbox_pdf_extension_routes_to_pdf_flag(
     assert plan.runner.epub_path is None
 
 
-def test_build_chatterbox_epub_extension_routes_to_epub_flag(
+def _book(*texts: str):
+    return ParsedBook(
+        metadata=BookMetadata(title="Story", author="", subject="",
+                              num_pages=1, file_path="story.epub"),
+        chapters=[Chapter(title=f"Chapter {i}", content=t, page_start=1,
+                          page_end=1, index=i) for i, t in enumerate(texts)],
+    )
+
+
+def test_build_chatterbox_epub_extracts_to_text_file(
+    fake_chatterbox_env, tmp_path: Path, monkeypatch
+):
+    # The engine's own Python has no EPUB library, so --epub always failed.
+    runner_script, default_out = fake_chatterbox_env
+    path = tmp_path / "story.epub"
+    path.write_bytes(b"")
+    monkeypatch.setattr("src.synthesis_orchestrator.parse_epub",
+                        lambda p: _book("First chapter.", "Second chapter."))
+
+    plan = build_chatterbox_runner(
+        ChatterboxRequest(input_mode="pdf", pdf_path=str(path)),
+        runner_script, default_out)
+
+    assert plan.runner.epub_path is None and plan.runner.pdf_path is None
+    assert Path(plan.runner.text_path).read_text(encoding="utf-8") == (
+        "First chapter.\n\nSecond chapter.")
+    assert plan.runner.text_path in plan.cleanup_files
+    assert plan.input_label == str(path)
+
+
+def test_build_chatterbox_unreadable_epub_names_the_problem(
     fake_chatterbox_env, tmp_path: Path
 ):
     runner_script, default_out = fake_chatterbox_env
-    book = tmp_path / "story.epub"
-    book.write_bytes(b"")
-    req = ChatterboxRequest(input_mode="pdf", pdf_path=str(book))
+    path = tmp_path / "story.epub"
+    path.write_bytes(b"not a zip")
+    with pytest.raises(ChatterboxBuildError) as exc_info:
+        build_chatterbox_runner(
+            ChatterboxRequest(input_mode="pdf", pdf_path=str(path)),
+            runner_script, default_out)
+    assert exc_info.value.kind == "epub_parse_failed"
 
-    plan = build_chatterbox_runner(req, runner_script, default_out)
 
-    assert plan.runner.epub_path == str(book)
-    assert plan.runner.pdf_path is None
-    assert plan.runner.text_path is None
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252", "utf-16"])
+def test_text_files_keep_their_letters(
+    fake_chatterbox_env, tmp_path: Path, encoding
+):
+    text = "\u00c4iti sy\u00f6 y\u00f6ll\u00e4."
+    path = tmp_path / "story.txt"
+    path.write_bytes(text.encode(encoding))
+    assert parse_book(str(path)).full_text == text
+
+    runner_script, default_out = fake_chatterbox_env
+    plan = build_chatterbox_runner(
+        ChatterboxRequest(input_mode="pdf", pdf_path=str(path)),
+        runner_script, default_out)
+    # What the runner gets is plain UTF-8, which every runner can read.
+    assert Path(plan.runner.text_path).read_bytes() == text.encode("utf-8")
+    assert (plan.runner.text_path == str(path)) == (encoding == "utf-8")
 
 
 def test_build_chatterbox_docx_extracts_to_text_file(
@@ -1132,3 +1189,48 @@ def test_build_chatterbox_cleanup_is_idempotent_and_forgiving(
     # cleanup() must not raise.
     plan.cleanup()
     assert plan.cleanup_files == []
+
+
+class TestPerChapterRun:
+    """One MP3 per chapter, through the real Edge engine with its online
+    call stubbed."""
+
+    def _run(self, tmp_path, contents):
+        from src.pdf_parser import BookMetadata, Chapter, ParsedBook
+
+        book = ParsedBook(
+            metadata=BookMetadata(),
+            chapters=[Chapter(title=f"Luku {i + 1}", content=c, index=i,
+                              page_start=1, page_end=1)
+                      for i, c in enumerate(contents)],
+        )
+        events: list = []
+        with patch("src.synthesis_orchestrator.parse_book", return_value=book), \
+             patch("src.tts_edge._edge_text_to_speech", side_effect=self._speak):
+            run_inprocess_synthesis(InprocessRequest(
+                engine_id="edge", language="fi", input_mode="pdf",
+                pdf_path="book.pdf", output_path=str(tmp_path / "out"),
+                output_mode="per-chapter", voice_id="fi-FI-NooraNeural",
+            ), events.append)
+        return events
+
+    @staticmethod
+    def _speak(text, output_path, config, progress_cb):
+        from src.tts_engine import NothingToSpeakError
+        from src.tts_normalizer import normalize_text
+
+        if not normalize_text(text, config.language).strip():
+            raise NothingToSpeakError("Text produced no chunks after splitting.")
+        Path(output_path).write_bytes(b"mp3")
+
+    def test_a_chapter_with_nothing_to_read_is_skipped(self, tmp_path):
+        events = self._run(tmp_path, [
+            "* * *", "Eka luku.", "ISBN 978-951-0-39487-3", "Toka luku."])
+        assert [e.kind for e in events if e.kind in ("done", "error")] == ["done"]
+        assert sorted(p.name for p in (tmp_path / "out").glob("*.mp3")) == [
+            "02_Luku 2.mp3", "04_Luku 4.mp3"]
+        assert "2 chapters" in events[-1].raw_line
+        assert sum("Skipped chapter" in e.raw_line for e in events) == 2
+
+    def test_a_book_with_nothing_to_read_is_an_error(self, tmp_path):
+        assert self._run(tmp_path, ["* * *", "---"])[-1].kind == "error"

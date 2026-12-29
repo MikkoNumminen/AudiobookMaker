@@ -3,7 +3,7 @@ name: Monitor CI failures
 # Watch every build/test workflow. When one fails, open (or update) a
 # GitHub issue so you get a notification without having to scan the
 # Actions tab. When a workflow passes again, any open failure issue for
-# that workflow is closed automatically.
+# that workflow on the same branch is closed automatically.
 #
 # The goal: a single source of truth for "is CI currently red?" that
 # you can't miss. Keep this list in sync when adding a CI workflow —
@@ -34,7 +34,11 @@ jobs:
           script: |
             const run = context.payload.workflow_run;
             const label = 'ci-failure';
-            const title = `CI failure: ${run.name}`;
+            // One issue per branch: a passing pull request says nothing about
+            // master. All release tags share one, so the next good release
+            // closes it.
+            const where = /^v\d/.test(run.head_branch) ? 'release tags' : run.head_branch;
+            const title = `CI failure: ${run.name} (${where})`;
 
             // Find any existing open issue for this workflow.
             const existing = await github.rest.issues.listForRepo({

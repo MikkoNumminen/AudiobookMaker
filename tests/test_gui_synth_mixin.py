@@ -260,7 +260,7 @@ class TestStartChatterboxSubprocess:
         # The runner must be started and a relay thread spawned.
         assert captured["text_path"] == fake_tmp.name
         assert captured["pdf_path"] is None
-        assert captured["epub_path"] is None
+        assert captured.get("epub_path") is None
         mock_thread.assert_called_once()
 
     def test_chunk_chars_custom_value_appends_cli_flag(self, app, tmp_path):
@@ -278,7 +278,7 @@ class TestStartChatterboxSubprocess:
         fake_tmp = MagicMock()
         fake_tmp.name = str(tmp_path / "sample.txt")
 
-        app._chunk_chars_var.set(500)
+        app._chunk_chars_var.set(400)
         with patch("src.synthesis_orchestrator.ChatterboxRunner", autospec=True,
                    side_effect=_fake_runner), \
              patch("src.synthesis_orchestrator.resolve_chatterbox_python", autospec=True,
@@ -296,7 +296,7 @@ class TestStartChatterboxSubprocess:
         extra = captured.get("extra_args") or []
         assert "--chunk-chars" in extra, f"expected --chunk-chars in {extra!r}"
         idx = extra.index("--chunk-chars")
-        assert extra[idx + 1] == "500"
+        assert extra[idx + 1] == "400"
 
     def test_chunk_chars_default_omits_cli_flag(self, app, tmp_path):
         # At the default value (300) the mixin must NOT pass the flag,
@@ -334,7 +334,7 @@ class TestStartChatterboxSubprocess:
         # _input_mode is a read-only property that maps the active
         # notebook tab to 'pdf' or 'text'; switching to the Kirja tab
         # is how the real app enters PDF mode.
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app.update_idletasks()
         assert app._input_mode == "pdf"
         app._pdf_path = None

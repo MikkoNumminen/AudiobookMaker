@@ -246,12 +246,13 @@ class TestTextToSpeech:
         text = " ".join(f"Lause numero {i}." for i in range(400))
         timeouts: list[float] = []
 
-        def fake_retry(factory, timeout_s=120, retries=3):
+        def fake_retry(factory, timeout_s=120, check_cancel=None):
             timeouts.append(timeout_s)
             factory().close()  # realise the coroutine, don't run it (lazy body)
             return None
 
         with patch("src.tts_engine._asyncio_run_with_retry", side_effect=fake_retry), \
+                patch("src.tts_engine._replace_with_retry"), \
                 patch("src.tts_engine.combine_audio_files"):
             text_to_speech(
                 text,

@@ -17,9 +17,6 @@ from src.pdf_parser import (
     clean_text,
     parse_pdf,
     _looks_like_heading,
-    _remove_page_numbers,
-    _fix_hyphenation,
-    _normalize_whitespace,
 )
 
 
@@ -51,17 +48,11 @@ def _make_pdf(pages: list[str], title: str = "", author: str = "") -> str:
 
 
 class TestCleanText:
-    def test_removes_bare_page_numbers(self) -> None:
-        text = "Some content\n\n12\n\nMore content"
-        result = clean_text(text)
-        assert "\n12\n" not in result
-        assert "Some content" in result
-        assert "More content" in result
-
-    def test_removes_page_with_label(self) -> None:
-        text = "Content\nPage 5\nMore"
-        result = clean_text(text)
-        assert "Page 5" not in result
+    def test_a_number_on_its_own_line_is_text(self) -> None:
+        # Shared with Word and EPUB, which have no page numbers. Those of a
+        # PDF are removed from the page edges, see test_book_parsers.py.
+        assert clean_text("Se oli vuonna\n\n1969\n\nkesällä") == (
+            "Se oli vuonna\n\n1969\n\nkesällä")
 
     def test_fixes_hyphenation(self) -> None:
         text = "käsit-\ntely on tärkeää"
@@ -375,7 +366,7 @@ class TestUnicodeWhitespaceHardening:
         assert clean_text("foo" + self.NBSP + " bar") == "foo bar"
 
     def test_soft_hyphen_join_is_unaffected(self) -> None:
-        # The new pass must NOT touch the soft hyphen — _fix_hyphenation still
+        # The new pass must NOT touch the soft hyphen — fix_hyphenation still
         # owns it and joins the wrapped word.
         assert clean_text("co" + chr(0x00AD) + "\noperate") == "cooperate"
 

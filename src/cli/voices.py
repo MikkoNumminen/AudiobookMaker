@@ -80,7 +80,9 @@ def _run_list(args: argparse.Namespace) -> int:
         from src import engine_registry  # noqa: F401
         from src.tts_base import get_engine, list_engines
     except Exception as exc:
-        print(f"Error loading engine registry: {exc}", file=sys.stderr)
+        from src.cli._common import missing_module_hint
+        print(f"Error loading engine registry: {exc}{missing_module_hint(exc)}",
+              file=sys.stderr)
         return EXIT_INTERNAL
 
     if engine_filter is not None:
@@ -96,7 +98,7 @@ def _run_list(args: argparse.Namespace) -> int:
     rows = []
     languages_to_query = [lang_filter] if lang_filter else ["fi", "en"]
 
-    seen_ids: set[tuple[str, str]] = set()
+    seen_ids: set[tuple[str, str, str]] = set()
     for eng in engines_to_query:
         for lang in languages_to_query:
             try:
@@ -104,7 +106,8 @@ def _run_list(args: argparse.Namespace) -> int:
             except Exception:
                 voices = []
             for voice in voices:
-                key = (eng.id, voice.id)
+                # One voice can speak both languages; that is two rows.
+                key = (eng.id, voice.id, voice.language or lang)
                 if key in seen_ids:
                     continue
                 seen_ids.add(key)

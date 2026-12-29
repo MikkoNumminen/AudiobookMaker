@@ -89,9 +89,9 @@ class TestPassBWhitespaceQuotes:
         assert _pass_b_whitespace_quotes(text) == expected
 
     def test_em_dash_to_spaced_hyphen(self):
-        out = _pass_b_whitespace_quotes("then\u2014now")
-        assert "-" in out
-        assert "\u2014" not in out
+        # Pass T must still see that it is no hyphen.
+        assert _pass_b_whitespace_quotes("then\u2014now") == "then \u2014 now"
+        assert normalize_english_text("then\u2014now") == "then - now"
 
     def test_ellipsis_collapsed(self):
         out = _pass_b_whitespace_quotes("wait... what")

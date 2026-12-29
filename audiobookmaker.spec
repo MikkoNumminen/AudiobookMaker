@@ -21,6 +21,10 @@ block_cipher = None
 _all_onnx = collect_all('onnxruntime')
 _all_piper = collect_all('piper')
 _all_pathvalidate = collect_all('pathvalidate')  # required by piper-tts
+_all_ocr = collect_all('ocrmypdf')  # loads its plugins by name
+# Without the loose .py copies: ocrmypdf sorts the plugins it finds, and one
+# that is both in the archive and on disk makes that sort raise TypeError.
+_ocr_datas = [_d for _d in _all_ocr[0] if not _d[0].endswith('.py')]
 
 # Collect all submodules for packages that need dynamic imports
 hidden_imports = [
@@ -48,6 +52,9 @@ hidden_imports = [
     'piper',
     'onnxruntime',
     'numpy',
+    # Imported from numpy's C code, where PyInstaller cannot see it. Without
+    # it numpy, and with it every Piper voice, fails to load.
+    'numpy._core._exceptions',
     'pathvalidate',
     # Finnish text normalizer
     'num2words',
@@ -65,6 +72,7 @@ hidden_imports += collect_submodules('customtkinter')
 hidden_imports += _all_onnx[2]
 hidden_imports += _all_piper[2]
 hidden_imports += _all_pathvalidate[2]
+hidden_imports += _all_ocr[2]
 
 # numpy is now REQUIRED at runtime (onnxruntime/piper need it), so it
 # must NOT appear in excludes. Same story for PIL (Pillow) — the hero
@@ -122,7 +130,8 @@ excludes = [
     '_pytest',
     'coverage',
     # System-Python pollution from dev tooling (pip_audit / cyclonedx /
-    # rich / markdown_it / etc.). Not reachable from the frozen GUI.
+    # etc.). Not reachable from the frozen GUI. `rich` is NOT one of them:
+    # ocrmypdf imports it, and excluding it switched OCR off in every release.
     'cyclonedx',
     'cyclonedx_python_lib',
     'pip_audit',
@@ -130,10 +139,6 @@ excludes = [
     'pip_requirements_parser',
     'CacheControl',
     'msgpack',
-    'rich',
-    'markdown_it',
-    'mdurl',
-    'Pygments',
     'boolean',
     'docopt',
     'license_expression',
@@ -154,7 +159,8 @@ excludes = [
     'ipywidgets',
     'tornado',
     'zmq',
-    # PIL plugins the app does not use. Keep only Bmp/Jpeg/Png/Ico (CTkImage
+    # PIL plugins the app does not use. Keep Gif/Tiff (img2pdf, which
+    # ocrmypdf needs, imports both) and Bmp/Jpeg/Png/Ico (CTkImage
     # loads PNG icons + ICO window icon; Bmp/Jpeg added as cheap fallbacks
     # for any user-supplied image). Pillow's PyInstaller hook otherwise
     # pulls all 40+ plugin modules and their native sidecar libs (e.g.
@@ -171,14 +177,12 @@ excludes = [
     'PIL.FpxImagePlugin',
     'PIL.FtexImagePlugin',
     'PIL.GbrImagePlugin',
-    'PIL.GifImagePlugin',
     'PIL.GribStubImagePlugin',
     'PIL.Hdf5StubImagePlugin',
     'PIL.IcnsImagePlugin',
     'PIL.ImImagePlugin',
     'PIL.ImtImagePlugin',
     'PIL.IptcImagePlugin',
-    'PIL.Jpeg2KImagePlugin',
     'PIL.McIdasImagePlugin',
     'PIL.MicImagePlugin',
     'PIL.MpegImagePlugin',
@@ -196,7 +200,6 @@ excludes = [
     'PIL.SpiderImagePlugin',
     'PIL.SunImagePlugin',
     'PIL.TgaImagePlugin',
-    'PIL.TiffImagePlugin',
     'PIL.WebPImagePlugin',
     'PIL.WmfImagePlugin',
     'PIL.XVThumbImagePlugin',
@@ -204,7 +207,7 @@ excludes = [
     'PIL.XpmImagePlugin',
 ]
 
-binaries = _all_onnx[1] + _all_piper[1] + _all_pathvalidate[1]
+binaries = _all_onnx[1] + _all_piper[1] + _all_pathvalidate[1] + _all_ocr[1]
 # collect_all('piper') already collects espeakbridge.pyd under piper/.
 # Do NOT also add it via collect_dynamic_libs — that bundles a second copy
 # at the top level, and Python refuses to load the same native module twice
@@ -241,17 +244,18 @@ datas = [
 # rather than crashing). See src/ocr_path.py.
 _OCR_SRC = os.path.join('dist', 'ocr')
 if os.path.isdir(_OCR_SRC):
-    # tesseract.exe / gswin64c.exe / accompanying DLLs at the install root.
+    # tesseract.exe / gswin64c.exe / accompanying DLLs in a folder of their
+    # own, never next to pygame's DLLs of the same names (src/ocr_path.py).
     for _f in glob.glob(os.path.join(_OCR_SRC, '*.exe')):
-        datas.append((_f, '.'))
+        datas.append((_f, 'ocr'))
     for _f in glob.glob(os.path.join(_OCR_SRC, '*.dll')):
-        datas.append((_f, '.'))
+        datas.append((_f, 'ocr'))
     # Trained data lives in tessdata/ next to the exe; Tesseract honors
     # TESSDATA_PREFIX which src.ocr_path.setup_ocr_path exports.
     _tessdata = os.path.join(_OCR_SRC, 'tessdata')
     if os.path.isdir(_tessdata):
         for _td in glob.glob(os.path.join(_tessdata, '*.traineddata')):
-            datas.append((_td, 'tessdata'))
+            datas.append((_td, os.path.join('ocr', 'tessdata')))
         # tessdata/configs/ holds Tesseract output-format presets (`hocr`,
         # `txt`, `pdf`, etc.) that ocrmypdf invokes via Tesseract subprocess
         # call. Without these files, OCR runs to 100% then ocrmypdf crashes
@@ -261,12 +265,15 @@ if os.path.isdir(_OCR_SRC):
         if os.path.isdir(_tessconfigs):
             for _cfg in glob.glob(os.path.join(_tessconfigs, '*')):
                 if os.path.isfile(_cfg):
-                    datas.append((_cfg, os.path.join('tessdata', 'configs')))
+                    datas.append((_cfg, os.path.join('ocr', 'tessdata', 'configs')))
 # Pull piper/onnxruntime/pathvalidate data (includes espeak-ng-data/,
 # onnxruntime config files, etc.) from collect_all().
+# The engine's pinned versions, which "doctor" compares an install with.
+datas.append((os.path.join('installer', 'requirements-chatterbox.txt'), 'installer'))
 datas += _all_onnx[0]
 datas += _all_piper[0]
 datas += _all_pathvalidate[0]
+datas += _ocr_datas
 # edge_tts package data
 datas += collect_data_files('edge_tts')
 # customtkinter assets (themes, icons)
@@ -302,16 +309,19 @@ datas += [
     (os.path.join('src', 'tts_normalizer.py'), 'src'),
     (os.path.join('src', 'tts_normalizer_fi.py'), 'src'),
     (os.path.join('src', 'tts_normalizer_fi_legal.py'), 'src'),
+    (os.path.join('src', 'tts_normalizer_fi_forms.py'), 'src'),
     (os.path.join('src', 'tts_normalizer_en.py'), 'src'),
     (os.path.join('src', 'tts_symbols.py'), 'src'),
     (os.path.join('src', '_en_pass_o_dates.py'), 'src'),
     (os.path.join('src', '_en_pass_p_telephone.py'), 'src'),
     (os.path.join('src', '_en_pass_r_urls.py'), 'src'),
     (os.path.join('src', '_en_pass_s_acronyms.py'), 'src'),
+    (os.path.join('src', '_en_pass_t_typed.py'), 'src'),
     (os.path.join('src', 'tts_chunking.py'), 'src'),
     (os.path.join('src', 'process_lock.py'), 'src'),
     (os.path.join('src', 'take_scoring.py'), 'src'),
     (os.path.join('src', 'tts_audio.py'), 'src'),
+    (os.path.join('src', 'file_moves.py'), 'src'),
     (os.path.join('src', 'pdf_parser.py'), 'src'),
     (os.path.join('src', 'ocr_path.py'), 'src'),
     (os.path.join('src', 'epub_parser.py'), 'src'),
@@ -431,7 +441,6 @@ _onnxruntime_unused_paths = (
 _pil_unused_binaries = (
     'pil/_avif.',     # 7.6 MB — AVIF format
     'pil/_webp.',     # WebP — no WebP assets in the app
-    'pil/_imagingcms.',  # ICC color profile management (printing)
 )
 
 _unused_path_needles = _piper_unused_paths + _onnxruntime_unused_paths

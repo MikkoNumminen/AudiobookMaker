@@ -106,7 +106,7 @@ def test_install_never_raises_when_handler_fails(temp_log, monkeypatch):
     def boom(*a, **k):
         raise OSError("disk full / read-only profile")
 
-    monkeypatch.setattr(error_log, "RotatingFileHandler", boom)
+    monkeypatch.setattr(error_log, "_SharedLogHandler", boom)
     # Must swallow the failure, add no handler, and still return the path.
     assert error_log.install() == temp_log
     assert _handler_count() == 0
@@ -166,3 +166,34 @@ def test_read_log_text_includes_rotated_backups(temp_log):
         < text.index("middle-rotated")
         < text.index("live-line")
     )
+
+
+def test_a_file_another_window_has_open_is_written_on(temp_log, monkeypatch):
+    """Two windows share the log. While the other one has it open, Windows
+    does not let it be renamed: nothing may be lost, neither the line nor the
+    older logs."""
+    monkeypatch.setattr(error_log, "_MAX_BYTES", 200)
+    error_log.install()
+    older = temp_log.with_name(temp_log.name + ".1")
+    older.write_text("older", encoding="utf-8")
+    log = logging.getLogger("audiobookmaker.gui")
+    real = error_log.os.replace
+
+    def locked(src, dst):
+        if str(src) == str(temp_log):
+            raise PermissionError(32, "in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(error_log.os, "replace", locked)
+    for i in range(10):
+        log.info("line %d %s", i, "x" * 50)
+    text = temp_log.read_text(encoding="utf-8")
+    assert all(f"line {i} " in text for i in range(10))
+    assert older.read_text(encoding="utf-8") == "older"
+
+    monkeypatch.setattr(error_log.os, "replace", real)
+    log.info("the other window is closed")
+    assert "line 9" in older.read_text(encoding="utf-8")
+    assert "older" in temp_log.with_name(
+        temp_log.name + ".2").read_text(encoding="utf-8")
+    assert "other window" in temp_log.read_text(encoding="utf-8")

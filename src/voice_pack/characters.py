@@ -31,7 +31,7 @@ transcripts by ``character`` in :mod:`scripts.voice_pack_export`.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from src.voice_pack.types import VoiceChunk
@@ -359,10 +359,10 @@ def cluster_all_speakers(
 
     ``embeddings_by_index`` is keyed by position in ``chunks`` — the
     caller computes embeddings for whatever subset it has audio for and
-    passes them in. Chunks without a matching embedding keep their
-    existing ``character`` (typically ``None``). That's deliberate: it
-    lets the CLI run on a partial audio file (for testing) without
-    dropping transcripts.
+    passes them in. Chunks without a matching embedding stay in the
+    result with no ``character``: the CLI can run on a partial audio file
+    (for testing) without dropping transcripts, and a label from an earlier
+    clustering never mixes with this one's.
 
     Single-chunk speakers, or speakers with only one embedded chunk,
     get labelled ``CHAR_A`` automatically — clustering is trivial but
@@ -399,7 +399,9 @@ def cluster_all_speakers(
 
     merged: list[VoiceChunk] = []
     for idx, chunk in enumerate(chunks):
-        merged.append(updated_by_index.get(idx, chunk))
+        # A chunk that was not clustered now must not keep a label from an
+        # earlier run, where CHAR_A may have been someone else.
+        merged.append(updated_by_index.get(idx) or replace(chunk, character=None))
 
     all_summaries.sort(key=lambda s: (-s.total_seconds, s.speaker, s.character))
     return CharacterClusteringResult(chunks=merged, summaries=all_summaries)

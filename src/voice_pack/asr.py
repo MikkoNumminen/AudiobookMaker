@@ -190,12 +190,16 @@ def transcribe(
         model_size=model_size, device=device, compute_type=compute_type
     )
 
-    segments_iter, _info = whisper_model.transcribe(
+    segments_iter, info = whisper_model.transcribe(
         str(path),
         language=language,
         vad_filter=vad_filter,
         beam_size=beam_size,
     )
+
+    if language is None:
+        print(f"[asr] detected language: {getattr(info, 'language', '?')}",
+              flush=True)
 
     results: list[AsrSegment] = []
     for seg in segments_iter:

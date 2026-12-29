@@ -109,9 +109,9 @@ class TestParseEpubBasic:
         assert "Preface" in titles
         assert "Chapter One" in titles
 
-    def test_empty_items_are_filtered(self) -> None:
+    def test_short_pages_join_the_next_chapter(self) -> None:
         # The first two items are well under _MIN_ITEM_CHARS and must not
-        # produce chapters. The third is long enough and must survive.
+        # produce chapters of their own, but nothing written is lost.
         # ebooklib.write_epub fails if body content is empty, so a
         # minimal non-empty blank-page body is used for the "empty" item.
         path = _make_epub(
@@ -122,11 +122,8 @@ class TestParseEpubBasic:
             ]
         )
         book = parse_epub(path)
-        contents = [c.content for c in book.chapters]
-        # No chapter should contain the "tiny" stub — it was under the
-        # MIN_ITEM_CHARS threshold and should have been dropped.
-        assert all("tiny" not in c for c in contents)
-        assert any("Real content." in c for c in contents)
+        assert [c.title for c in book.chapters] == ["Real"]
+        assert book.full_text.startswith("Short\n\ntiny\n\nReal\n\nReal content.")
 
     def test_returns_chapters_as_pdf_parser_compatible_objects(self) -> None:
         path = _make_epub(
@@ -222,8 +219,8 @@ def test_spine_iteration_failure_logged(monkeypatch, tmp_path, caplog) -> None:
     fake_path.write_bytes(b"fake")
 
     monkeypatch.setattr(
-        epub_parser.epub,
-        "read_epub",
+        epub_parser,
+        "_read_book",
         lambda _p: _SpineBook(_ExplodingSpine()),
     )
 

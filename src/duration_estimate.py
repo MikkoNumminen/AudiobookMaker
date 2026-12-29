@@ -9,10 +9,10 @@ Rationale for the numbers
 - Based on the v7 Finnish audiobook run and a 723-char English Route-B
   reference clip (723 chars -> 32 s audio == ~22 chars/s in English with
   Chatterbox).
-- Chatterbox RTF 0.85 on RTX 3080 Ti comes from observed
-  ``[routeB] chunk 1/3 14.2s synth 10.6s audio`` logs (synth/audio ratio
-  ~1.3 -> effective RTF ~0.75, rounded to 0.85 for slightly pessimistic
-  UX).
+- Chatterbox RTF 1.7 on RTX 3080 Ti: a 6 460 character Finnish text took
+  187 s without the model load, re-rolls included, with fast decode on. The
+  table below estimates 323 s of audio for it, hence 1.7. (The real audio was
+  409 s, so the engine itself ran at about 2.2.)
 - Edge-TTS observed at around 2 minutes of wall time per hour of audio
   in the parallel generator; single-threaded GUI calls are slower, so
   we use RTF ~5.0 rather than the parallel ~10x.
@@ -38,7 +38,7 @@ _CHARS_PER_SECOND_AUDIO = {
 _ENGINE_RTF = {
     "edge": 5.0,             # cloud, single-thread GUI call
     "piper": 6.0,            # CPU, Finnish onnx model
-    "chatterbox_grandmom": 0.85,   # RTX 3080 Ti baseline, slightly pessimistic
+    "chatterbox_grandmom": 1.7,    # RTX 3080 Ti with fast decode
     "voxcpm2": 1.0,          # GPU-dependent, rough
 }
 
@@ -129,8 +129,12 @@ def estimate_job(
     engine_id: str,
     language: str,
     device: str = "cuda",
+    speed: float = 1.0,
 ) -> dict:
     """Estimate audio + wall time for a job and return a summary dict.
+
+    ``speed`` is how fast the voice reads: 1.25 makes the audio a fifth
+    shorter. The time it takes to make is unchanged.
 
     Keys:
       - ``audio_seconds``: estimated spoken audio length
@@ -142,6 +146,8 @@ def estimate_job(
     audio = estimate_audio_duration(char_count, language)
     wall = estimate_wall_time(audio, engine_id, device)
     cps_synth = (char_count / wall) if wall > 0 else 0.0
+    if speed > 0:
+        audio /= speed
     return {
         "audio_seconds": audio,
         "wall_seconds": wall,

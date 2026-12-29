@@ -87,7 +87,7 @@ Package it as a few-shot voice pack:
 
 ```powershell
 .venv-chatterbox\Scripts\python.exe scripts\voice_pack_package.py `
-  --out .local\voice_packs\myvoice `
+  --out .local\voice_packs `
   --name myvoice `
   --language fi `
   --tier few_shot `
@@ -116,8 +116,9 @@ audiobookmaker-cli convert mybook.pdf --engine chatterbox_grandmom --language fi
 Works with PDF, EPUB, TXT, DOCX. The final MP3 path is printed when synthesis
 finishes.
 
-For English, use `--language en` instead. The voice clone carries across
-both languages.
+For English, use `--language en` instead. A pack made from a reference clip, as
+above, speaks both languages. A trained pack (tier `full_lora` or `reduced_lora`)
+speaks only the language it was trained for.
 
 ---
 
@@ -160,17 +161,24 @@ spot). For short inputs where you want a single autoregressive run
 with no chunk boundaries — handy when you're hitting boundary
 hallucinations — raise it so the whole text fits in one chunk:
 ```powershell
-audiobookmaker-cli convert short.txt --engine chatterbox_grandmom --chunk-chars 500
+audiobookmaker-cli convert short.txt --engine chatterbox_grandmom --chunk-chars 450
 ```
+450 is the largest value: the engine stops after 40 seconds of speech, and
+anything longer would lose its end.
 Edge-TTS and Piper ignore this flag. See
 [english_grandmom.md](english_grandmom.md) for context on when this
 helps and when it doesn't.
 
-**Pipe text or files in.** A `-` in place of the input means "read
-stdin." Binary inputs (`pdf`/`epub`/`docx`) need `--input-format`:
+**Text from the web.** Save it to a file and convert the file:
 ```powershell
+curl.exe -s -o poem.txt https://example.com/poem.txt
+audiobookmaker-cli convert poem.txt
+```
+A `-` in place of the input means "read stdin", and `--input-format` says
+what comes in. Do not pipe text to it in Windows PowerShell, which turns
+every ä and ö into a question mark. In cmd it works:
+```bat
 type mybook.txt | audiobookmaker-cli convert - --input-format txt
-curl -s https://example.com/poem.txt | audiobookmaker-cli preview -
 ```
 
 **Watch the run.** Standard verbosity / log-level controls at the root:
@@ -184,7 +192,8 @@ audiobookmaker-cli --log-level debug convert ...    # explicit
 `-q` for `--quiet`, `-j` for `--json`:
 ```powershell
 audiobookmaker-cli c mybook.pdf -q
-audiobookmaker-cli c mybook.pdf -j | jq -r 'select(.kind=="done") | .output_path'
+$done = audiobookmaker-cli c mybook.pdf -j | ConvertFrom-Json | Where-Object kind -eq done
+$done.output_path
 ```
 
 ---

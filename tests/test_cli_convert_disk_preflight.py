@@ -14,7 +14,7 @@ from unittest import mock
 import pytest
 
 from src.cli import convert
-from src.cli._common import EXIT_MISSING_DEP, EXIT_OK
+from src.cli._common import EXIT_BAD_INPUT, EXIT_MISSING_DEP, EXIT_OK
 
 
 # ---------------------------------------------------------------------------
@@ -218,73 +218,23 @@ class TestDryRunSkipsPreflight:
 
 
 # ---------------------------------------------------------------------------
-# Test 4 — parse failure: preflight skipped loudly, synthesis still runs
+# Test 4 — an unreadable file stops the run before any synthesis
 # ---------------------------------------------------------------------------
 
 
-class TestParseFailureSkipsPreflightLoudly:
-    """When parse_book raises, the preflight cannot estimate disk needs.
-
-    The check is skipped but a clear message goes to stderr so the user
-    knows the safety net was bypassed. Control falls through to
-    synthesis, which will surface the real parse error in its own time.
-    """
-
-    def test_parse_error_logs_to_stderr_and_synthesis_runs(self):
+class TestUnreadableInput:
+    def test_it_is_bad_input(self, tmp_path, capsys):
+        broken = tmp_path / "broken.epub"
+        broken.write_bytes(b"not an epub")
         args = _base_args()
-
-        fake_engine = mock.MagicMock()
-        fake_engine.uses_subprocess = False
-        fake_engine.supports_per_chapter = True
-        fake_engine.check_status.return_value = mock.MagicMock(available=True, reason="")
-
-        buf = io.StringIO()
-        # check_output_disk_space must NOT be called when text_chars=0
-        # (we skip the actual size comparison when we can't estimate).
-        disk_check_mock = mock.Mock(
-            side_effect=AssertionError("disk check must not run when parse fails"),
-        )
-        with (
-            mock.patch("src.cli.convert.validate_input_path", return_value=(EXIT_OK, "")),
-            mock.patch(
-                "src.app_config.load",
-                return_value=mock.MagicMock(
-                    engine_id="edge", language="fi", voice_id="", output_mode="single", speed="+0%", voice_description=""
-                ),
-            ),
-            mock.patch(
-                "src.synthesis_orchestrator.suggest_output_path",
-                return_value="/tmp/out.mp3",
-            ),
-            mock.patch("src.engine_registry"),
-            mock.patch("src.tts_base.get_engine", return_value=fake_engine),
-            mock.patch(
-                "src.synthesis_orchestrator.parse_book",
-                side_effect=ValueError("corrupt PDF"),
-            ),
-            mock.patch(
-                "src.system_checks.check_output_disk_space",
-                disk_check_mock,
-            ),
-            mock.patch("src.cli.convert._run_inprocess", return_value=EXIT_OK),
-            mock.patch("sys.stderr", buf),
-        ):
+        with mock.patch("src.cli.convert._run_inprocess") as synthesize:
             code = convert._run_inner(
-                args,
-                input_path="dummy.txt",
-                sample_text=None,
-                json_mode=False,
-                quiet=False,
-                dry_run=False,
-                stdin_tempfile=None,
-            )
-
-        # Synthesis was reached (preflight didn't block) and returned OK.
-        assert code == EXIT_OK, f"expected EXIT_OK, got {code}\nstderr: {buf.getvalue()}"
-        # User saw the breadcrumb that the preflight was skipped.
-        stderr = buf.getvalue()
-        assert "[preflight]" in stderr, f"missing preflight breadcrumb: {stderr!r}"
-        assert "corrupt PDF" in stderr, f"missing exception detail: {stderr!r}"
+                args, input_path=str(broken), sample_text=None,
+                json_mode=False, quiet=False, dry_run=False,
+                stdin_tempfile=None)
+        assert code == EXIT_BAD_INPUT
+        assert "could not read" in capsys.readouterr().err
+        synthesize.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -16,10 +16,11 @@ without a window.
 
 ## Quick start
 
-Install from the repo, verify it works, and convert your first book in three
-commands.
+From a clone of the repo: install, verify that it works, and convert your first
+book.
 
 ```bash
+pip install -r requirements.txt
 pip install -e .
 audiobookmaker-cli doctor
 audiobookmaker-cli convert book.pdf
@@ -46,20 +47,26 @@ Clone the repo and install in editable mode:
 ```bash
 git clone https://github.com/MikkoNumminen/AudiobookMaker
 cd AudiobookMaker
+pip install -r requirements.txt
 pip install -e .
 ```
 
+The first line installs the packages the app needs, the second one the command.
 The `audiobookmaker-cli` console script (and the back-compat `audiobookmaker`
 alias) is registered by `pyproject.toml`. After installation both are on your
 PATH so you can run them from any directory.
 
 ### Standalone binary
 
-A standalone Windows binary (`audiobookmaker-cli.exe`) is planned as a future
-release artifact — a self-contained zip with ffmpeg bundled so nothing else
-needs to be installed. It is not available yet. Watch the
-[releases page](https://github.com/MikkoNumminen/AudiobookMaker/releases) for
-the first `AudiobookMaker-CLI-*.zip` asset.
+Every release has a Windows zip that needs neither Python nor ffmpeg:
+`AudiobookMaker-CLI-<version>-windows-x64.zip` on the
+[releases page](https://github.com/MikkoNumminen/AudiobookMaker/releases).
+Unpack it into a folder of its own and add that folder to your PATH.
+
+The program in it is called `audiobookmaker.exe`, so write `audiobookmaker`
+where this page says `audiobookmaker-cli`. The installed app's program has the
+same name on Windows. If both folders are on the PATH, the one that comes first
+is started.
 
 ---
 
@@ -79,7 +86,7 @@ printed when synthesis finishes.
 Override any setting for a single run without changing your saved config:
 
 ```bash
-audiobookmaker-cli convert book.epub --engine piper --language fi --voice fi_FI-aho-medium
+audiobookmaker-cli convert book.epub --engine piper --language fi --voice fi_FI-harri-medium
 ```
 
 Chatterbox supports both Finnish (Isoäiti) and English (Grandmom). The voice
@@ -99,12 +106,13 @@ audiobookmaker-cli convert book.txt --engine chatterbox_grandmom --language en
 hear what an engine sounds like without waiting for a full run.
 
 ```bash
-audiobookmaker-cli sample book.pdf --engine edge
-audiobookmaker-cli sample book.pdf --engine piper
+audiobookmaker-cli sample book.pdf --engine edge --output edge.mp3
+audiobookmaker-cli sample book.pdf --engine piper --output piper.mp3
 ```
 
-Each call writes a `*_sample.mp3` next to the full output path. Compare the
-two files in any audio player.
+Each call adds `_sample` to the output name, so this makes `edge_sample.mp3`
+and `piper_sample.mp3`. Without `--output` both calls write the same
+`<book-stem>_sample.mp3`. Compare the two files in any audio player.
 
 ### 3. Switch the default engine via `config set`
 
@@ -147,7 +155,17 @@ Get-ChildItem ~/books -Filter *.epub | ForEach-Object {
 ```
 
 `--quiet` suppresses the per-chunk progress lines and prints only the final
-output path, which makes the batch output readable.
+output path, which makes the batch output readable. Warnings about missing
+speech, and the reason when a run fails, still go to stderr.
+
+Windows PowerShell 5.1 reads a program's output in the console's own code page,
+so a captured path with letters such as ä or ö comes out garbled. The `--json`
+output is safe there:
+
+```powershell
+$done = audiobookmaker-cli convert book.pdf --json | ConvertFrom-Json | Where-Object kind -eq done
+$done.output_path
+```
 
 ### 5. Stream `--json` progress through jq
 
@@ -186,6 +204,7 @@ audiobookmaker-cli convert book.txt --engine chatterbox_grandmom --voice-pack my
 `packs import` copies the pack into the app's pack store and validates its
 metadata. It accepts either a pack folder or a `.abvpack.zip` archive. After
 that, `--voice-pack <name>` selects it by the slug shown in `packs list`.
+Without the flag, a pack you chose as the Voice in the app is used.
 
 To move a voice to another machine, bundle an installed pack into a single
 shareable file with `packs export`:
@@ -230,7 +249,7 @@ the auto-generated detail follows.
 | `config reset` | Reset config (or one field) to defaults |
 | `config path` | Print the path to the config file |
 | `update check` | Query GitHub Releases for a newer version |
-| `update apply` | Download, verify (SHA-256), and install the latest version |
+| `update apply` | Show where to get the latest version and how to install it |
 | `doctor` | Run system health checks and report engine readiness |
 
 > **GPU required for Chatterbox.**
@@ -260,10 +279,10 @@ Convert a book file (PDF, EPUB, TXT, or DOCX) to an MP3 audiobook.
 | `--voice-description TEXT` | Free-text voice style prompt for engines that support it (e.g. 'a warm baritone elderly male voice'). Ignored by engines that do not support voice descriptions. Default from config (GUI Voice style field). Env: AUDIOBOOKMAKER_VOICE_DESCRIPTION. |
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
-| `--voice-pack PATH` | Path to a voice pack directory (Chatterbox only). |
-| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300). |
+| `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
+| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; 100 to 450, default: the one set in the app, 300 at first). |
 | `--dry-run` | Print what would happen without synthesizing. |
-| `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks — same as today's behaviour. 'skip': exit 0 immediately if the output file exists; nothing is synthesized. Useful in batch loops. 'fresh': delete the chunk cache before starting so the run begins clean; overwrite the output file. |
+| `--overwrite MODE` | What to do when output already exists. 'replace' (default): overwrite the output file, reuse cached chunks. 'skip': exit 0 immediately if the finished audiobook exists; nothing is synthesized. Useful in batch loops. 'fresh': make every chunk again instead of reusing cached ones; overwrite the output file. With one MP3 per chapter, a run that was cut off goes on after its last finished chapter, unless 'fresh' is given. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
 | `--json` | Emit one ProgressEvent per line (NDJSON); see docs/CLI.md for the event schema. |
 | `--quiet` | Suppress progress; print only the final output path (or directory in per-chapter mode). |
@@ -293,10 +312,10 @@ Convert the first ~500 characters of a book to MP3 as a quick quality check befo
 | `--voice-description TEXT` | Free-text voice style prompt for engines that support it (e.g. 'a warm baritone elderly male voice'). Ignored by engines that do not support voice descriptions. Default from config (GUI Voice style field). Env: AUDIOBOOKMAKER_VOICE_DESCRIPTION. |
 | `--input-format FMT` | File format when reading from stdin ('-'). Required when INPUT is '-'; not valid otherwise. Choices: pdf, epub, txt, docx. |
 | `--ref-audio PATH` | Reference audio file for voice-cloning engines. |
-| `--voice-pack PATH` | Path to a voice pack directory (Chatterbox only). |
-| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; default 300). |
+| `--voice-pack PACK` | Voice pack: the name from 'packs list', or a pack folder (Chatterbox only). Default: the pack chosen in the app. |
+| `--chunk-chars N` | Characters per synthesis chunk (Chatterbox only; 100 to 450, default: the one set in the app, 300 at first). |
 | `--dry-run` | Print what would happen without synthesizing. |
-| `--overwrite MODE` | What to do when the sample output already exists. 'replace' (default): overwrite. 'skip': exit 0 immediately without synthesizing. 'fresh': delete the chunk cache before starting. |
+| `--overwrite MODE` | What to do when the sample output already exists. 'replace' (default): overwrite. 'skip': exit 0 immediately without synthesizing. 'fresh': make every chunk again. |
 | `--output-mode MODE` | Output mode: 'single' (one combined MP3) or 'per-chapter' (one MP3 per chapter in a directory). Per-chapter is currently only supported with the Edge-TTS engine. Default from config; fallback: single. Env: AUDIOBOOKMAKER_OUTPUT_MODE. |
 | `--json` | Emit one ProgressEvent per line (NDJSON); see docs/CLI.md for the event schema. |
 | `--quiet` | Suppress progress; print only the final output path. |
@@ -411,6 +430,7 @@ audiobookmaker-cli engines repair chatterbox_grandmom
 |------|-------------|
 | `ID` | Engine id to remove. |
 | `--yes` | Skip confirmation. |
+| `--models` | Also delete the engine's downloaded model files. |
 | `--json` | Emit a single result object with fields: ok, id. Also bypasses the interactive confirmation prompt. |
 | `--quiet` | Suppress the removal confirmation message. |
 
@@ -458,6 +478,7 @@ audiobookmaker-cli packs list
 | Flag | Description |
 |------|-------------|
 | `SOURCE` | Source pack directory or .abvpack.zip archive. |
+| `--replace` | Replace the pack if it is already installed. |
 | `--json` | Emit a single result object with fields: ok, slug, path. |
 | `--quiet` | Print only the installed path on success. |
 
@@ -474,7 +495,7 @@ audiobookmaker-cli packs import ./mypack/
 | Flag | Description |
 |------|-------------|
 | `SLUG` | Pack slug (folder name). |
-| `--out FILE` | Output archive path (default: <slug>.abvpack.zip in the current directory). |
+| `--out FILE` | Output archive path, or a folder to put it in (default: <slug>.abvpack.zip in the current directory). |
 | `--json` | Emit a single result object with fields: ok, slug, path. |
 | `--quiet` | Print only the written archive path on success. |
 
@@ -492,7 +513,7 @@ audiobookmaker-cli packs export mypack --out ./mypack.abvpack.zip
 |------|-------------|
 | `SLUG` | Pack slug (folder name). |
 | `--yes` | Skip confirmation prompt. |
-| `--json` | Emit a single result object with fields: ok, slug. |
+| `--json` | Emit a single result object with fields: ok, slug. Also bypasses the interactive confirmation prompt. |
 | `--quiet` | Suppress the removal confirmation message. |
 
 **Example:**
@@ -602,18 +623,17 @@ audiobookmaker-cli update check
 
 ### `audiobookmaker-cli update apply`
 
-Download the latest installer, verify its SHA-256, and run it.
+Say where to download the latest version and how to install it.
 
 | Flag | Description |
 |------|-------------|
-| `--yes` | Skip the confirmation prompt and apply immediately. |
-| `--json` | Emit one progress object per line; the final object reports current_version, latest_version, installer_path, release_url, and status. |
-| `--quiet` | Suppress progress; print only the new version on success. |
+| `--json` | Emit a single object with fields: current_version, latest_version, update_available, release_url, message. |
+| `--quiet` | Print only the download page when an update is available, or nothing when already up to date. |
 
 **Example:**
 
 ```bash
-audiobookmaker-cli update apply --yes
+audiobookmaker-cli update apply
 ```
 
 ---
@@ -662,7 +682,7 @@ Every subcommand follows this table.
 |------|---------|
 | 0 | Success |
 | 1 | Bad input or validation failure |
-| 2 | Missing dependency (engine not installed, ffmpeg absent, SHA-256 mismatch) |
+| 2 | Missing dependency (engine not installed, ffmpeg absent, disk too full), or a command line that could not be understood |
 | 3 | User cancelled (Ctrl-C or answered "N" at a prompt) |
 | 4 | Runtime failure (network, GPU, synthesis error) |
 | 5 | Unexpected internal error |
@@ -717,6 +737,9 @@ in a process supervisor to override config without editing the JSON file.
 | `--language` | `AUDIOBOOKMAKER_LANGUAGE` |
 | `--voice` | `AUDIOBOOKMAKER_VOICE` |
 | `--output` | `AUDIOBOOKMAKER_OUTPUT` |
+| `--output-mode` | `AUDIOBOOKMAKER_OUTPUT_MODE` |
+| `--speed` | `AUDIOBOOKMAKER_SPEED` |
+| `--voice-description` | `AUDIOBOOKMAKER_VOICE_DESCRIPTION` |
 
 ### Precedence
 
@@ -725,7 +748,19 @@ Highest priority wins:
 1. Command-line flag (e.g. `--engine chatterbox_grandmom`)
 2. Environment variable (e.g. `AUDIOBOOKMAKER_ENGINE=chatterbox_grandmom`)
 3. Persisted config (`~/.audiobookmaker/config.json`)
-4. Built-in default (`edge` for engine, `fi` for language)
+4. Built-in default (`edge` for engine; for language, `fi` on a Finnish system
+   and `en` elsewhere, as in the app)
+
+A saved voice is only used with the engine and language it belongs to. With
+`--language en`, a saved Finnish voice or voice pack gives way to the engine's
+English default.
+
+What the app has saved as the voice counts only when the command names none. A
+saved reference recording comes before the saved voice, as in the app, and the
+command says so. `--voice`, `--voice-pack` and `--ref-audio` switch it off.
+
+`config set` accepts only values the app can use, and refuses to write over a
+`config.json` it cannot read.
 
 This means you can set a global default in config, override it per-session
 with an env var, and override that further with a CLI flag for a single run.
@@ -753,7 +788,7 @@ The event shape matches the `ProgressEvent` dataclass from
 [`src/launcher_bridge.py`](src/launcher_bridge.py):
 
 ```json
-{"kind": "chunk", "raw_line": "chunk 12/340", "output_path": null, "total_done": 12, "total_chunks": 340, "chapter_idx": 0, "chapter_total": 1, "chunk_idx": 12, "chunk_total": 340, "elapsed_s": 14.2, "eta_s": 383.0, "rtf": 0.11, "returncode": null}
+{"kind": "chunk", "raw_line": "chunk 12/340", "output_path": null, "total_done": 12, "total_chunks": 340, "chapter_idx": 0, "chapter_total": 1, "chunk_idx": 12, "chunk_total": 340, "elapsed_s": 14.2, "eta_s": 383.0, "rtf": 0.11, "returncode": null, "text": null}
 ```
 
 Event kinds:
@@ -762,12 +797,13 @@ Event kinds:
 |------|------|
 | `log` | Informational message |
 | `chunk` | One synthesis chunk completed |
+| `chunk_skipped` | The engine could not speak a chunk, so its text is missing from the MP3; `text` has the start of it |
 | `chapter_start` | A chapter is starting |
 | `chapter_done` | A chapter finished |
 | `full_done` | All chapters merged into the final MP3 |
 | `done` | Synthesis complete; `output_path` is set |
 | `skipped` | `--overwrite skip` short-circuited the run because `output_path` already existed; no synthesis happened, `output_path` is set to the existing file |
-| `error` | A recoverable error; `raw_line` has the message |
+| `error` | The run failed; `raw_line` has the message. The exit code is 4, or 5 for an unexpected error |
 | `exit` | Subprocess exited; `returncode` is set |
 
 The `done` event carries the final output path:
@@ -800,16 +836,6 @@ The following capabilities exist in the repo but are not part of the
 from audio sources. They run directly as `python scripts/voice_pack_*.py`
 and are documented separately. They are not wrapped under the
 `audiobookmaker-cli` entry point.
-
-**Standalone binary.** A PyInstaller-frozen `audiobookmaker-cli.exe` for users
-who do not have Python is in progress. The spec file
-`audiobookmaker_cli.spec` is a parallel task and has not shipped in a
-release yet.
-
-**Auto-doc generator.** The `<!-- BEGIN_GENERATED_REFERENCE -->` block in
-the Subcommand reference section above will be filled by
-`scripts/render_cli_help.py` once that script lands. Until then the
-section contains only the hand-written index table.
 
 ---
 
@@ -865,13 +891,6 @@ separate virtualenv with PyTorch and an NVIDIA GPU. `convert.py` detects
 which path to take via `engine.uses_subprocess` and dispatches accordingly.
 The `preview` subcommand does not support subprocess engines — use `sample`
 instead for a quick Chatterbox listen.
-
-### Deferred features
-
-`--speed` (per-engine speed override) is deferred from v1. The underlying
-`TTSEngine.synthesize()` contract does not accept a speed parameter. Wiring
-it requires a base-class change (business logic outside the CLI layer) and
-will be added once the engine interface grows a `speed` argument.
 
 ### Existing scripts
 

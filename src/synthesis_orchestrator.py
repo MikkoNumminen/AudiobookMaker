@@ -19,23 +19,39 @@ Later phases will extend the module to own in-process engine dispatch
 
 from __future__ import annotations
 
+import hashlib
+import itertools
+import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 from src.docx_parser import parse_docx
 from src.epub_parser import parse_epub
+from src.file_moves import discard, long_path, part_path
 from src.launcher_bridge import (
     ChatterboxRunner,
     ProgressEvent,
     resolve_chatterbox_python,
 )
-from src.pdf_parser import BookMetadata, Chapter, ParsedBook, parse_pdf
+from src.ocr_path import is_ocr_available, tesseract_lang_for
+from src.pdf_parser import (
+    BookMetadata,
+    Chapter,
+    EmptyPDFError,
+    ParsedBook,
+    parse_pdf,
+    scanned_pages,
+    unread_pages_note,
+)
 from src.tts_base import get_engine
+from src.tts_chunking import read_text_file
 
 
 # ---------------------------------------------------------------------------
@@ -43,11 +59,21 @@ from src.tts_base import get_engine
 # ---------------------------------------------------------------------------
 
 
+def _is_plain_utf8(path: str | Path) -> bool:
+    data = Path(path).read_bytes()
+    try:
+        return not data.decode("utf-8").startswith("\ufeff")
+    except UnicodeDecodeError:
+        return False
+
+
 def parse_book(
     file_path: str,
     *,
     ocr_language: str = "",
     ocr_cache_dir: Path | None = None,
+    ocr: bool = True,
+    ocr_max_pages: int | None = None,
 ) -> ParsedBook:
     """Route a book-shaped file to the right parser by extension.
 
@@ -63,6 +89,8 @@ def parse_book(
     forwarded to ``parse_pdf`` for scanned-PDF fallback. Use
     ``src.ocr_path.tesseract_lang_for(cfg.language)`` to derive it from
     the TTS book language at the boundary. EPUB / TXT ignore it.
+    ``ocr=False`` skips OCR, which can take minutes: use it for estimates and
+    on the UI thread. ``ocr_max_pages`` limits it to the first scanned pages.
     """
     ext = Path(file_path).suffix.lower()
     if ext == ".pdf":
@@ -70,13 +98,15 @@ def parse_book(
             file_path,
             ocr_language=ocr_language,
             ocr_cache_dir=ocr_cache_dir,
+            ocr=ocr,
+            ocr_max_pages=ocr_max_pages,
         )
     if ext == ".epub":
         return parse_epub(file_path)
     if ext == ".docx":
         return parse_docx(file_path)
     if ext == ".txt":
-        text = Path(file_path).read_text(encoding="utf-8", errors="replace")
+        text = read_text_file(file_path)
         meta = BookMetadata(
             title=Path(file_path).stem.replace("_", " ").title(),
             author="",
@@ -98,7 +128,22 @@ def parse_book(
         file_path,
         ocr_language=ocr_language,
         ocr_cache_dir=ocr_cache_dir,
+        ocr=ocr,
+        ocr_max_pages=ocr_max_pages,
     )
+
+
+def read_opening(file_path: str, ocr_language: str = "") -> str:
+    """The text a preview needs. Of a scanned book only the first pages are
+    read: the whole of it takes minutes, for a few spoken sentences."""
+    try:
+        text = parse_book(file_path, ocr=False).full_text
+    except EmptyPDFError:
+        text = ""
+    if len(text.strip()) < 200 and needs_ocr(file_path):
+        text = parse_book(file_path, ocr_language=ocr_language,
+                          ocr_max_pages=5).full_text
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +197,16 @@ def suggest_output_path(
     base_dir = out_dir if out_dir is not None else default_output_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
     if input_mode == "pdf" and pdf_path:
-        return str(base_dir / (Path(pdf_path).stem + ".mp3"))
+        # Windows stops at 259 characters; players and this app's own Preview
+        # cannot open a longer path. Room for "_sample", a number and ".mp3".
+        room = max(24, 259 - len(os.path.abspath(base_dir)) - 1 - 16)
+        stem = Path(pdf_path).stem
+        if len(stem) > room:
+            # Two volumes may differ only at the end that is cut off.
+            mark = hashlib.sha256(
+                stem.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+            stem = f"{stem[:room - 9].rstrip(' .')}_{mark}"
+        return str(base_dir / f"{stem}.mp3")
     n = 1
     while True:
         candidate = base_dir / f"texttospeech_{n}.mp3"
@@ -161,43 +215,259 @@ def suggest_output_path(
         n += 1
 
 
-_TRAILING_NUMBER_RE = re.compile(r"^(.*?)_(\d+)$")
+def can_write_to(folder: str | Path) -> bool:
+    """True when a file can be created in *folder* (made if missing)."""
+    # Not tempfile: on Windows it takes "access denied" for a name that is in
+    # use and tries the next one, two thousand million times.
+    probe = os.path.join(folder, f".abm_{uuid.uuid4().hex}.tmp")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(probe, "xb"):
+            pass
+    except OSError:
+        return False
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass  # files may be made here but not deleted
+    return True
+
+
+# Kept in a folder of chapter MP3s until the last one is made: what the folder
+# is of, and which files are finished.
+UNFINISHED_FILE = ".abm_unfinished.json"
+
+
+def _read_unfinished(folder: Path) -> dict:
+    try:
+        record = json.loads((folder / UNFINISHED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _write_unfinished(
+    folder: Path, digest: str, made: list[str], older: list[str] | None = None,
+    book: str = "",
+) -> None:
+    """*made* are the files of this audiobook, *older* those that earlier runs
+    of the same *book* with other settings left and that are still to be
+    replaced."""
+    path = folder / UNFINISHED_FILE
+    part = part_path(path)
+    try:
+        part.write_text(json.dumps(
+            {"digest": digest, "book": book, "made": made, "older": older or []}),
+                        encoding="utf-8")
+        os.replace(part, path)
+    except OSError:
+        discard(part)  # the next try then makes the chapters again
+
+
+# Stays in a finished folder: which book it is, and its files.
+FINISHED_FILE = ".abm_finished.json"
+
+
+def _book_mark(book: str) -> Optional[list[int]]:
+    """Changes when the file *book* is written again."""
+    try:
+        info = os.stat(book)
+    except OSError:
+        return None
+    return [info.st_size, info.st_mtime_ns]
+
+
+def finished_files(folder: Path, book: str) -> list[str]:
+    """The files of the audiobook of *book* that was finished in *folder*."""
+    try:
+        record = json.loads((folder / FINISHED_FILE).read_text(encoding="utf-8"))
+        if (record["book"] == os.path.normcase(os.path.abspath(book))
+                and record["mark"] and record["mark"] == _book_mark(book)):
+            return [str(name) for name in record["files"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return []
+
+
+def _name_lock(path: str | Path):
+    """A lock on an output name, so that two windows never pick the same."""
+    from src.process_lock import single_ml_subprocess_lock
+
+    key = os.path.normcase(os.path.abspath(path)).encode("utf-8")
+    return single_ml_subprocess_lock(
+        "abm_out_" + hashlib.sha256(key).hexdigest()[:20])
+
+
+def open_chapters_dir(output_path: str, digest: str):
+    """Pick the folder for a one-MP3-per-chapter run planned as *output_path*.
+
+    ``<dir>/book.mp3`` becomes ``<dir>/book_chapters``, or
+    ``<dir>/book_chapters_2`` and so on when that folder already has something
+    in it, so two runs never mix. The folder of an unfinished run with the
+    same *digest* (text, voice and speed) comes first: that run goes on there.
+    Plain ``<dir>/book`` is the Chatterbox runner's own folder, where it writes
+    chapter files with the same names.
+
+    Returns ``(folder, lock)``; release the lock after the run.
+    """
+    from src.process_lock import LockHeld
+
+    planned = Path(output_path)
+    base = planned.with_name(f"{planned.stem}_chapters")
+    unfinished, free = [], []
+    for n in itertools.count(1):
+        folder = base if n == 1 else base.with_name(f"{base.name}_{n}")
+        if not folder.exists():
+            free.append(folder)
+            if len(free) >= 100:
+                break
+        elif folder.is_dir():
+            if _read_unfinished(folder).get("digest") == digest:
+                unfinished.append(folder)
+            elif all(p.name in (UNFINISHED_FILE, FINISHED_FILE)
+                     for p in folder.iterdir()):
+                free.append(folder)
+    for folder in unfinished + free:
+        try:
+            return folder, _name_lock(folder).acquire()
+        except LockHeld:
+            pass
+    return free[0], None  # the temp folder cannot be written to
+
+
+# The names suggest_output_path makes for pasted text. Any other number at the
+# end of a name is the book's own: "Saga_1" is volume one, not take one.
+_OWN_COUNTER_RE = re.compile(r"^(texttospeech)_(\d+)$")
+
+
+def _numbered_names(output_path: str):
+    """*output_path*, then its numbered variants, without end."""
+    target = Path(output_path)
+    match = _OWN_COUNTER_RE.match(target.stem)
+    base, n = (match[1], int(match[2])) if match else (target.stem, 1)
+    yield output_path
+    while True:
+        n += 1
+        yield str(target.parent / f"{base}_{n}{target.suffix or '.mp3'}")
+
+
+def reserve_output_path(output_path: str):
+    """Pick the first free name from *output_path* on, and hold it.
+
+    Returns ``(path, lock)``. The file is written at the end of the run, so
+    without the lock two windows would pick the same name and the later one
+    would replace the other's audiobook. Release the lock after the run.
+    """
+    from src.process_lock import LockHeld
+
+    free = (p for p in _numbered_names(output_path)
+            if not os.path.exists(long_path(p)))
+    first = None
+    for path in itertools.islice(free, 100):
+        first = first or path
+        try:
+            return path, _name_lock(path).acquire()
+        except LockHeld:
+            pass
+    return first, None  # the temp folder cannot be written to
 
 
 def next_available_numbered_path(output_path: str) -> str:
-    """Bump ``output_path`` to the next free numbered sibling.
-
-    When the file already exists, returns the lowest-numbered sibling that
-    doesn't exist yet. The numbering rule mirrors what the GUI has always
-    done:
+    """*output_path*, or its first numbered variant that does not exist.
 
     - ``texttospeech_3.mp3`` (exists) -> ``texttospeech_4.mp3``
     - ``book.mp3`` (exists)           -> ``book_2.mp3``
-    - ``book_5.mp3`` (exists)         -> ``book_6.mp3``
-
-    When the path does *not* exist, it is returned unchanged — no-op is
-    cheap at the call site.
+    - ``Saga_1.mp3`` (exists)         -> ``Saga_1_2.mp3``, never the name of
+      the next volume
     """
-    target = Path(output_path)
-    if not target.exists():
-        return output_path
+    return next(p for p in _numbered_names(output_path)
+                if not os.path.exists(long_path(p)))
 
-    stem = target.stem
-    suffix = target.suffix or ".mp3"
-    parent = target.parent
 
-    # Split trailing _N off the stem, defaulting to 1 if not numbered.
-    match = _TRAILING_NUMBER_RE.match(stem)
-    if match:
-        base, n = match.group(1), int(match.group(2))
-    else:
-        base, n = stem, 1
+# In a Chatterbox work folder: the MP3 that was copied to its Save to name.
+_DELIVERED_FILE = ".delivered.json"
 
-    while True:
-        n += 1
-        candidate = parent / f"{base}_{n}{suffix}"
-        if not candidate.exists():
-            return str(candidate)
+
+def _same_file_mark(path: Path) -> list:
+    stat = path.stat()
+    return [path.name, stat.st_size, stat.st_mtime_ns]
+
+
+def note_delivered(source: str | Path) -> None:
+    """Remember that the finished *source* is also under its Save to name."""
+    source = Path(source)
+    try:
+        (source.parent / _DELIVERED_FILE).write_text(
+            json.dumps(_same_file_mark(source)), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def keep_undelivered(work: Path, name: str) -> Optional[Path]:
+    """Save a finished audiobook that exists only in the folder *work*.
+
+    A new run replaces the MP3s there. Usually each has a copy under its Save
+    to name, but versions up to 3.24 made none for some paths, and a full
+    drive can stop the copy. Then the MP3 is renamed to
+    ``<name>_earlier.mp3`` next to *work*. Returns that name, or None.
+    """
+    try:
+        state = json.loads((work / ".progress.json").read_text(encoding="utf-8"))
+        chapters = state["completed_chapters"]
+        parts = [work / part for chapter in chapters
+                 for part in chapter.get("parts") or [chapter["mp3"]]]
+        source = work / "00_full.mp3"
+        if not source.is_file():
+            if (len(parts) != 1 or state.get("interrupted")
+                    or state.get("total_chapters", 1) != 1):
+                return None
+            source = parts[0]
+        mark = _same_file_mark(source)
+        # Written by a run that was cut off half way: the chapters are all
+        # there, and longer.
+        if mark[1] < 0.9 * sum(p.stat().st_size for p in parts if p.is_file()):
+            return None
+        try:
+            if json.loads((work / _DELIVERED_FILE).read_text("utf-8")) == mark:
+                return None
+        except (OSError, ValueError):
+            pass
+        if any(p.stat().st_size == mark[1] for p in work.parent.glob("*.mp3")):
+            return None  # that is its copy
+        kept = Path(next_available_numbered_path(
+            str(work.parent / f"{name}_earlier.mp3")))
+        os.replace(source, kept)
+        return kept
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _earlier_output_dirs(out_dir: Path, default_dir: Path) -> list[str]:
+    """Where finished parts of a book may lie, other than in *out_dir*.
+
+    Also remembers *out_dir* for the next time. The user may pick another
+    folder in the middle of a book, for example because the drive is full.
+    """
+    from src.app_config import CONFIG_DIR
+
+    record = CONFIG_DIR / "output_folders.json"
+    try:
+        known = [str(p) for p in json.loads(record.read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError):
+        known = []
+    folders: dict[str, str] = {}
+    for folder in [str(out_dir), *known]:
+        folders.setdefault(os.path.normcase(folder), folder)
+    recent = list(folders.values())[:8]
+    if recent != known:
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            record.write_text(json.dumps(recent), encoding="utf-8")
+        except OSError:
+            pass
+    default = os.path.normcase(default_dir)
+    return [str(default_dir),
+            *(p for p in recent[1:] if os.path.normcase(p) != default)]
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +498,13 @@ class InprocessRequest:
     'per-chapter' — one MP3 per chapter; ``output_path`` is the
     directory that receives ``01_<chapter>.mp3``, ``02_...``, etc.
     """
+    pick_folder: bool = False
+    """Per chapter only: ``output_path`` is the planned MP3, and the folder is
+    chosen next to it (see open_chapters_dir)."""
+    fresh: bool = False
+    """Make everything again, also what an earlier, broken-off run finished."""
+    book: Optional[ParsedBook] = None
+    """The book of ``pdf_path`` when the caller has read it already."""
     rate: Optional[str] = None
     """Speed adjustment in edge-tts notation (e.g. '-25%', '+0%', '+25%',
     '+50%'). None means use the engine default."""
@@ -238,9 +515,19 @@ EventSink = Callable[[ProgressEvent], None]
 ``queue.Queue.put``; tests wire it to a list append."""
 
 
+def untitled_chapter(language: str) -> str:
+    """Name for the text before a book's first heading."""
+    return "Alku" if language == "fi" else "Beginning"
+
+
+class SynthesisCancelled(Exception):
+    """The user pressed Cancel. Raised between two chunks."""
+
+
 def run_inprocess_synthesis(
     request: InprocessRequest,
     on_event: EventSink,
+    is_cancelled: Callable[[], bool] = lambda: False,
 ) -> None:
     """Run a TTS synthesis job in-process, emitting ``ProgressEvent``s.
 
@@ -255,11 +542,35 @@ def run_inprocess_synthesis(
       - ``chunk`` — per-chunk progress (``total_done`` / ``total_chunks``)
       - ``done``  — final success with ``output_path`` on the event
       - ``error`` — any exception, with the message on ``raw_line``
+      - ``cancelled`` — *is_cancelled* returned true; asked at every chunk
 
     All exceptions are caught and converted to an error event — callers
     never see an unhandled throw, which matches the previous GUI
     behavior where the worker thread always posted an error event.
     """
+    def stop_if_cancelled() -> None:
+        if is_cancelled():
+            raise SynthesisCancelled
+
+    last_note = ""
+
+    def tell_note(total: int, msg: str) -> bool:
+        """Pass on a message that counts no chunks, such as a voice download.
+        It comes twice a second, so only when its text has changed."""
+        nonlocal last_note
+        if total or not msg:
+            return False
+        if msg != last_note:
+            last_note = msg
+            on_event(ProgressEvent(kind="log", raw_line=msg))
+        return True
+
+    from src.tts_engine import make_again
+
+    folder_lock = None
+    # Before the book is read: a change during the run makes it another book.
+    mark = _book_mark(request.pdf_path) if request.pdf_path else None
+    again = make_again.set(request.fresh)
     try:
         engine = get_engine(request.engine_id)
         if engine is None:
@@ -270,8 +581,14 @@ def run_inprocess_synthesis(
         if request.input_mode == "pdf":
             if request.pdf_path is None:
                 raise ValueError("pdf input_mode requires pdf_path.")
-            book = parse_book(request.pdf_path)
+            book = request.book or parse_book(
+                request.pdf_path,
+                ocr_language=tesseract_lang_for(request.language),
+            )
             text = book.full_text
+            if book.unread_pages:
+                on_event(ProgressEvent(
+                    kind="log", raw_line=unread_pages_note(book.unread_pages)))
         else:
             book = None
             text = request.input_text or ""
@@ -287,6 +604,7 @@ def run_inprocess_synthesis(
                     "No voice available for the selected language."
                 )
 
+        stop_if_cancelled()
         on_event(ProgressEvent(
             kind="log",
             raw_line=f"Synthesizing ({len(text)} chars)...",
@@ -295,28 +613,49 @@ def run_inprocess_synthesis(
         if request.output_mode == "per-chapter":
             # Per-chapter path: synthesize each chapter as its own MP3.
             # output_path is treated as a directory.
-            out_dir = (
-                Path(request.output_path)
-                if request.output_path
-                else default_output_dir() / "chapters"
-            )
-            out_dir.mkdir(parents=True, exist_ok=True)
-
             # Build chapter list: use the parsed book's chapters when
             # available; fall back to a single synthetic chapter so the
             # per-chapter path works for plain-text input_mode too.
             if book is not None and book.chapters:
-                chapters = [(ch.title or f"Chapter {ch.index + 1}", ch.content)
-                            for ch in book.chapters]
+                chapters = [(ch.title or untitled_chapter(request.language),
+                             ch.content) for ch in book.chapters]
             else:
                 chapters = [("Track 1", text)]
 
+            from src.tts_engine import NothingToSpeakError
+
+            digest = _chapters_digest(request, voice_id, chapters)
+            planned = request.output_path or str(default_output_dir() / "chapters")
+            if request.pick_folder:
+                out_dir, folder_lock = open_chapters_dir(planned, digest)
+                on_event(ProgressEvent(kind="log", raw_line=f"Output: {out_dir}"))
+            else:
+                out_dir = Path(planned)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            before = {} if request.fresh else _read_unfinished(out_dir)
+            made = [str(name) for name in before.get("made") or []]
+            older = [str(name) for name in before.get("older") or []]
+            source = (os.path.normcase(os.path.abspath(request.pdf_path))
+                      if request.pdf_path else "")
+            if before.get("digest") != digest:
+                # The same book in another voice, speed or text. Files of
+                # another book in this folder are none of our business.
+                same_book = source and before.get("book") == source
+                made, older = [], older + made if same_book else []
+            _write_unfinished(out_dir, digest, made, older, source)
+
             chapter_total = len(chapters)
+            # As many digits as the last number has, or players sort 100
+            # before 11.
+            width = max(2, len(str(chapter_total)))
+            # Windows stops at 259 characters: number, "_", title, ".mp3".
+            room = 259 - len(os.path.abspath(out_dir)) - 1 - width - 1 - 4
+            saved = 0
             for idx, (title, content) in enumerate(chapters):
                 safe_title = "".join(
                     c if c.isalnum() or c in " -_" else "_" for c in title
-                )
-                out_path = out_dir / f"{idx + 1:02d}_{safe_title}.mp3"
+                )[:max(8, min(80, room))].strip()
+                out_path = out_dir / f"{idx + 1:0{width}d}_{safe_title}.mp3"
 
                 on_event(ProgressEvent(
                     kind="chapter_start",
@@ -325,10 +664,24 @@ def run_inprocess_synthesis(
                     chapter_total=chapter_total,
                 ))
 
+                if out_path.name in made and out_path.is_file():
+                    saved += 1
+                    on_event(ProgressEvent(
+                        kind="chapter_done",
+                        output_path=str(out_path),
+                        raw_line=f"Chapter {idx + 1} was made earlier: {out_path}",
+                        chapter_idx=idx,
+                        chapter_total=chapter_total,
+                    ))
+                    continue
+
                 def progress_cb(
                     current: int, total: int, msg: str = "",
                     _idx: int = idx, _chapter_total: int = chapter_total,
                 ) -> None:
+                    stop_if_cancelled()
+                    if tell_note(total, msg):
+                        return
                     on_event(ProgressEvent(
                         kind="chunk",
                         total_done=current,
@@ -338,16 +691,32 @@ def run_inprocess_synthesis(
                         chapter_total=_chapter_total,
                     ))
 
-                engine.synthesize(
-                    text=content,
-                    output_path=str(out_path),
-                    voice_id=voice_id,
-                    language=request.language,
-                    progress_cb=progress_cb,
-                    reference_audio=request.reference_audio,
-                    voice_description=request.voice_description,
-                    rate=request.rate,
-                )
+                # A chapter that is only "* * *" or an ISBN has nothing to
+                # read. It must not end the book for the chapters after it.
+                try:
+                    if not any(c.isalnum() for c in content):
+                        raise NothingToSpeakError(content)
+                    engine.synthesize(
+                        text=content,
+                        output_path=str(out_path),
+                        voice_id=voice_id,
+                        language=request.language,
+                        progress_cb=progress_cb,
+                        reference_audio=request.reference_audio,
+                        voice_description=request.voice_description,
+                        rate=request.rate,
+                    )
+                except NothingToSpeakError:
+                    on_event(ProgressEvent(
+                        kind="log",
+                        raw_line=f"Skipped chapter {idx + 1}: nothing to read "
+                                 f"aloud in it ({title})",
+                    ))
+                    continue
+                saved += 1
+                made.append(out_path.name)
+                _remove_other_takes(out_dir, out_path.name, older)
+                _write_unfinished(out_dir, digest, made, older, source)
 
                 on_event(ProgressEvent(
                     kind="chapter_done",
@@ -357,10 +726,21 @@ def run_inprocess_synthesis(
                     chapter_total=chapter_total,
                 ))
 
+            if source and made:
+                try:
+                    (out_dir / FINISHED_FILE).write_text(
+                        json.dumps({"book": source, "files": made,
+                                    "mark": mark}),
+                        encoding="utf-8")
+                except OSError:
+                    pass
+            discard(out_dir / UNFINISHED_FILE)
+            if not saved:
+                raise ValueError("No text to synthesize.")
             on_event(ProgressEvent(
                 kind="done",
                 output_path=str(out_dir),
-                raw_line=f"Saved: {out_dir} ({chapter_total} chapters)",
+                raw_line=f"Saved: {out_dir} ({saved} chapters)",
             ))
 
         else:
@@ -373,6 +753,9 @@ def run_inprocess_synthesis(
             out.parent.mkdir(parents=True, exist_ok=True)
 
             def progress_cb(current: int, total: int, msg: str = "") -> None:  # type: ignore[misc]
+                stop_if_cancelled()
+                if tell_note(total, msg):
+                    return
                 on_event(ProgressEvent(
                     kind="chunk",
                     total_done=current,
@@ -397,8 +780,50 @@ def run_inprocess_synthesis(
                 raw_line=f"Saved: {out}",
             ))
 
+    except SynthesisCancelled:
+        on_event(ProgressEvent(kind="cancelled", raw_line="Cancelled."))
     except Exception as exc:
         on_event(ProgressEvent(kind="error", raw_line=str(exc)))
+    finally:
+        make_again.reset(again)
+        if folder_lock is not None:
+            folder_lock.release()
+
+
+def _remove_other_takes(folder: Path, name: str, older: list[str]) -> None:
+    """Delete the older file of the chapter just saved as *name*.
+
+    *older* is what unfinished runs with other settings made. Any other file
+    is the user's own, whatever it is called.
+    """
+    number = name.split("_")[0]
+    for old in older:
+        # "01_ALKU.mp3" and "01_Alku.mp3" are one file on Windows and macOS.
+        if (old.startswith(f"{number}_") and Path(old).name == old
+                and os.path.normcase(old) != os.path.normcase(name)
+                and not _same_file(folder / old, folder / name)):
+            discard(folder / old)
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _chapters_digest(
+    request: InprocessRequest, voice_id: str, chapters: list[tuple[str, str]],
+) -> str:
+    """What makes two runs the same audiobook. The version belongs to it: an
+    update can read the same text in another way."""
+    from src.auto_updater import APP_VERSION
+    from src.job_state import file_sha256
+
+    return hashlib.sha256(json.dumps([
+        APP_VERSION, request.engine_id, voice_id, request.language, request.rate,
+        file_sha256(request.reference_audio), request.voice_description, chapters,
+    ]).encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +851,7 @@ class ChatterboxRequest:
     chunk_chars: int = 300  # only passed to CLI when != default
     language: str = "fi"
     voice_pack_path: Optional[str] = None  # pack root dir for --voice-pack
+    fresh: bool = False  # make every chunk again (--no-resume)
 
 
 class ChatterboxBuildError(Exception):
@@ -437,7 +863,9 @@ class ChatterboxBuildError(Exception):
       - ``no_pdf``: input_mode=="pdf" but pdf_path is missing
       - ``no_text``: input_mode=="text" but the text is empty/blank
       - ``chatterbox_venv_missing``: chatterbox venv or runner script not found
-      - ``docx_parse_failed``: a .docx input could not be parsed to text
+      - ``docx_parse_failed`` / ``epub_parse_failed``: the input could not be
+        parsed to text
+      - ``ocr_failed``: OCR found no text in a scanned PDF
     """
 
     def __init__(self, kind: str) -> None:
@@ -465,6 +893,9 @@ class ChatterboxPlan:
     out_dir: Path
     input_label: str
     cleanup_files: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # log lines for the user
+    # A sample's whole work folder. Clear the list to keep it.
+    cleanup_dirs: list[str] = field(default_factory=list)
 
     def cleanup(self) -> None:
         """Delete every path in :attr:`cleanup_files`, swallowing errors.
@@ -478,6 +909,8 @@ class ChatterboxPlan:
         """
         while self.cleanup_files:
             _remove_temp_file(self.cleanup_files.pop())
+        while self.cleanup_dirs:
+            shutil.rmtree(self.cleanup_dirs.pop(), ignore_errors=True)
 
 
 _RUN_TEXT_ROOT = "audiobookmaker-text"
@@ -494,7 +927,7 @@ def _write_run_text(name: str, text: str) -> str:
     root = Path(tempfile.gettempdir()) / _RUN_TEXT_ROOT
     root.mkdir(parents=True, exist_ok=True)
     path = Path(tempfile.mkdtemp(prefix="run_", dir=root)) / name
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     return str(path)
 
 
@@ -539,6 +972,20 @@ def stable_text_name(source_path: str, text: str) -> str:
     return f"{stem}_{digest}.txt"
 
 
+def needs_ocr(path: Optional[str]) -> bool:
+    """True for a PDF with scanned pages that this app is able to read.
+
+    :func:`build_chatterbox_runner` then runs OCR, which can take minutes, so
+    a GUI must call it on a worker thread.
+    """
+    return bool(
+        path
+        and Path(path).suffix.lower() == ".pdf"
+        and is_ocr_available()
+        and scanned_pages(path)
+    )
+
+
 def build_chatterbox_runner(
     request: ChatterboxRequest,
     runner_script: Path,
@@ -552,16 +999,15 @@ def build_chatterbox_runner(
 
     Ordering of the input branches matches the pre-extraction GUI code:
     a ``text_override`` always wins (sample flow), otherwise ``input_mode``
-    decides which CLI flag the runner gets (``--pdf`` / ``--epub`` /
-    ``--text-file``). A ``.docx`` is parsed here and handed over as
-    ``--text-file`` rather than via a ``--docx`` flag — a separately-updated
-    runner can lag the GUI and reject newer flags, but every runner version
-    understands ``--text-file``.
+    decides which CLI flag the runner gets (``--pdf`` / ``--text-file``). A
+    ``.docx`` or ``.epub`` is parsed here and handed over as ``--text-file``:
+    a separately-updated runner can lag the GUI and reject newer flags, and
+    its Python lacks the EPUB libraries, but every runner version understands
+    ``--text-file``.
     """
     pdf_path: Optional[str] = None
     text_path: Optional[str] = None
-    epub_path: Optional[str] = None
-    docx_source: Optional[str] = None  # original .docx path, for the log label
+    parsed_source: Optional[str] = None  # the user's file, for the log label
 
     # Every tempfile we materialise below gets tracked here so the
     # except-branch can remove them if a later validation step (e.g.
@@ -571,6 +1017,8 @@ def build_chatterbox_runner(
     # is the caller's responsibility to clean up via
     # :meth:`ChatterboxPlan.cleanup`.
     tmp_files: list[str] = []
+    tmp_dirs: list[str] = []
+    notes: list[str] = []
 
     try:
         if request.text_override is not None:
@@ -592,10 +1040,8 @@ def build_chatterbox_runner(
             if not request.pdf_path:
                 raise ChatterboxBuildError("no_pdf")
             ext = Path(request.pdf_path).suffix.lower()
-            if ext == ".epub":
-                epub_path = request.pdf_path
-            elif ext == ".docx":
-                # Parse the .docx HERE and feed the runner plain text via
+            if ext in (".docx", ".epub"):
+                # Parse the file HERE and feed the runner plain text via
                 # --text-file, instead of a --docx flag the runner may not
                 # understand. The Chatterbox runner ships as a separately
                 # updated data file next to the app, so an installed runner
@@ -603,22 +1049,47 @@ def build_chatterbox_runner(
                 # (field-observed on 3.20.0: "unrecognized arguments:
                 # --docx"). --text-file is understood by every runner
                 # version, and the GUI always carries the current parser.
+                # An .epub goes the same way because the engine's own Python
+                # has no EPUB library: every --epub run failed at once.
                 # Chatterbox renders a single MP3 regardless of chapter
                 # structure, so flattening to text costs nothing on this
                 # path — the in-process engines still get full chapters via
                 # parse_book.
                 try:
-                    book = parse_docx(request.pdf_path)
+                    book = parse_book(request.pdf_path)
                 except Exception as exc:
-                    raise ChatterboxBuildError("docx_parse_failed") from exc
+                    raise ChatterboxBuildError(f"{ext[1:]}_parse_failed") from exc
                 text_path = _write_run_text(
                     stable_text_name(request.pdf_path, book.full_text),
                     book.full_text,
                 )
                 tmp_files.append(text_path)
-                docx_source = request.pdf_path
+                parsed_source = request.pdf_path
             elif ext == ".txt":
                 text_path = request.pdf_path
+                if not _is_plain_utf8(text_path):
+                    # An installed runner may only know UTF-8 without a BOM.
+                    text = read_text_file(text_path)
+                    text_path = _write_run_text(
+                        stable_text_name(request.pdf_path, text), text)
+                    tmp_files.append(text_path)
+                    parsed_source = request.pdf_path
+            elif needs_ocr(request.pdf_path):
+                # The engine's own Python has no OCR. Read the scans here.
+                try:
+                    book = parse_book(
+                        request.pdf_path,
+                        ocr_language=tesseract_lang_for(request.language))
+                except Exception as exc:
+                    raise ChatterboxBuildError("ocr_failed") from exc
+                if book.unread_pages:
+                    notes.append(unread_pages_note(book.unread_pages))
+                text_path = _write_run_text(
+                    stable_text_name(request.pdf_path, book.full_text),
+                    book.full_text,
+                )
+                tmp_files.append(text_path)
+                parsed_source = request.pdf_path
             else:
                 pdf_path = request.pdf_path
         else:
@@ -642,12 +1113,29 @@ def build_chatterbox_runner(
         if python_exe is None or not runner_script.exists():
             raise ChatterboxBuildError("chatterbox_venv_missing")
 
-        if request.output_path_hint:
+        if request.text_override is not None:
+            # The caller copies the finished sample out of here. In the output
+            # folder, every sample left a work folder behind.
+            tmp_dirs.append(tempfile.mkdtemp(prefix="abm_sample_"))
+            out_dir = Path(tmp_dirs[0])
+        elif request.output_path_hint:
             out_dir = Path(request.output_path_hint).parent
         else:
             out_dir = default_out_dir
         out_dir = out_dir.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        earlier_dirs = [str(default_out_dir)]
+        if request.text_override is None:
+            earlier_dirs = _earlier_output_dirs(out_dir, default_out_dir)
+            if request.pdf_path and (pdf_path or text_path):
+                name = Path(request.pdf_path).stem
+                work = Path(pdf_path or text_path).stem.rstrip(" .") or "book"
+                kept = keep_undelivered(out_dir / work, name)
+                if kept is not None:
+                    notes.append(f"An earlier audiobook of this file was never "
+                                 f"copied out of its work folder. It is now "
+                                 f"{kept}")
 
         extra_args: list[str] = []
         if request.reference_audio:
@@ -658,16 +1146,21 @@ def build_chatterbox_runner(
             extra_args.extend(["--chunk-chars", str(request.chunk_chars)])
         if request.voice_pack_path:
             extra_args.extend(["--voice-pack", request.voice_pack_path])
+        if request.fresh:
+            extra_args.append("--no-resume")  # known to every runner version
 
         runner = ChatterboxRunner(
             python_exe=str(python_exe),
             script_path=str(runner_script),
             pdf_path=pdf_path,
             text_path=text_path,
-            epub_path=epub_path,
             out_dir=str(out_dir),
             extra_args=extra_args,
             language=request.language,
+            # The runner looks in these for parts that are finished already.
+            # Versions up to 3.24 put every book in the default folder,
+            # whatever Save to said.
+            extra_env={"ABM_EARLIER_OUTPUT_DIR": "|".join(earlier_dirs)},
         )
     except BaseException:
         # Any failure along the build path (ChatterboxBuildError, OSError
@@ -675,12 +1168,16 @@ def build_chatterbox_runner(
         # receives a ChatterboxPlan so no one else will clean them up.
         for path in tmp_files:
             _remove_temp_file(path)
+        for folder in tmp_dirs:
+            shutil.rmtree(folder, ignore_errors=True)
         raise
 
-    input_label = pdf_path or epub_path or docx_source or text_path or "text"
+    input_label = pdf_path or parsed_source or text_path or "text"
     return ChatterboxPlan(
         runner=runner,
         out_dir=out_dir,
         input_label=input_label,
         cleanup_files=list(tmp_files),
+        notes=notes,
+        cleanup_dirs=tmp_dirs,
     )

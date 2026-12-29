@@ -14,11 +14,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from src.process_lock import installer_is_running
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +86,7 @@ class UpdateInfo:
     release_notes: str
     asset_size_bytes: int
     sha256: str  # expected SHA-256 hex digest ("" if not provided in release notes)
+    error: str = ""  # why the check failed; "" when GitHub gave a usable answer
 
 
 # ---------------------------------------------------------------------------
@@ -90,9 +94,14 @@ class UpdateInfo:
 # ---------------------------------------------------------------------------
 
 
+def _version_key(version_str: str) -> tuple[tuple[int, ...], bool]:
+    """Sorts 4.0.0-rc1 after 3.9.9 and before the final 4.0.0."""
+    return _parse_version(version_str), "-" not in version_str
+
+
 def _parse_version(version_str: str) -> tuple[int, ...]:
-    """Parse a version string like '2.1.0' into a comparable tuple."""
-    cleaned = version_str.lstrip("vV").strip()
+    """Parse '2.1.0' (or 'v2.1.0-rc1') into a comparable tuple."""
+    cleaned = version_str.strip().lstrip("vV").split("-")[0]
     parts: list[int] = []
     for part in cleaned.split("."):
         try:
@@ -168,60 +177,11 @@ def _fetch_sidecar_sha256(
     return match.group(1).lower()
 
 
-# Characters that would break the Windows relaunch batch script if present
-# in a substituted path. `"` ends a quoted string, `%` starts a variable
-# expansion, `^` is the cmd.exe escape character, `&` chains commands, and
-# CR/LF terminate a line. Today all substituted paths come from
-# Path.home() / tempfile.gettempdir() / sys.executable so this is a defense
-# in depth — but we want to fail loud if that assumption ever slips.
-_BAT_UNSAFE_CHARS = ('"', '%', '^', '&', '\r', '\n')
+def _no_update(current_version: str, error: str = "") -> UpdateInfo:
+    """Return an UpdateInfo indicating no update is available.
 
-# Characters that would break the PowerShell splash script if present in a
-# substituted path. `"` closes a double-quoted string (letting a path
-# smuggle in PowerShell code), `` ` `` is the PowerShell escape character,
-# `$` starts variable interpolation, and CR/LF terminate statements. Same
-# defense-in-depth model as _BAT_UNSAFE_CHARS above.
-_PS_UNSAFE_CHARS = ('"', '`', '$', '\r', '\n')
-
-
-def _assert_bat_safe_path(path: Path, label: str) -> None:
-    """Raise ValueError if *path* contains characters that break a .bat script.
-
-    The relaunch batch script built in :func:`apply_update` substitutes
-    several paths via f-strings into ``set "VAR=..."`` lines and quoted
-    command invocations. If any substituted path contains a batch
-    metacharacter the script is malformed and the silent update flow
-    silently corrupts (or worse, executes the wrong command). Paths we
-    control today are safe, but this assertion makes the invariant loud.
+    *error* is set when that is only because the check failed.
     """
-    s = str(path)
-    for ch in _BAT_UNSAFE_CHARS:
-        if ch in s:
-            raise ValueError(
-                f"{label} contains batch-unsafe character {ch!r}: {s!r}. "
-                "Refusing to build relaunch .bat — would be malformed."
-            )
-
-
-def _assert_ps_safe_path(path: Path, label: str) -> None:
-    """Raise ValueError if *path* contains characters that break a PowerShell script.
-
-    The splash script built in :func:`apply_update` interpolates the icon
-    path into a ``[System.Drawing.Image]::FromFile("...")`` call. An
-    unescaped ``"`` or ``$`` would turn that literal into a code-execution
-    sink. Same fail-loud posture as :func:`_assert_bat_safe_path`.
-    """
-    s = str(path)
-    for ch in _PS_UNSAFE_CHARS:
-        if ch in s:
-            raise ValueError(
-                f"{label} contains PowerShell-unsafe character {ch!r}: {s!r}. "
-                "Refusing to build splash .ps1 — would be malformed."
-            )
-
-
-def _no_update(current_version: str) -> UpdateInfo:
-    """Return an UpdateInfo indicating no update is available."""
     return UpdateInfo(
         available=False,
         current_version=current_version,
@@ -230,6 +190,7 @@ def _no_update(current_version: str) -> UpdateInfo:
         release_notes="",
         asset_size_bytes=0,
         sha256="",
+        error=error,
     )
 
 
@@ -414,7 +375,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
     """Check GitHub Releases API for a newer version.
 
     Returns UpdateInfo with ``available=False`` when the app is up to date
-    or when any error occurs.  Never raises.
+    or when any error occurs; ``error`` tells the two apart.  Never raises.
     """
     try:
         req = Request(GITHUB_API_URL)
@@ -433,7 +394,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
                 "GitHub release response was not a JSON object (got %s)",
                 type(release_data).__name__,
             )
-            return _no_update(current_version)
+            return _no_update(current_version, "unexpected answer from GitHub")
 
         # `or ""` (not `.get(k, "")`): a present-but-null field returns None
         # from .get, and None.lstrip(...) would raise.
@@ -441,7 +402,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
         latest_version = tag.lstrip("vV").strip()
         if not latest_version:
             logger.warning("GitHub release has no tag_name")
-            return _no_update(current_version)
+            return _no_update(current_version, "unexpected answer from GitHub")
 
         # Never offer a prerelease as a stable update. ``_parse_version``
         # drops the ``-beta`` / ``-rc1`` suffix, so a prerelease with a higher
@@ -452,7 +413,7 @@ def check_for_update(current_version: str) -> UpdateInfo:
             logger.debug("Skipping prerelease %r", latest_version)
             return _no_update(current_version)
 
-        if _parse_version(latest_version) <= _parse_version(current_version):
+        if _version_key(latest_version) <= _version_key(current_version):
             return _no_update(current_version)
 
         asset = _find_exe_asset(release_data.get("assets", []))
@@ -500,17 +461,17 @@ def check_for_update(current_version: str) -> UpdateInfo:
         # / 404 / 5xx is logged with its status code instead of vanishing into
         # the generic branch. Still degrades to "no update" (never raises).
         logger.warning("Update check HTTP %s: %s", exc.code, exc)
-        return _no_update(current_version)
+        return _no_update(current_version, f"HTTP {exc.code}: {exc.reason}")
     except (URLError, OSError, json.JSONDecodeError, KeyError) as exc:
         logger.debug("Update check failed: %s", exc)
-        return _no_update(current_version)
+        return _no_update(current_version, str(exc) or type(exc).__name__)
     except Exception as exc:  # noqa: BLE001
         # Defensive net: check_for_update documents "never raises", and a
         # broken update check must never crash the app or its background
         # thread. Anything unforeseen (a surprise response shape, an
         # attribute/type error) degrades to "no update" with a loud log.
         logger.warning("Update check hit an unexpected error: %s", exc, exc_info=True)
-        return _no_update(current_version)
+        return _no_update(current_version, str(exc) or type(exc).__name__)
 
 
 def download_update(
@@ -535,7 +496,7 @@ def download_update(
         raise RuntimeError(
             "No SHA-256 hash published for this release. "
             "Auto-update is blocked for security reasons. "
-            "Use the 'Lataa selaimella' / 'Download in browser' button "
+            "Use the 'Avaa GitHubissa' / 'View on GitHub' button "
             "to install the new version manually."
         )
 
@@ -635,6 +596,12 @@ def download_update(
         ) from exc
     if file_hash != update.sha256:
         dest_tmp.unlink(missing_ok=True)
+        if done < total:
+            # A dropped connection ends the read loop without an error.
+            raise RuntimeError(
+                f"The download stopped early ({done / 1e6:.0f} of "
+                f"{total / 1e6:.0f} MB). Check the connection and try again."
+            )
         raise IntegrityError(
             f"Integrity check failed: expected SHA-256 {update.sha256[:16]}…, "
             f"got {file_hash[:16]}…. Download may be corrupted."
@@ -688,7 +655,6 @@ def prune_old_installers(keep: Path | None = None) -> int:
 
 def _write_pending_marker(expected_version: str, installer_path: Path) -> None:
     """Record that an update is in flight so the next launch can verify it."""
-    import time
     # A new update attempt starts now — drop any exit-code result left over
     # from a previous attempt so verify_pending_update can't misread it as
     # this attempt's outcome.
@@ -704,19 +670,54 @@ def _write_pending_marker(expected_version: str, installer_path: Path) -> None:
         logger.debug("Could not write pending marker: %s", exc)
 
 
+def _read_json_dict(path: Path) -> dict | None:
+    """Read one of the updater's small state files; None if it is unusable.
+
+    These are read on every launch, so a file cut short by a power loss must
+    never stop the app from starting. ValueError covers both bad JSON and
+    bytes that are not UTF-8.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def read_update_result() -> dict | None:
     """Return the silent installer's result dict, or None if absent/unreadable.
 
-    Written by the relaunch .bat in :func:`apply_update` as
-    ``{"exit_code": <int>}``. A missing or malformed file degrades to None so
+    Written by the relaunch .bat in :func:`apply_update`: ``{"running": true}``
+    first, then ``{"exit_code": <int>}`` in its place. A missing or malformed file degrades to None so
     callers fall back to the version-only check (the pre-result behaviour).
     """
-    if not UPDATE_RESULT.exists():
-        return None
+    return _read_json_dict(UPDATE_RESULT)
+
+
+_INSTALLER_START_LIMIT_S = 120
+
+
+def update_is_being_installed() -> bool:
+    """True while an update started from the app is replacing its files."""
+    running = "running" in (read_update_result() or {})
+    if installer_is_running():
+        # Up to 3.24.4 the update script records nothing before the end. The
+        # new .exe is in place first and the build stamp last, so a marker and
+        # another version on the stamp mean that the files between them are
+        # still being copied.
+        return running or (
+            getattr(sys, "frozen", False)
+            and read_pending_marker() is not None
+            and installed_build_version() != APP_VERSION)
+    if not running:
+        return False
+    # The script waits some seconds before it starts the installer, which
+    # then has to unpack itself. The limit is for a script that was cut off.
     try:
-        return json.loads(UPDATE_RESULT.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+        age = time.time() - UPDATE_RESULT.stat().st_mtime
+    except OSError:
+        return False
+    return 0 <= age < _INSTALLER_START_LIMIT_S
 
 
 def clear_update_result() -> None:
@@ -734,22 +735,14 @@ def read_pending_marker() -> dict | None:
         # was written by a previous version of the app, honor it once so the
         # user still gets the self-heal flow, then remove it.
         if _LEGACY_PENDING_MARKER.exists():
-            try:
-                data = json.loads(
-                    _LEGACY_PENDING_MARKER.read_text(encoding="utf-8")
-                )
-            except (OSError, json.JSONDecodeError):
-                data = None
+            data = _read_json_dict(_LEGACY_PENDING_MARKER)
             try:
                 _LEGACY_PENDING_MARKER.unlink(missing_ok=True)
             except OSError:
                 pass
             return data
         return None
-    try:
-        return json.loads(PENDING_MARKER.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _read_json_dict(PENDING_MARKER)
 
 
 def clear_pending_marker() -> None:
@@ -785,7 +778,7 @@ def is_post_update_launch(current_version: str) -> bool:
     expected = marker.get("expected_version", "")
     if not expected:
         return False
-    return _parse_version(current_version) >= _parse_version(expected)
+    return _version_key(current_version) >= _version_key(expected)
 
 
 def verify_pending_update(current_version: str) -> dict | None:
@@ -804,12 +797,17 @@ def verify_pending_update(current_version: str) -> dict | None:
     # the .exe was swapped (version advanced): Inno can replace the binary and
     # still abort on a locked _internal file, leaving a half-updated build.
     # Keep the marker so the GUI offers the visible-installer fallback.
+    # A result that still says "running" (no exit code) was cut off: main()
+    # lets nobody get here while the installer is at work.
     result = read_update_result()
-    installer_failed = bool(result) and result.get("exit_code", 0) != 0
+    installer_failed = bool(result) and result.get("exit_code") != 0
 
     expected = marker.get("expected_version", "")
-    version_ok = bool(expected) and _parse_version(current_version) >= _parse_version(expected)
-    if version_ok and not installer_failed:
+    version_ok = bool(expected) and _version_key(current_version) >= _version_key(expected)
+    # The installer writes the build stamp last, so an equal one proves a
+    # complete install, also one made by hand after the update had failed.
+    complete = installed_build_version() == current_version
+    if version_ok and (complete or not installer_failed):
         # Update succeeded.
         clear_pending_marker()
         return None
@@ -823,7 +821,6 @@ def verify_pending_update(current_version: str) -> dict | None:
 
     # Ignore stale markers older than 24h — something went very wrong
     # and the user has since done something else.
-    import time
     started = marker.get("started_at", 0)
     if started and (time.time() - started) > 24 * 3600:
         clear_pending_marker()
@@ -900,21 +897,14 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     # (CREATE_NO_WINDOW).  "waitfor /t 3 <signal>" waits up to 3 seconds
     # for a signal that never arrives, providing a reliable sleep.
     # Splash script: borderless WinForms window with the goat icon centered
-    # on screen, auto-closes after 25 s (safety cap — usually the installer
-    # + new-app launch is done in 10-15 s and the relaunched app's own
-    # PyInstaller splash takes over seamlessly).
+    # on screen. It stays until the script has recorded the installer's exit
+    # code, because an empty screen makes people open the app by hand while
+    # its files are being replaced. Ten minutes is only a safety cap.
     splash_ps1 = Path(tempfile.gettempdir()) / "audiobookmaker_splash.ps1"
     icon_png = Path(current_install_dir) / "_internal" / "assets" / "icon.png"
     if not icon_png.is_file():
         # Fallback: try alongside the exe (legacy onefile layouts).
         icon_png = Path(current_install_dir) / "assets" / "icon.png"
-
-    # Guard the PowerShell interpolation below — a `"`, `` ` ``, or `$` in
-    # the icon path would let the path smuggle PowerShell code into the
-    # splash script. Today icon_png is always under sys.executable's parent
-    # (so this can't happen) but we fail loud the moment that assumption
-    # slips.
-    _assert_ps_safe_path(icon_png, "icon_png")
 
     splash_ps1.write_text(
         'Add-Type -AssemblyName System.Windows.Forms, System.Drawing\n'
@@ -928,7 +918,13 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '$form.TopMost = $true\n'
         '$form.ControlBox = $false\n'
         'try {\n'
-        f'  $img = [System.Drawing.Image]::FromFile("{icon_png}")\n'
+        # From the environment, so no folder name can be read as code.
+        # Never Image.FromFile: it keeps the file open, and the installer has
+        # to replace that very file. The silent install then aborted halfway
+        # (exit code 5) and left a mix of old and new files.
+        '  $bytes = [System.IO.File]::ReadAllBytes($env:ABM_ICON)\n'
+        '  $stream = New-Object System.IO.MemoryStream(,$bytes)\n'
+        '  $img = [System.Drawing.Image]::FromStream($stream)\n'
         '  $pic = New-Object System.Windows.Forms.PictureBox\n'
         '  $pic.Image = $img\n'
         '  $pic.SizeMode = "Zoom"\n'
@@ -936,23 +932,16 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '  $form.Controls.Add($pic)\n'
         '} catch {}\n'
         '$timer = New-Object System.Windows.Forms.Timer\n'
-        '$timer.Interval = 25000\n'
-        '$timer.Add_Tick({ $form.Close() })\n'
+        '$timer.Interval = 500\n'
+        '$giveUp = (Get-Date).AddMinutes(10)\n'
+        '$timer.Add_Tick({\n'
+        '  $state = Get-Content -Raw -LiteralPath $env:ABM_RESULT -ErrorAction SilentlyContinue\n'
+        '  if (($state -notmatch "running") -or ((Get-Date) -gt $giveUp)) { $form.Close() }\n'
+        '})\n'
         '$timer.Start()\n'
         '$form.ShowDialog() | Out-Null\n',
-        # With a BOM: Windows PowerShell 5.1 reads a BOM-less script in the
-        # ANSI codepage and would garble a non-ASCII icon path.
-        encoding="utf-8-sig",
+        encoding="ascii",
     )
-
-    # Guard the f-string substitutions below — any batch metacharacter in
-    # one of these paths would silently corrupt the relaunch script.
-    _assert_bat_safe_path(installer_path, "installer_path")
-    _assert_bat_safe_path(Path(app_exe), "app_exe")
-    _assert_bat_safe_path(Path(current_install_dir), "current_install_dir")
-    _assert_bat_safe_path(log_file, "log_file")
-    _assert_bat_safe_path(splash_ps1, "splash_ps1")
-    _assert_bat_safe_path(UPDATE_RESULT, "update_result")
 
     # Ensure the per-user dir exists so the result-file redirect below can't
     # silently fail (it normally exists from _write_pending_marker, but be
@@ -972,6 +961,7 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     # %TEMP% and in UPDATE_RESULT.
     script_env = {
         **os.environ,
+        "ABM_SCRIPT": str(relaunch_bat),
         "ABM_INSTALLER": str(installer_path),
         "ABM_APPEXE": app_exe,
         "ABM_APPDIR": current_install_dir,
@@ -979,6 +969,7 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         "ABM_SPLASH": str(splash_ps1),
         "ABM_RESULT": str(UPDATE_RESULT),
         "ABM_APPEXE_NAME": app_exe_name,
+        "ABM_ICON": str(icon_png),
     }
 
     lines = [
@@ -991,8 +982,11 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         'set "RESULT=%ABM_RESULT%"',
         "",
         'echo [%date% %time%] Update script started >> "%LOG%"',
-        # Bring up the splash immediately (fire-and-forget — has its own
-        # 25 s self-destruct timer so it can never zombie-persist).
+        # Until the exit code replaces it, this says the install is not done:
+        # for the splash, for an app opened meanwhile, and for the next launch
+        # if the power goes out here.
+        '>"%RESULT%" echo {"running": true}',
+        # Bring up the splash immediately (fire-and-forget: it closes itself).
         'start "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%SPLASH%"',
         "waitfor /t 3 AudiobookMakerDummy 2>NUL",
         # Close any app instance still holding the install files open before we
@@ -1017,7 +1011,9 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '>"%RESULT%" echo {"exit_code": %EXITCODE%}',
         'if not exist "%APPEXE%" echo [%date% %time%] ERROR: app exe missing after install >> "%LOG%"',
         'echo [%date% %time%] Launching app... >> "%LOG%"',
-        'start "" "%APPEXE%"',
+        # --installed: open also when the exit code could not be written above
+        # and the file still says that the update is running.
+        'start "" "%APPEXE%" --installed',
         'echo [%date% %time%] Done. >> "%LOG%"',
         'del "%~f0"',
     ]
@@ -1027,11 +1023,15 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
     # If Popen raises (e.g. cmd.exe missing, OSError, permission denied),
     # the splash .ps1 and relaunch .bat we just wrote would leak into
     # %TEMP% forever. Clean both up before re-raising — on success they
-    # self-delete via `del "%~f0"` in the .bat and the 25 s timer in the
-    # .ps1.
+    # the .bat deletes itself via `del "%~f0"`.
+    #
+    # The script's own path goes through the environment too, inside the
+    # quotes that /s takes literally. As a plain argument it was cut at "(" or
+    # "&" in an account name such as "John (Work)": the app closed and the
+    # update never ran.
     try:
         subprocess.Popen(
-            ["cmd.exe", "/c", str(relaunch_bat)],
+            'cmd.exe /d /s /c ""%ABM_SCRIPT%""',
             creationflags=subprocess.CREATE_NO_WINDOW,
             env=script_env,
         )

@@ -21,7 +21,9 @@ on the CPU when torch is installed.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -242,6 +244,59 @@ def test_silence_is_recorded_before_it_is_cached(runner, monkeypatch):
 
     silence = ("save", gca.SKIPPED_CHUNK_SILENCE_MS)  # 1 frame per ms at sr=1000
     assert order.index("record") < order.index(silence)
+
+
+def test_an_unwritable_progress_file_does_not_end_the_run(runner, monkeypatch, capsys):
+    # .progress.json is a summary nothing resumes from; hours of synthesis
+    # must not stop because an antivirus holds it for a moment.
+    real_replace = Path.replace
+
+    def replace(self, target):
+        if Path(target).name == ".progress.json":
+            raise PermissionError("in use")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+
+    assert runner(_Engine()) == 0
+
+    out = capsys.readouterr().out
+    assert "[warn] could not write .progress.json: in use" in out
+    assert "[done] 4/4 chunks" in out
+
+
+def test_a_chunk_save_that_dies_midway_keeps_the_old_chunk(tmp_path, monkeypatch):
+    def save(path, wav, sr):
+        Path(path).write_bytes(wav[:2])
+        if wav == b"dies":
+            raise OSError("disk full")
+
+    monkeypatch.setitem(sys.modules, "torchaudio", SimpleNamespace(save=save))
+    chunk = gca._chunk_cache_path(tmp_path, "abc")
+    gca._save_chunk_wav(chunk, b"ok", 1000)
+    with pytest.raises(OSError):
+        gca._save_chunk_wav(chunk, b"dies", 1000)
+    assert chunk.read_bytes() == b"ok"
+    # The half-written file is not a chunk, and the next sweep removes it.
+    assert len(list(tmp_path.glob("chunk_*.wav"))) == 2
+
+
+def test_a_chunk_file_held_by_a_scanner_is_retried(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torchaudio", SimpleNamespace(
+        save=lambda path, wav, sr: Path(path).write_bytes(wav)))
+    monkeypatch.setattr(gca.time, "sleep", lambda s: None)
+    real, calls = gca.os.replace, []
+
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) < 3:
+            raise PermissionError("in use")
+        real(src, dst)
+
+    monkeypatch.setattr(gca.os, "replace", replace)
+    chunk = gca._chunk_cache_path(tmp_path, "abc")
+    gca._save_chunk_wav(chunk, b"ok", 1000)
+    assert chunk.read_bytes() == b"ok" and len(calls) == 3
 
 
 def test_silence_that_cannot_be_deleted_stays_recorded(tmp_path, monkeypatch):

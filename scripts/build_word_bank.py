@@ -301,18 +301,6 @@ def normalize_transcript(text: str) -> list[str]:
     return [t.strip("'") for t in text.split() if t.strip("'")]
 
 
-def _edit_distance(a: str, b: str) -> int:
-    if a == b:
-        return 0
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
-        prev = cur
-    return prev[-1]
-
-
 def transcript_matches(expected: str, transcript: str) -> bool:
     """Did the model say the word we asked for, and nothing else?
 
@@ -333,13 +321,9 @@ def transcript_matches(expected: str, transcript: str) -> bool:
         return True
     if got in _DIGIT_WORDS and exp in _DIGIT_WORDS[got]:
         return True
-    # One character of slack, so a clipped "yks" still counts as "yksi".
-    # The first character has to match: without that guard "olla" (a real
-    # Finnish word) is one edit from "nolla" and would be accepted as it.
-    if (len(exp) >= 4 and got[:1] == exp[:1]
-            and _edit_distance(got, exp) <= 1):
-        return True
-    return False
+    # A clipped "yks" still counts as "yksi". Only the last letter may be
+    # missing: any other difference is a different word ("work" for "word").
+    return len(exp) >= 4 and got == exp[:-1]
 
 
 # --------------------------------------------------------------------------
@@ -757,21 +741,30 @@ def choose_take(takes: list[dict], target: Path, word: str, language: str,
     In-band takes first, shortest first inside that group: a clean short take
     is a better sample than a clean long one, less to trim and a tighter
     trigger.
+
+    *target* is written only when a take is accepted, so an earlier verified
+    clip survives a worse new roll.
     """
+    tried = target.with_name(f"{target.stem}.new.wav")
     ordered = sorted(takes, key=lambda t: (not t["in_band"], t["duration_s"]))
     for cand in ordered:
         if not cand["in_band"]:
             continue
-        write_wav(target, cand["samples"], sr)
+        write_wav(tried, cand["samples"], sr)
         if whisper is None:
             cand["transcript"] = None
             cand["verified"] = False
+            os.replace(tried, target)
             return cand
-        text = transcribe(whisper, target, language)
-        cand["transcript"] = text
-        if transcript_matches(word, text):
-            cand["verified"] = True
-            return cand
+        try:
+            text = transcribe(whisper, tried, language)
+            cand["transcript"] = text
+            if transcript_matches(word, text):
+                cand["verified"] = True
+                os.replace(tried, target)
+                return cand
+        finally:
+            tried.unlink(missing_ok=True)
         print(f"      rejected take {cand['take']}: heard {text!r}", flush=True)
     return None
 
@@ -1039,7 +1032,10 @@ def build_contact_sheet(out_mp3: Path, clips: list[tuple[str, Path]],
 
     combined = AudioSegment.empty()
     gap = None
-    for _, wav_path in clips:
+    for expression, wav_path in clips:
+        if not Path(wav_path).is_file():
+            print(f"[sheet] left out {expression}: {wav_path} is gone", flush=True)
+            continue
         seg = AudioSegment.from_file(str(wav_path))
         if gap is None:
             gap = AudioSegment.silent(duration=gap_ms, frame_rate=seg.frame_rate)
@@ -1186,6 +1182,9 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     # Order kept, duplicates dropped: two jobs for one word would write the
     # same files and list the same root twice.
@@ -1257,7 +1256,12 @@ def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
     ensure_alignment_empty_guard()
 
     import torch
-    from generate_chatterbox_audiobook import _load_engine
+    from generate_chatterbox_audiobook import _load_engine, _voice_problem
+
+    problem = _voice_problem(args.voice_pack, args.ref_audio, lang)
+    if problem:
+        print(f"[error] {problem}", file=sys.stderr)
+        return 2
 
     device = args.device
     if device == "auto":
@@ -1274,6 +1278,8 @@ def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
     # to be discovered only once every take had been paid for.
     manifest_path = out_root / MANIFEST_NAME
     base_manifest = load_manifest(manifest_path)
+    earlier_keys = {(r.get("language"), r.get("word"), r.get("expression"))
+                    for r in base_manifest.get("roots", [])}
 
     jobs = []
     for word in words:
@@ -1293,18 +1299,22 @@ def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
 
     def on_done(job: Job) -> None:
         word, preset, chosen, takes = job.word, job.preset, job.chosen, job.takes
-        done_keys.add((lang, word, preset.name))
+        key = (lang, word, preset.name)
         if chosen is None:
-            if job.target.exists():
-                job.target.unlink()
+            # An earlier clip of this word stays, with its entry.
+            earlier = key in earlier_keys and job.target.exists()
+            if not earlier:
+                done_keys.add(key)
+                job.target.unlink(missing_ok=True)
             errors = sum(1 for t in takes if t.get("error"))
             reason = (f"{lang}/{word}/{preset.name}: no take passed "
                       f"({len(takes)} rolled"
                       + (f", {errors} engine error(s)" if errors else "")
-                      + ")")
+                      + ")" + (", kept the earlier clip" if earlier else ""))
             failed_by_job[job.index] = reason
             print(f"[fail] {reason}", flush=True)
         else:
+            done_keys.add(key)
             rel = f"{lang}/roots/{word}_{preset.name}.wav"
             kept_by_job[job.index] = {
                 "file": rel,
@@ -1361,16 +1371,19 @@ def _build(args, words, presets, lang: str, out_root: Path, roots_dir: Path,
 
     kept = [kept_by_job[i] for i in sorted(kept_by_job)]
     failures = [failed_by_job[i] for i in sorted(failed_by_job)]
-    regenerated = {(lang, w, p.name) for w in words for p in presets}
-    save_manifest(manifest_path, merge_manifest(base_manifest, regenerated, kept))
+    manifest = merge_manifest(base_manifest, done_keys, kept)
+    save_manifest(manifest_path, manifest)
 
     if not args.no_contact_sheet:
+        order_of = {p.name: i for i, p in enumerate(PRESETS)}
         for word in words:
+            # Every clip the bank has of the word, not only this run's.
             clips = [
                 (r["expression"], out_root / r["file"])
-                for r in kept if r["word"] == word
+                for r in manifest["roots"]
+                if (r["language"], r["word"]) == (lang, word)
             ]
-            clips.sort(key=lambda c: [p.name for p in PRESETS].index(c[0]))
+            clips.sort(key=lambda c: order_of.get(c[0], len(order_of)))
             if not clips:
                 continue
             sheet = out_root / lang / f"contact_{word}.mp3"

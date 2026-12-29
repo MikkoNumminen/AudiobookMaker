@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 
 from src.launcher_bridge import ChatterboxRunner, ProgressEvent
+from src.process_lock import BusyMark
 from src.synthesis_orchestrator import (
     ChatterboxBuildError,
     ChatterboxRequest,
     build_chatterbox_runner,
+    needs_ocr,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,7 +49,6 @@ if TYPE_CHECKING:
         # Tk variables
         _ref_audio_var: Any
         _voice_desc_var: Any
-        _out_var: Any
 
         # Input/output state
         _input_mode: str
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
         _text_has_placeholder: bool
         _output_path: Optional[str]
         _output_user_chosen: bool
+        _resume_out_dir: Optional[str]
+        _starting_job: Any
         _ui_lang: str
 
         # Runtime plumbing
@@ -73,10 +76,15 @@ if TYPE_CHECKING:
         def _append_log_success(self, line: str) -> None: ...
         def _current_voice(self) -> "Optional[Voice]": ...
         def _current_language(self) -> str: ...
+        def _describe_job(self) -> Any: ...
 
     _Base = _SynthHost
 else:
     _Base = object
+
+
+# The engine drops speech from a chunk of more than about 540 characters.
+MIN_CHUNK_CHARS, MAX_CHUNK_CHARS = 100, 450
 
 
 class SynthMixin(_Base):
@@ -90,6 +98,20 @@ class SynthMixin(_Base):
 
     def _set_running_state(self) -> None:
         self._synth_running = True
+        # An update started from another window closes this one too.
+        held = self.__dict__.get("_busy_mark")
+        if held is not None:
+            held.release()
+        self._busy_mark = BusyMark()
+        self._busy_mark.hold()
+        # The run now starting has recorded no job yet. Keeping the last one
+        # would let a sample's end delete a failed book's Continue.
+        self._job_state = None
+        self._chatterbox_last_mp3 = ""
+        self._run_error = ""
+        # Chunks this run gives up on (runner "[skipped]" lines), repeated
+        # under the success line when it finishes.
+        self._skipped_chunks = []
         # Hosts that render a "done in Xs" strip read this attribute
         # from _update_done_strip; hosts that don't simply ignore it.
         # Setting unconditionally keeps the two run-state paths unified.
@@ -99,6 +121,8 @@ class SynthMixin(_Base):
         self._listen_btn.configure(state="disabled")
         self._convert_btn.configure(state="disabled")
         self._sample_btn.configure(state="disabled")
+        # The last run may have left it as a disabled "Cancelling...".
+        self._cancel_btn.configure(text=self._s("cancel"), state="normal")
         self._cancel_btn.grid()
         self._open_folder_btn.configure(state="disabled")
         self._progress_bar.grid()
@@ -116,6 +140,9 @@ class SynthMixin(_Base):
 
     def _set_idle_state(self) -> None:
         self._synth_running = False
+        mark = getattr(self, "_busy_mark", None)
+        if mark is not None:
+            mark.release()
         self._listen_btn.configure(state="normal")
         self._convert_btn.configure(state="normal")
         self._sample_btn.configure(state="normal")
@@ -162,12 +189,27 @@ class SynthMixin(_Base):
             self._progress_bar.configure(mode="determinate")
             self._progress_indeterminate = False
 
+    def _chunk_chars(self) -> int:
+        """The Chatterbox chunk size to use.
+
+        300 is the runner's own default. The box limits only its arrows, not
+        what is typed into it.
+        """
+        chunk_var = getattr(self, "_chunk_chars_var", None)
+        if chunk_var is None:
+            return 300
+        try:
+            return max(MIN_CHUNK_CHARS, min(MAX_CHUNK_CHARS, int(chunk_var.get())))
+        except (ValueError, tk.TclError):
+            return 300
+
     # ---- Chatterbox subprocess ----------------------------------------
 
     def _start_chatterbox_subprocess(
         self,
         text_override: Optional[str] = None,
         output_basename_override: Optional[str] = None,
+        job: Any = None,
     ) -> None:
         """Spawn the Chatterbox runner. ``text_override`` lets the
         sample flow inject a 500-char snippet without changing the
@@ -177,9 +219,55 @@ class SynthMixin(_Base):
         Widget state is captured on the main thread and frozen into a
         :class:`ChatterboxRequest`; the actual tempfile + argv assembly
         happens inside :func:`build_chatterbox_runner` in the orchestrator.
+
+        With *job*, a saved :class:`job_state.JobState`, that job is run
+        again and the widgets are not looked at.
         """
         from src.gui_unified import _REPO_ROOT
+        from src.synthesis_orchestrator import default_output_dir
 
+        if job is not None:
+            self._starting_job = job
+            self._build_and_launch(ChatterboxRequest(
+                input_mode=job.input_mode,
+                pdf_path=job.pdf_path,
+                input_text=job.input_text,
+                output_path_hint=(str(Path(job.out_dir) / "continued.mp3")
+                                  if job.out_dir else job.output_path_hint),
+                reference_audio=job.reference_audio,
+                chunk_chars=job.chunk_chars or 300,
+                language=job.language or "fi",
+                voice_pack_path=job.voice_pack_path,
+            ), _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py",
+                default_output_dir())
+            return
+
+        request = self._chatterbox_request(
+            text_override, output_basename_override)
+        if request is None:
+            return
+        if text_override is None:
+            self._starting_job = self._describe_job()
+        self._run_chatterbox(request)
+
+    def _run_chatterbox(self, request: ChatterboxRequest) -> None:
+        from src.gui_unified import _REPO_ROOT
+        from src.synthesis_orchestrator import default_output_dir
+
+        self._build_and_launch(
+            request, _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py",
+            default_output_dir())
+
+    def _chatterbox_request(
+        self,
+        text_override: Optional[str] = None,
+        output_basename_override: Optional[str] = None,
+    ) -> Optional[ChatterboxRequest]:
+        """What the window shows now, as a job for the Chatterbox runner.
+
+        None when the selected voice pack cannot be found; the run has then
+        been ended with a message.
+        """
         # Gather widget state before handing off.
         content: Optional[str] = None
         if text_override is None and self._input_mode == "text":
@@ -187,22 +275,11 @@ class SynthMixin(_Base):
             if self._text_has_placeholder:
                 content = ""
 
-        out_var = self._out_var.get() if hasattr(self, "_out_var") else ""
-        output_path_hint = (
-            out_var
-            if out_var and out_var not in ("Ei valittu", "Not selected", "")
-            else None
-        )
-
-        # Chatterbox chunk size override. 300 chars is the runner's built-in
-        # default — we only pass the flag when the user dialed it away.
-        chunk_chars = 300
-        chunk_var = getattr(self, "_chunk_chars_var", None)
-        if chunk_var is not None:
-            try:
-                chunk_chars = int(chunk_var.get())
-            except (ValueError, tk.TclError):
-                chunk_chars = 300
+        # The working files go next to the MP3, on the drive the user chose,
+        # or where the job being continued already has them.
+        output_path_hint = self._output_path or None
+        if self._resume_out_dir:
+            output_path_hint = str(Path(self._resume_out_dir) / "continued.mp3")
 
         # Voice pack root: when the user picked a ``voicepack:<slug>`` voice the
         # subprocess needs --voice-pack <dir> so the runner clones from the
@@ -211,30 +288,28 @@ class SynthMixin(_Base):
         # re-derivation _current_voice relies on, which could miss and silently
         # synthesize in the default voice: the field bug where an imported pack
         # came out sounding like Grandmom).
-        voice_pack_path: Optional[str] = None
-        selector = getattr(self, "_selected_voice_pack", None)
-        if selector is not None:
-            pack = selector()
-            if pack is not None:
-                voice_pack_path = str(pack.root)
+        # A reference recording takes the place of the pack.
+        reference = self._ref_audio_var.get() or None
+        find_pack = getattr(self, "_pack_for_run", None)
+        voice_pack_path: Optional[str] = find_pack() if find_pack else None
 
         # Non-silent guard: a pack IS selected but couldn't be resolved to a
         # directory — never degrade to a Grandmom run that looks fine but is the
         # wrong voice. Surface it so the user can re-import the pack.
         pack_selected = getattr(self, "_selection_is_voice_pack", lambda: False)()
-        if pack_selected and voice_pack_path is None:
+        if pack_selected and voice_pack_path is None and not reference:
             self._fail(self._s("voice_pack_unresolved"))
-            return
+            return None
 
-        request = ChatterboxRequest(
+        return ChatterboxRequest(
             input_mode=self._input_mode,
             pdf_path=self._pdf_path,
             input_text=content,
             text_override=text_override,
             output_basename_override=output_basename_override,
             output_path_hint=output_path_hint,
-            reference_audio=self._ref_audio_var.get() or None,
-            chunk_chars=chunk_chars,
+            reference_audio=reference,
+            chunk_chars=self._chunk_chars(),
             # Language routing: EN -> base multilingual model + bundled ref
             # clip. FI -> Finnish T3 finetune.
             # See memory/project_english_grandmom.md.
@@ -242,27 +317,95 @@ class SynthMixin(_Base):
             voice_pack_path=voice_pack_path,
         )
 
-        runner_script = _REPO_ROOT / "scripts" / "generate_chatterbox_audiobook.py"
-        from src.synthesis_orchestrator import default_output_dir
-        default_out_dir = default_output_dir()
+    def _build_and_launch(
+        self, request: ChatterboxRequest, runner_script: Path,
+        default_out_dir: Path,
+    ) -> None:
+        """Read the book of *request* and start its runner."""
+        result: dict = {}
 
-        try:
-            plan = build_chatterbox_runner(
-                request, runner_script, default_out_dir,
-            )
-        except ChatterboxBuildError as err:
-            self._fail(self._s(err.kind))
+        def work() -> None:
+            try:
+                result["scanned"] = reads_book and needs_ocr(request.pdf_path)
+                result["plan"] = build_chatterbox_runner(
+                    request, runner_script, default_out_dir)
+            except ChatterboxBuildError as err:
+                logger.exception("could not build the conversion")
+                result["error"] = self._s(err.kind)
+            except Exception as exc:
+                logger.exception("could not start the conversion")
+                result["error"] = str(exc)
+            if "abandoned" in result and "plan" in result:
+                result["plan"].cleanup()
+
+        def done() -> None:
+            plan = result.get("plan")
+            if plan is None:
+                self._fail(result["error"])
+            else:
+                self._launch_chatterbox(plan, runner_script)
+
+        def cancelled() -> None:
+            # The page being read cannot be interrupted. Let the thread end
+            # by itself; the pages it finishes are kept for the next time.
+            result["abandoned"] = True
+            if "plan" in result:
+                result["plan"].cleanup()
+            self._set_idle_state()
+            self._status_label_val.configure(text=self._s("cancelled"))
+
+        reads_book = bool(request.text_override is None
+                          and request.input_mode == "pdf" and request.pdf_path)
+        if not reads_book:
+            work()
+            done()
             return
+        # A book is read on a thread: seconds for a long one, minutes when
+        # its pages are scanned.
+        self._run_off_thread(
+            work, done, cancelled, lambda: self._show_reading(result))
 
+    def _show_reading(self, result: dict) -> None:
+        """Say that the book is being read, and when it is a slow scan."""
+        key = "ocr_reading" if result.get("scanned") else "reading_book"
+        if result.get("shown") != key:
+            result["shown"] = key
+            self._append_log(self._s(key))
+            self._status_label_val.configure(text=self._s(key))
+
+    def _run_off_thread(
+        self, work: Callable[[], None], done: Callable[[], None],
+        cancelled: Callable[[], None], waiting: Callable[[], None],
+    ) -> None:
+        """Run *work* on a thread, then *done* on the UI thread.
+
+        *waiting* is called over and over until then. Cancel calls
+        *cancelled* at once instead of *done*.
+        """
+        thread = threading.Thread(target=work, daemon=True, name="ocr")
+        thread.start()
+
+        def poll() -> None:
+            if self._cancel_requested:
+                cancelled()
+            elif thread.is_alive():
+                waiting()
+                self.after(self.POLL_INTERVAL_MS, poll)
+            else:
+                done()
+
+        self.after(self.POLL_INTERVAL_MS, poll)
+
+    def _launch_chatterbox(self, plan, runner_script) -> None:
+        """Start the runner of a finished *plan*. UI thread only."""
         self._chatterbox_runner = plan.runner
-        # Chunks this run gives up on (runner "[skipped]" lines), repeated
-        # under the success line when it finishes.
-        self._skipped_chunks = []
         # Keep the whole plan, not just plan.runner — _set_idle_state calls
         # plan.cleanup() to delete the build's tempfiles when the run ends.
         self._chatterbox_plan = plan
         self._append_log(f"Input: {plan.input_label}")
         self._append_log(f"Output: {plan.out_dir}")
+        for note in plan.notes:
+            self._append_log_warning(note)
         self._append_log("Engine: chatterbox_grandmom")
         # Diagnostic provenance: WHICH script file and WHICH venv python this
         # run uses. A stale runner script, or a second venv (repair fixes one
@@ -339,6 +482,8 @@ class SynthMixin(_Base):
                     ProgressEvent(kind="error", raw_line=f"relay: {exc}",
                                   origin=runner)
                 )
+                # The pump reports an error when the run ends. It ends here.
+                self._event_queue.put(ProgressEvent(kind="exit", origin=runner))
             except Exception:
                 # Queue put should not raise for an unbounded Queue, but
                 # if something truly broken happens we must not re-raise

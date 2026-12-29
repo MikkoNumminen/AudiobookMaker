@@ -32,7 +32,8 @@ def _mocked_install_steps(inst):
         patch.object(inst, "_ensure_python311", return_value=Path("/fake/py")),
         patch.object(inst, "_create_venv", return_value=Path("/fake/venv-py")),
         patch.object(inst, "_pip_install"),
-        patch.object(inst, "_prefetch_models"),
+        patch.multiple(inst, _prefetch_models=MagicMock(),
+                       _import_error=MagicMock(return_value=None)),
         patch.object(inst, "_apply_patch"),
     ]
 

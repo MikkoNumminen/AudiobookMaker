@@ -40,6 +40,8 @@ path, not a replacement. When in doubt, the linked file wins.
 | CLI reference (auto-generated) | [`CLI.md`](CLI.md) |
 | Which memory notes migrated to docs | [`MEMORY_MIGRATIONS.md`](MEMORY_MIGRATIONS.md) |
 | Runtime architecture | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
+| State files, locks, Continue, update steps | [`STATE_AND_RECOVERY.md`](STATE_AND_RECOVERY.md) |
+| Known open faults and agreed work | [`FINDINGS.md`](FINDINGS.md) |
 
 ## Running tests
 
@@ -48,6 +50,8 @@ path, not a replacement. When in doubt, the linked file wins.
 - `slow`-marked tests run a real engine; the pre-commit hook skips them.
 - `tests/conftest.py` blocks outbound network — a hung "downloading" test means
   a missing mock, not a slow link.
+- CI has no ffmpeg when the tests run, and macOS runs them too. Skip a test
+  that needs ffmpeg when it is missing, and do not rely on drive letters.
 - GUI tests need a display: they run in CI on Linux (xvfb) and Windows, and
   locally on a Mac with a display.
 - Skill evals are schema-checked in CI; to actually *run* them against a model

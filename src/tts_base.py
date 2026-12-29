@@ -102,6 +102,10 @@ class TTSEngine(ABC):
     voice. Engines that do not support this should silently ignore the
     parameter."""
 
+    supports_speed: ClassVar[bool] = False
+    """True when ``synthesize()`` acts on ``rate``. The GUI greys out the
+    Speed dropdown for engines that ignore it."""
+
     uses_subprocess: ClassVar[bool] = False
     """True when synthesis runs in a separate Python interpreter via
     a bridge module (e.g. Chatterbox, which needs an isolated torch+CUDA

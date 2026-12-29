@@ -12,6 +12,7 @@ Exit codes:
     1  bad input (unknown engine id, engine not installed)
     2  install/check failure
     3  cancelled by user
+    4  a conversion or another engine install is running
     5  unexpected error
 """
 
@@ -21,6 +22,7 @@ import argparse
 import json
 import sys
 import threading
+from typing import Callable
 
 from src.cli._common import (
     EXIT_BAD_INPUT,
@@ -28,7 +30,14 @@ from src.cli._common import (
     EXIT_INTERNAL,
     EXIT_MISSING_DEP,
     EXIT_OK,
+    EXIT_RUNTIME,
     add_output_mode_flags,
+)
+from src.process_lock import BusyMark, any_process_busy
+
+_BUSY_MESSAGE = (
+    "A conversion or an engine install is running in AudiobookMaker. "
+    "Wait until it is finished."
 )
 
 
@@ -94,6 +103,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     rem = sub.add_parser("remove", help="Remove an installed TTS engine's assets.")
     rem.add_argument("engine_id", metavar="ID", help="Engine id to remove.")
     rem.add_argument("--yes", action="store_true", default=False, help="Skip confirmation.")
+    rem.add_argument(
+        "--models", action="store_true", default=False,
+        help="Also delete the engine's downloaded model files.")
     add_output_mode_flags(
         rem,
         json_help=(
@@ -187,6 +199,38 @@ def _run_repair(args: argparse.Namespace) -> int:
     return _run_install_or_repair(args, repair=True)
 
 
+def _call_interruptibly(
+    work: Callable[[], None], cancel_event: threading.Event,
+) -> None:
+    """Call *work* so that Ctrl-C stops it at once.
+
+    On this thread the key would wait for the next line that pip prints. The
+    end is announced by an event: after an interrupted join() Python takes a
+    thread that still runs for a finished one.
+    """
+    finished = threading.Event()
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as exc:  # raised again below
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    threading.Thread(target=run, daemon=True, name="engine-install").start()
+    try:
+        while not finished.wait(0.2):
+            pass
+    except KeyboardInterrupt:
+        cancel_event.set()
+        finished.wait(30)
+        raise
+    if errors:
+        raise errors[0]
+
+
 def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
     """Shared install/repair driver.
 
@@ -209,8 +253,16 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
 
     installer = get_installer(engine_id)
     if installer is None:
+        from src import engine_registry  # noqa: F401
+        from src.tts_base import get_engine
+        if get_engine(engine_id) is not None:
+            print(f"Engine '{engine_id}' has nothing to {verb.lower()}. "
+                  f"'engines check {engine_id}' says whether it is ready.",
+                  file=sys.stderr)
+            return EXIT_BAD_INPUT
         print(f"Unknown engine id '{engine_id}'. Run 'engines list' to see valid ids.", file=sys.stderr)
         return EXIT_BAD_INPUT
+    installer.ui_lang = "en"
 
     def _emit(message: str) -> None:
         if json_mode:
@@ -231,6 +283,10 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
         for issue in issues:
             print(f"Missing prerequisite: {issue}", file=sys.stderr)
         return EXIT_MISSING_DEP
+
+    if any_process_busy():
+        print(_BUSY_MESSAGE, file=sys.stderr)
+        return EXIT_RUNTIME
 
     _emit(f"{verb_ing} engine '{engine_id}'...")
 
@@ -261,8 +317,12 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
 
     runner = installer.force_reinstall if repair else installer.install
     try:
-        runner(_progress, cancel_event)
-    except InterruptedError:
+        with BusyMark():
+            _call_interruptibly(lambda: runner(_progress, cancel_event),
+                                cancel_event)
+        if cancel_event.is_set():
+            raise InterruptedError  # stopped between two steps
+    except (InterruptedError, KeyboardInterrupt):
         print(f"{verb} cancelled.", file=sys.stderr)
         return EXIT_CANCELLED
     except Exception as exc:
@@ -273,7 +333,11 @@ def _run_install_or_repair(args: argparse.Namespace, *, repair: bool) -> int:
         print(f"{verb} failed: {error_holder[-1]}", file=sys.stderr)
         return EXIT_MISSING_DEP
 
-    _emit(f"Engine '{engine_id}' {'repaired' if repair else 'installed'} successfully.")
+    result = f"Engine '{engine_id}' {'repaired' if repair else 'installed'} successfully."
+    if quiet and not json_mode:
+        print(result, flush=True)
+    else:
+        _emit(result)
     return EXIT_OK
 
 
@@ -299,9 +363,6 @@ def _run_remove(args: argparse.Namespace) -> int:
     if installer is None:
         return _err(f"Unknown engine id '{engine_id}'.", EXIT_BAD_INPUT)
 
-    if hasattr(installer, "is_installed") and not installer.is_installed():
-        return _err(f"Engine '{engine_id}' is not installed.", EXIT_BAD_INPUT)
-
     # --json bypasses the prompt because JSON consumers can't answer y/N
     # interactively. --quiet alone does NOT bypass it — cosmetic flags must
     # not change destructive behaviour (lesson from M6 / packs remove fix).
@@ -323,17 +384,25 @@ def _run_remove(args: argparse.Namespace) -> int:
             print("Cancelled.", file=sys.stderr)
             return EXIT_CANCELLED
 
+    if any_process_busy():
+        return _err(_BUSY_MESSAGE, EXIT_RUNTIME)
+
     # Every installer in the registry implements remove() on its class
     # (PiperInstaller, ChatterboxInstaller); the CLI does not reach for
     # private layout details any more.
     try:
         if hasattr(installer, "remove"):
-            removed_any = bool(installer.remove())
+            with BusyMark():
+                removed_any = bool(installer.remove())
+                left = installer.models_size()
+                if left and getattr(args, "models", False):
+                    installer.remove_models()
+                    removed_any, left = True, 0
         else:
             # Defensive fallback for any installer that predates the public
             # remove() contract — surface as "not installed" rather than
             # silently doing nothing.
-            removed_any = False
+            removed_any, left = False, 0
     except Exception as exc:
         return _err(f"Remove failed: {exc}", EXIT_INTERNAL)
 
@@ -344,6 +413,10 @@ def _run_remove(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "id": engine_id}), flush=True)
     elif not quiet:
         print(f"Removed: {engine_id}")
+        if left:
+            print(f"Its model files ({left / 1024 ** 3:.1f} GB) are still in the "
+                  "Hugging Face cache, which other programs may use too. "
+                  "'engines remove --models' deletes them.")
     return EXIT_OK
 
 
@@ -385,7 +458,10 @@ def _run_check(args: argparse.Namespace) -> int:
             "available": status.available,
             "reason": status.reason,
         }), flush=True)
-    elif not quiet:
+    elif quiet:
+        if status.available:
+            print("available", flush=True)
+    else:
         avail = "available" if status.available else "not available"
         detail = f"  {status.reason}" if status.reason else ""
         print(f"{engine_id}: {avail}{detail}")

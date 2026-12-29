@@ -22,12 +22,14 @@ import shutil
 import sys
 from pathlib import Path
 
+from src.process_lock import any_process_busy
 from src.cli._common import (
     EXIT_BAD_INPUT,
     EXIT_CANCELLED,
     EXIT_INTERNAL,
     EXIT_MISSING_DEP,
     EXIT_OK,
+    EXIT_RUNTIME,
     add_output_mode_flags,
 )
 
@@ -58,6 +60,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         metavar="SOURCE",
         help="Source pack directory or .abvpack.zip archive.",
     )
+    imp.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace the pack if it is already installed.",
+    )
     add_output_mode_flags(
         imp,
         json_help="Emit a single result object with fields: ok, slug, path.",
@@ -71,7 +78,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         "--out",
         metavar="FILE",
         default=None,
-        help="Output archive path (default: <slug>.abvpack.zip in the current directory).",
+        help=(
+            "Output archive path, or a folder to put it in "
+            "(default: <slug>.abvpack.zip in the current directory)."
+        ),
     )
     add_output_mode_flags(
         exp,
@@ -85,7 +95,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     rem.add_argument("--yes", action="store_true", default=False, help="Skip confirmation prompt.")
     add_output_mode_flags(
         rem,
-        json_help="Emit a single result object with fields: ok, slug.",
+        json_help=(
+            "Emit a single result object with fields: ok, slug. "
+            "Also bypasses the interactive confirmation prompt."
+        ),
         quiet_help="Suppress the removal confirmation message.",
     )
     rem.set_defaults(func=_run_remove)
@@ -183,7 +196,7 @@ def _run_list(args: argparse.Namespace) -> int:
 def _run_import(args: argparse.Namespace) -> int:
     json_mode: bool = getattr(args, "json", False)
     quiet: bool = getattr(args, "quiet", False)
-    source = args.source
+    source = str(Path(args.source).expanduser())
     try:
         from src.voice_pack import VoicePackError, install_pack_source, validate_pack_dir
     except Exception as exc:
@@ -203,9 +216,18 @@ def _run_import(args: argparse.Namespace) -> int:
                 for issue in issues:
                     print(f"  - {issue}", file=sys.stderr)
             return EXIT_BAD_INPUT
+    replace = getattr(args, "replace", False)
+    if replace and any_process_busy():
+        return _err(
+            json_mode,
+            "A conversion may be using the voice pack. Try again when it has "
+            "finished.", EXIT_RUNTIME)
     try:
-        installed = install_pack_source(source, _packs_dir())
-    except (FileExistsError, VoicePackError) as exc:
+        installed = install_pack_source(source, _packs_dir(), overwrite=replace)
+    except FileExistsError as exc:
+        return _err(json_mode, f"{exc} (use --replace to replace it)",
+                    EXIT_BAD_INPUT)
+    except VoicePackError as exc:
         return _err(json_mode, str(exc), EXIT_BAD_INPUT)
     except Exception as exc:
         print(f"Internal error: {exc}", file=sys.stderr)
@@ -218,6 +240,18 @@ def _run_import(args: argparse.Namespace) -> int:
     else:
         print(f"Installed: {path_str}")
     return EXIT_OK
+
+
+def _archive_path(raw: str | None, slug: str) -> Path | None:
+    """Where ``--out`` puts the archive: a file, or a name of its own in a
+    folder."""
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if raw.endswith(("/", "\\")) or path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+        return path / f"{slug}.abvpack.zip"
+    return path if path.suffix else path.with_name(f"{path.name}.abvpack.zip")
 
 
 def _run_export(args: argparse.Namespace) -> int:
@@ -233,7 +267,7 @@ def _run_export(args: argparse.Namespace) -> int:
     if pack_dir is None or not pack_dir.is_dir():
         return _err(json_mode, f"Voice pack not found: {slug}", EXIT_BAD_INPUT)
     try:
-        out = export_pack(pack_dir, args.out)
+        out = export_pack(pack_dir, _archive_path(args.out, slug))
     except VoicePackError as exc:
         return _err(json_mode, str(exc), EXIT_BAD_INPUT)
     except Exception as exc:
@@ -263,7 +297,7 @@ def _run_remove(args: argparse.Namespace) -> int:
         except (EOFError, KeyboardInterrupt):
             print("\nCancelled.", file=sys.stderr)
             return EXIT_CANCELLED
-        if answer != "y":
+        if answer not in ("y", "yes"):
             print("Cancelled.", file=sys.stderr)
             return EXIT_CANCELLED
     try:

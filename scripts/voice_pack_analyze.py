@@ -23,6 +23,7 @@ backends in the future.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import json
 import os
@@ -167,6 +168,7 @@ def _render_report(
     audio_seconds: float,
     speakers: "list[SpeakerSummary]",
     asr_model: str,
+    language: "str | None",
     diarization_model: str,
     min_duration: float,
     max_duration: float,
@@ -200,6 +202,7 @@ def _render_report(
     lines.append("## Parameters")
     lines.append("")
     lines.append(f"- ASR model: {asr_model}")
+    lines.append(f"- Language: {language or 'detected by the ASR model'}")
     lines.append(f"- Diarization model: {diarization_model}")
     lines.append(
         f"- Quality filter: min_duration={min_duration}s, "
@@ -264,6 +267,7 @@ def analyze(
     transcribe_fn: "TranscribeFn | None" = None,
     diarize_fn: "DiarizeFn | None" = None,
     diarizer: str = "pyannote",
+    language: "str | None" = "fi",
     verbose: bool = False,
 ) -> AnalyzeResult:
     """Run the full analyze pipeline and write artefacts to ``out_dir``.
@@ -281,12 +285,21 @@ def analyze(
     similar readers into one. ``num_speakers`` is exact; min/max are
     ranges; all three unset lets pyannote decide. Exact overrides
     min/max when both are supplied.
+
+    ``language`` is the language spoken in the source; ``None`` lets the
+    recogniser decide from how the file begins, which an intro in another
+    language can mislead.
+
+    Raises :class:`LockHeld` when another heavy model run is going.
     """
 
     audio_path = Path(audio_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Only one heavy model run at a time fits on the GPU.
+    loads_models = transcribe_fn is None or diarize_fn is None
+    lock = single_ml_subprocess_lock() if loads_models else contextlib.nullcontext()
     transcribe_fn = transcribe_fn or _default_transcribe_fn()
     if diarize_fn is None:
         diarize_fn = _select_diarize_fn(diarizer)
@@ -299,11 +312,6 @@ def analyze(
         if verbose:
             print(f"[voice_pack_analyze] {label}: {time.monotonic() - t0:.2f}s")
 
-    t0 = time.monotonic()
-    segments = transcribe_fn(audio_path, model_size=asr_model_size, device=asr_device)
-    _stamp("asr", t0)
-
-    t0 = time.monotonic()
     diarize_kwargs: dict[str, Any] = {"hf_token": hf_token}
     if num_speakers is not None:
         diarize_kwargs["num_speakers"] = num_speakers
@@ -312,8 +320,15 @@ def analyze(
             diarize_kwargs["min_speakers"] = min_speakers
         if max_speakers is not None:
             diarize_kwargs["max_speakers"] = max_speakers
-    turns = diarize_fn(audio_path, **diarize_kwargs)
-    _stamp("diarize", t0)
+    with lock:
+        t0 = time.monotonic()
+        segments = transcribe_fn(audio_path, model_size=asr_model_size,
+                                 device=asr_device, language=language)
+        _stamp("asr", t0)
+
+        t0 = time.monotonic()
+        turns = diarize_fn(audio_path, **diarize_kwargs)
+        _stamp("diarize", t0)
 
     t0 = time.monotonic()
     all_chunks = assign_speakers(segments, turns)
@@ -339,6 +354,7 @@ def analyze(
         audio_seconds=audio_seconds,
         speakers=speakers,
         asr_model=asr_model_size,
+        language=language,
         diarization_model=_DIARIZATION_MODEL_ID[diarizer],
         min_duration=min_duration,
         max_duration=max_duration,
@@ -402,6 +418,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "HuggingFace access token for the diarization pipeline. "
             "Defaults to the HF_TOKEN environment variable when unset."
         ),
+    )
+    parser.add_argument(
+        "--language",
+        default="fi",
+        help="Language spoken in the source, for example fi or en, or auto to "
+             "let the ASR model decide. Default: fi.",
     )
     parser.add_argument(
         "--asr-model",
@@ -513,24 +535,22 @@ def main(argv: "list[str] | None" = None) -> int:
     try:
         input_path = _resolve_input(args)
         hf_token = args.hf_token or os.environ.get("HF_TOKEN")
-        # One heavy ML subprocess at a time (CLAUDE.md GPU discipline) — refuse
-        # to start if an analyze/train/synthesize/clone run is already going.
-        with single_ml_subprocess_lock():
-            result = analyze(
-                audio_path=input_path,
-                out_dir=args.out,
-                hf_token=hf_token,
-                asr_model_size=args.asr_model,
-                asr_device=args.asr_device,
-                min_duration=args.min_duration,
-                max_duration=args.max_duration,
-                min_confidence=args.min_confidence,
-                num_speakers=args.num_speakers,
-                min_speakers=args.min_speakers,
-                max_speakers=args.max_speakers,
-                diarizer=args.diarizer,
-                verbose=args.verbose,
-            )
+        result = analyze(
+            audio_path=input_path,
+            out_dir=args.out,
+            hf_token=hf_token,
+            asr_model_size=args.asr_model,
+            asr_device=args.asr_device,
+            min_duration=args.min_duration,
+            max_duration=args.max_duration,
+            min_confidence=args.min_confidence,
+            num_speakers=args.num_speakers,
+            min_speakers=args.min_speakers,
+            max_speakers=args.max_speakers,
+            diarizer=args.diarizer,
+            language=None if args.language == "auto" else args.language,
+            verbose=args.verbose,
+        )
     except LockHeld as exc:
         print(str(exc), file=sys.stderr)
         return 1

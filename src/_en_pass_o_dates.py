@@ -48,22 +48,49 @@ def _month_num_to_name() -> dict[int, str]:
 
 
 @functools.lru_cache(maxsize=1)
-def _date_month_first_re() -> re.Pattern[str]:
+def _month_pattern() -> str:
+    """A month as one group. Only a shortened one takes a full stop with it:
+    "He came on 5 May. 12 men waited"."""
     alt = "|".join(sorted(_load_months(), key=len, reverse=True))
+    full = "".join(rf"(?<!{name})" for name in _month_num_to_name().values())
+    return rf"({alt})\b(?:{full}\.)?"
+
+
+@functools.lru_cache(maxsize=1)
+def _date_month_first_re() -> re.Pattern[str]:
     return re.compile(
-        r"\b(" + alt + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?"
-        r"(?:\s*,?\s*(\d{4}))?\b",
+        r"\b" + _month_pattern() + r"\s+(\d{1,2})(?:st|nd|rd|th)?"
+        r"(?:\s*,?\s*(\d{4}))?\b(?!,\d{3}\b|[.:]\d)",
         flags=re.IGNORECASE,
     )
 
 
 @functools.lru_cache(maxsize=1)
-def _date_day_first_re() -> re.Pattern[str]:
+def _day_range_res() -> tuple[re.Pattern[str], re.Pattern[str]]:
     alt = "|".join(sorted(_load_months(), key=len, reverse=True))
+    days = r"(\d{1,2})(?:st|nd|rd|th)?\s?-\s?(\d{1,2})(?:st|nd|rd|th)?"
+    return (
+        re.compile(rf"(?<![\w.,/-]){days}\s+({alt})\b\.?(?:\s+(\d{{4}})\b)?",
+                   flags=re.IGNORECASE),
+        # "On May 5 - 3 weeks later": with space around it the dash joins two
+        # days only when nothing more is counted.
+        re.compile(rf"\b({alt})\.?\s+{days}\b(?!,\d{{3}}\b|-)"
+                   r"(?:(?<=\d-\d)|(?<=\d-\d\d)|(?<=[a-z]-\d)|(?<=[a-z]-\d\d)"
+                   r"|(?<=[a-z])|(?=\s*,?\s*\d{4}\b|\s*[,.;:!?)]|\s*(?:\n|$)))"
+                   r"(?:\s*,?\s*(\d{4})\b)?", flags=re.IGNORECASE),
+    )
+
+
+def _is_verb(month_word: str) -> bool:
+    """"20 may have died", "march 15 miles": not a month in lowercase."""
+    return month_word in {"may", "march", "mar"}
+
+
+@functools.lru_cache(maxsize=1)
+def _date_day_first_re() -> re.Pattern[str]:
     return re.compile(
         r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?"
-        r"(" + alt + r")\.?"
-        r"(?:\s+(\d{4}))?\b",
+        + _month_pattern() + r"(?:\s+(\d{4})\b)?",
         flags=re.IGNORECASE,
     )
 
@@ -73,7 +100,23 @@ _DATE_ISO_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 
 # US-style "1/5/2020" or "01/05/2020" (month first). Year is required so
 # we don't eat arbitrary "1/5" fractions.
-_DATE_US_SLASH_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_DATE_US_SLASH_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})\b(?!/)")
+
+
+# "31.12.2020", as written on the Continent
+_DATE_DOTTED_RE = re.compile(
+    r"(?<![\w.])(\d{1,2})\.(\d{1,2})\.(1\d{3}|20\d{2})(?![\w]|\.\d)")
+# "sets of 8/10/12 reps", but "born 12/5/84 in Turku"
+_COUNTED_AFTER_RE = re.compile(
+    r"\s(?!(?:in|at|to|on|by|for|from|with|when|while|and|or|but|as|the|an?|we"
+    r"|he|she|they|it|i|you|was|is|were|had|after|before|until|near|that)\b)[a-z]")
+# "In May 20 people died" counts people, "On May 20 people gathered" is a date.
+_MONTH_COUNT_RE = re.compile(
+    r"\s(?:people|men|women|children|persons?|soldiers|troops|members|of"
+    r"|passengers|workers|students|others?|more)\b")
+_BEFORE_DATE_RE = re.compile(
+    r"\b(?:the|an?|his|her|its|their|our|my|your|this|that|next|last)\s$",
+    re.IGNORECASE)
 
 
 def _day_ordinal(day: int) -> str:
@@ -90,21 +133,23 @@ def _valid_day(day: int, month: int) -> bool:
     return 1 <= day <= max_day
 
 
+def _spoken_year(year: int) -> str:
+    # num2words renders 1901 as "nineteen oh-one"; the hyphen between "oh"
+    # and the digit reads weirdly, so flatten just that one to a space.
+    # "forty-five" keeps its own.
+    from src.tts_normalizer_en import _year_to_words
+    return re.sub(r"\boh-", "oh ", _year_to_words(year))
+
+
 def _spoken_date(month_name: str, day: int, year: int | None,
                  day_first: bool) -> str:
-    from src.tts_normalizer_en import _year_to_words
     day_w = _day_ordinal(day)
     if day_first:
         core = f"the {day_w} of {month_name}"
     else:
         core = f"{month_name} {day_w}"
     if year is not None:
-        # num2words renders years like 1901 as "nineteen oh-one"; the
-        # hyphen between "oh" and the unit digit reads weirdly for TTS,
-        # so flatten just that one to a space. Compound tens like
-        # "forty-five" keep their hyphen (standard English spelling).
-        year_words = re.sub(r"\boh-", "oh ", _year_to_words(year))
-        return f"{core} {year_words}"
+        return f"{core} {_spoken_year(year)}"
     return core
 
 
@@ -132,6 +177,12 @@ def _pass_o_dates(text: str) -> str:
         month = int(m.group(1))
         day = int(m.group(2))
         year = int(m.group(3))
+        if len(m.group(3)) == 2:
+            if _COUNTED_AFTER_RE.match(m.string, m.end()):
+                return " ".join(m.groups())
+            year += 2000 if year < 40 else 1900
+        if month > 12:  # "25/12/2020" can only be the day first
+            month, day = day, month
         if not _valid_day(day, month):
             return m.group(0)
         return _spoken_date(_month_num_to_name()[month], day, year,
@@ -139,8 +190,40 @@ def _pass_o_dates(text: str) -> str:
 
     text = _DATE_US_SLASH_RE.sub(repl_us, text)
 
+    def repl_dotted(m: re.Match[str]) -> str:
+        day, month, year = map(int, m.groups())
+        if not _valid_day(day, month):
+            return m.group(0)
+        spoken = _spoken_date(_month_num_to_name()[month], day, year,
+                              day_first=True)
+        if _BEFORE_DATE_RE.search(m.string[max(0, m.start() - 6):m.start()]):
+            spoken = spoken.removeprefix("the ")
+        return spoken
+
+    text = _DATE_DOTTED_RE.sub(repl_dotted, text)
+
+    # "3-5 March 2021" / "March 3-5, 2021".
+    def spoken_range(first: str, last: str, month: str, year: str | None,
+                     whole: str) -> str:
+        entry = _load_months().get(month.lower())
+        if entry is None or _is_verb(month) or not (
+                _valid_day(int(first), entry[1])
+                and _valid_day(int(last), entry[1])):
+            return whole
+        tail = f" {_spoken_year(int(year))}" if year else ""
+        return (f"the {_day_ordinal(int(first))} to the "
+                f"{_day_ordinal(int(last))} of {entry[0]}{tail}")
+
+    day_range, month_range = _day_range_res()
+    text = day_range.sub(lambda m: spoken_range(
+        m.group(1), m.group(2), m.group(3), m.group(4), m.group(0)), text)
+    text = month_range.sub(lambda m: spoken_range(
+        m.group(2), m.group(3), m.group(1), m.group(4), m.group(0)), text)
+
     # "5 January 1901" / "5th of January".
     def repl_day_first(m: re.Match[str]) -> str:
+        if _is_verb(m.group(2)):
+            return m.group(0)
         day = int(m.group(1))
         month_token = m.group(2).lower()
         year_tok = m.group(3)
@@ -151,13 +234,23 @@ def _pass_o_dates(text: str) -> str:
         if not _valid_day(day, month_num):
             return m.group(0)
         year = int(year_tok) if year_tok else None
-        return _spoken_date(month_name, day, year, day_first=True)
+        spoken = _spoken_date(month_name, day, year, day_first=True)
+        # "the 6 June landings" and "a 4 July picnic" have their own.
+        if _BEFORE_DATE_RE.search(m.string[max(0, m.start() - 6):m.start()]):
+            spoken = spoken.removeprefix("the ")
+        return spoken
 
     text = _date_day_first_re().sub(repl_day_first, text)
 
     # "January 5, 1901" / "Jan 5".
     def repl_month_first(m: re.Match[str]) -> str:
+        if _is_verb(m.group(1)):
+            return m.group(0)
         month_token = m.group(1).lower()
+        if (m.group(3) is None and m.group(0)[-1].isdigit()
+                and m.string[max(0, m.start() - 3):m.start()].lower() == "in "
+                and _MONTH_COUNT_RE.match(m.string, m.end())):
+            return m.group(0)
         day = int(m.group(2))
         year_tok = m.group(3)
         entry = _load_months().get(month_token)

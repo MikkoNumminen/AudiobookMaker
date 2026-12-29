@@ -335,3 +335,9 @@ def test_cluster_all_speakers_preserves_unembedded_chunks() -> None:
     assert result.chunks[0].character is not None
     assert result.chunks[1].character is not None
     assert result.chunks[2].character is None
+
+
+def test_a_chunk_left_out_loses_its_old_label() -> None:
+    chunks = [VoiceChunk(0.0, 2.0, "a", "S0", 0.9, character="CHAR_B")]
+    result = cluster_all_speakers(chunks, {})
+    assert result.chunks[0].character is None

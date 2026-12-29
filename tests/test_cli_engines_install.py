@@ -103,10 +103,11 @@ class TestEnginesInstallMocked:
         result = _cli("engines", "install", "unknown_engine_xyz")
         assert result.returncode == 1
 
-    def test_install_piper_mocked(self, tmp_path, monkeypatch):
+    def test_install_piper_mocked(self, capsys):
         """Install with a no-op installer mock — verifies plumbing, not download."""
         pytest.importorskip("src.engine_installer")
 
+        from src.cli.__main__ import main
         from src.engine_installer import PiperInstaller
 
         def _fake_install(self, progress_cb, cancel_event):
@@ -114,13 +115,13 @@ class TestEnginesInstallMocked:
             progress_cb(InstallProgress(step=1, total_steps=1, step_label="Done", done=True, message="ok"))
 
         with mock.patch.object(PiperInstaller, "install", _fake_install):
-            result = _cli("engines", "install", "piper")
-        # Either succeeds (0) or fails due to env issues (2) — never bad-input (1).
-        assert result.returncode in (0, 2)
+            assert main(["engines", "install", "piper"]) == 0
+        assert "installed successfully" in capsys.readouterr().out
 
-    def test_install_piper_json_mocked(self, tmp_path, monkeypatch):
+    def test_install_piper_json_mocked(self, capsys):
         pytest.importorskip("src.engine_installer")
 
+        from src.cli.__main__ import main
         from src.engine_installer import PiperInstaller
 
         def _fake_install(self, progress_cb, cancel_event):
@@ -128,15 +129,9 @@ class TestEnginesInstallMocked:
             progress_cb(InstallProgress(step=1, total_steps=1, step_label="Done", done=True, message="all good"))
 
         with mock.patch.object(PiperInstaller, "install", _fake_install):
-            result = _cli("engines", "install", "--json", "piper")
-
-        assert result.returncode in (0, 2)
-        # If it reached the progress callback, there should be JSON lines.
-        if result.returncode == 0:
-            lines = [l for l in result.stdout.splitlines() if l.strip()]
-            assert lines, "Expected JSON progress lines on stdout"
-            obj = json.loads(lines[-1])
-            assert "kind" in obj
+            assert main(["engines", "install", "--json", "piper"]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines and all("kind" in json.loads(line) for line in lines)
 
     def test_install_propagates_installer_error(self):
         pytest.importorskip("src.engine_installer")
@@ -168,7 +163,7 @@ class TestEnginesRemoveMocked:
         from src.engine_installer import PiperInstaller
         from src.cli.__main__ import main
 
-        with mock.patch.object(PiperInstaller, "is_installed", return_value=False):
+        with mock.patch.object(PiperInstaller, "remove", return_value=False):
             rc = main(["engines", "remove", "--yes", "piper"])
         assert rc == 1
 
@@ -190,7 +185,7 @@ class TestEnginesRemoveMocked:
             rc = main(["engines", "remove", "--yes", "piper"])
 
         assert rc == 0
-        assert not fake_voice_dir.exists()
+        assert list(fake_voice_dir.iterdir()) == []
 
     def test_remove_without_yes_aborts_on_eof(self):
         """When stdin is closed (non-interactive), the prompt aborts cleanly."""

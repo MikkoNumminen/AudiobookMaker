@@ -24,7 +24,11 @@ from pathlib import Path
 
 import pytest
 
-from src.auto_updater import WHATS_NEW_END_MARKER, extract_whats_new
+from src.auto_updater import (
+    WHATS_NEW_END_MARKER,
+    _extract_sha256,
+    extract_whats_new,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-release.yml"
@@ -97,8 +101,40 @@ def test_notes_do_not_smuggle_in_the_technical_tail() -> None:
     """The pipeline appends install text and hashes; the notes must not."""
     text = NOTES.read_text(encoding="utf-8")
     assert not re.search(r"(?im)^#{1,6}\s*installation\s*$", text)
-    assert "SHA-256:" not in text
+    # The updater takes the first hash in the body, so one quoted here would
+    # make every installed app reject the installer.
+    assert not re.search(r"(?i)sha-?256:", text)
     assert WHATS_NEW_END_MARKER not in text
+
+
+def test_the_build_checks_the_hash_the_updater_will_read() -> None:
+    """Both guards, before and after publishing, must look for the installer
+    hash with the same pattern as the installed app."""
+    patterns = re.findall(
+        r"\[regex\]::Match\(\$\w+, '([^']+)'\)", WORKFLOW.read_text(encoding="utf-8")
+    )
+    assert len(patterns) == 2
+    for news in (["Plain news."], ["Quoted:", "sha256: `" + "F" * 64 + "`"]):
+        body = _assembled_body(news)
+        for pattern in patterns:
+            assert re.search(pattern, body).group(1).lower() == _extract_sha256(body)
+
+
+def test_the_hash_lines_and_file_names_the_updater_relies_on() -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    installer, cli = '"SHA-256: $hash"', '"CLI: SHA-256: $cliHash"'
+    assert text.index(installer) < text.index(cli)
+    assert '"installer/Output/AudiobookMaker-Setup-$version.exe.sha256"' in text
+    assert "installer/Output/*.exe.sha256" in text
+    setup = (REPO_ROOT / "installer" / "setup.iss").read_text(encoding="utf-8")
+    assert "OutputBaseFilename=AudiobookMaker-Setup-{#MyAppVersion}" in setup
+
+
+def test_the_installer_waits_for_the_mutex_the_app_holds() -> None:
+    setup = (REPO_ROOT / "installer" / "setup.iss").read_text(encoding="utf-8")
+    app = (REPO_ROOT / "src" / "single_instance.py").read_text(encoding="utf-8")
+    name = re.search(r"(?m)^AppMutex=(\S+)", setup).group(1)
+    assert f'"{name}"' in app
 
 
 # ---------------------------------------------------------------------------

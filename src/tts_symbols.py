@@ -52,7 +52,10 @@ logger = logging.getLogger(__name__)
 #
 # Letters, marks, decimal digits, punctuation and separators are all
 # speakable and are never touched here.
-_UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No"})
+_UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No", "Co", "Cn", "Cc"})
+
+# Signs that Unicode files under punctuation, with no sound of their own.
+_UNSPEAKABLE_PUNCTUATION = frozenset("§¶†‡•‣⁃◦*#&%‰_\\|·⁎‧")
 
 # Symbols owned by an earlier, context-aware pass. They are listed here
 # only so the reader knows their absence from the tables below is
@@ -61,7 +64,8 @@ _UNSPEAKABLE_CATEGORIES = frozenset({"Sm", "Sc", "Sk", "So", "No"})
 #   §                      -> Pass Z (legal citations, Finnish only)
 # Each of those runs before the layer-2 gate, so a symbol that survives
 # in a context its owning pass did not recognise still becomes a space
-# rather than reaching the synth.
+# rather than reaching the synth. % and § are punctuation by category, so
+# the gate lists them by name.
 
 _SHARED_TABLE: dict[str, tuple[str, str]] = {
     # glyph: (english, finnish)
@@ -88,13 +92,127 @@ _SHARED_TABLE: dict[str, tuple[str, str]] = {
     "³": ("cubed", "kolmanteen"),
 }
 
+# A line of nothing but signs, under a heading or between two sections. The
+# paragraph pass may have closed it with a full stop.
+RULE_LINE_RE = re.compile(
+    r"^[ \t]*(?:[=+*_~#\-–—•][ \t]*)+\.?[ \t]*$",
+    re.MULTILINE,
+)
+
+# ² and ³ are powers after a number, a unit or a variable. After anything
+# else they are note marks, like every other raised digit.
+_POWER_RE = re.compile(
+    # "σ²", and "r²" also in "πr²"
+    r"((?<![\w.,])\d{1,2}(?:[.,]\d+)?|(?<![A-Za-z\u0370-\u03ff])[\u0370-\u03ff]"
+    r"|(?<![A-Za-z])(?:[A-Za-z]"
+    r"|[kcdm]m|ft|mi|yd|sec|sin|cos|tan|log))"
+    r"([²³])(?![⁰¹²³⁴-⁹])"
+)
+_TEN_POWER_RE = re.compile(r"(?<=\b10)(?:\^(-?\d+)|(⁻?[⁰¹²³⁴-⁹]+))")
+_RAISED_RE = re.compile(r"[⁰¹²³⁴-⁹⁻]+")
+# "2¹²⁸", "r⁴". After any other number a raised digit is a note mark.
+_ANY_POWER_RE = re.compile(
+    r"(?<![\w.,/'’-])([2-9]|1[0-26]|[b-hj-z])(⁻[¹²³⁴-⁹][⁰¹²³⁴-⁹]*|[⁴-⁹]|[¹²³⁴-⁹][⁰¹²³⁴-⁹]+)"
+    r"(?![⁰¹²³⁴-⁹])")
+# "klo 18³⁰", "Open 9³⁰ to 17⁰⁰": the minutes of a clock time
+_RAISED_MINUTES = r"(?<![\w.,:])(1?\d|2[0-4])([⁰¹²³⁴⁵][⁰⁵])(?![⁰¹²³⁴-⁹])"
+_RAISED_TIME_RES = (
+    re.compile(r"(\b(?:klo|kello|kello on|open|avoinna|auki)\.?\s)"
+               + _RAISED_MINUTES, re.IGNORECASE),
+    # "between 10¹⁵ and 10²⁰ atoms", "from 2¹⁰" are powers.
+    re.compile(r"(\b(?:at|from|until|till|by|before|after|between)\s)"
+               r"(?!(?:2|10)[⁰¹²³⁴⁵])" + _RAISED_MINUTES, re.IGNORECASE),
+    re.compile(r"((?:\d[.:]\d\d)\s?(?:[-–]|to|and|until|till|ja|tai)\s?)"
+               + _RAISED_MINUTES),
+    re.compile(r"()" + _RAISED_MINUTES.replace("[⁰¹²³⁴⁵][⁰⁵]", "⁰[⁰⁵]")),
+    re.compile(r"()" + _RAISED_MINUTES
+               + r"(?=\s?(?:[-–]|to|and|until|till|ja|tai)\s?\d{1,2}[.:]\d\d"
+                 r"|\s?[ap]\.?m\b)"),
+)
+_RAISED_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
+_LOWERED_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+_POWER_WORDS = {"en": "to the power of", "fi": "potenssiin"}
+
+
+def _read_powers(text: str, lang: str) -> str:
+    """Say powers and drop note marks; CO₂ becomes plain CO2."""
+    def ten(m: re.Match) -> str:
+        power = m.group(1) or m.group(2).translate(_RAISED_DIGITS)
+        return f" {_POWER_WORDS[lang]} {power}"
+
+    idx = 0 if lang == "en" else 1
+    text = text.translate(_LOWERED_DIGITS)
+    for pattern in _RAISED_TIME_RES:
+        text = pattern.sub(
+            lambda m: f"{m[1]}{m[2]}{':.'[idx]}{m[3].translate(_RAISED_DIGITS)}",
+            text)
+    text = _TEN_POWER_RE.sub(ten, text)
+    text = _ANY_POWER_RE.sub(
+        lambda m: f"{m[1]} {_POWER_WORDS[lang]} "
+                  f"{m[2].translate(_RAISED_DIGITS)}", text)
+    text = _POWER_RE.sub(
+        lambda m: f"{m.group(1)} {_SHARED_TABLE[m.group(2)][idx]}", text)
+    return _RAISED_RE.sub("", text)
+
+
+# "File > Open > Recent" is a path through menus, "length > width" compares.
+_MENU_RE = re.compile(r"\b([^\W_][\w.&-]*)[ \t]+>[ \t]+(?=([^\W\d_]\w*))")
+# "Love you <3"
+_HEART_RE = re.compile(
+    r"(\b(?:you|u|it|this|her|him|them|all|guys|sinua|sua|tätä|teitä|kaikille)"
+    r"[!.]*)[ \t]*<3+(?=[ \t]*(?:[.!?)]|$))", re.IGNORECASE | re.MULTILINE)
+
+
+_MENU_NAMES = frozenset(
+    "File Edit View Tools Settings Start Insert Format Help Options Preferences"
+    " Tiedosto Muokkaa Näytä Työkalut Asetukset Käynnistä Lisää Muotoile Ohje".split())
+_MENU_VERB_RE = re.compile(
+    r"\b(?:click|choose|open|select|go to|tap|press|use|under|via|menu|see"
+    r"|valitse|avaa|napsauta|klikkaa|napauta|paina|siirry|valikko|valikosta|katso)\b",
+    re.IGNORECASE)
+
+
+def _menu_step(m: re.Match[str]) -> str:
+    if not any(len(word) > 1 and word[0].isupper() for word in m.groups()):
+        return m.group(0)
+    # "Women > Men" compares. A menu has more steps, a known name, or a verb.
+    text = m.string
+    end = text.find("\n", m.end())
+    line = text[text.rfind("\n", 0, m.start()) + 1:end if end >= 0 else len(text)]
+    if (line.count(" > ") > 1 or m.group(1) in _MENU_NAMES
+            or _MENU_VERB_RE.search(text[max(0, m.start() - 60):m.start()])):
+        return f"{m.group(1)}, "
+    return m.group(0)
+
+
+# Comparisons, longest first. An arrow is only decoration.
+_COMPARISONS = (
+    (re.compile(r"<?[-=]{1,2}>|<-{1,2}"), ("", "")),
+    (re.compile(r">="), ("≥", "≥")),
+    (re.compile(r"<="), ("≤", "≤")),
+    (re.compile(r"!="), ("≠", "≠")),
+    (re.compile(r"<(?=\s*[-−]?[$£€]?\.?\d)|(?<=\w\s)<(?=\s\w)"), ("less than", "alle")),
+    (re.compile(r">(?=\s*[-−]?[$£€]?\.?\d)|(?<=\w\s)>(?=\s\w)"), ("more than", "yli")),
+    (re.compile(r"[~∼](?=\s*\d)"), ("about", "noin")),
+    (re.compile(r"(?<=\d)\s?°(?!\s?[CFK]\b)"), ("degrees", "astetta")),
+    (re.compile(r"(?<=\S)\s*&\s*(?=\S)"), ("and", "ja")),
+    (re.compile(r"(?<=[\w)])\s?%"), ("percent", "prosenttia")),
+    (re.compile(r"\s?‰"), ("per mille", "promillea")),
+    (re.compile(r"#(?=\d)"), ("number", "numero")),
+    (re.compile(r"(?<=\b[A-G])[#♯](?!\w)"), ("sharp", "sharp")),
+    (re.compile(r"(?<=\b[A-G])♭(?!\w)"), ("flat", "flat")),
+    (re.compile(r"(?<=\d)\s*[*·]\s*(?=\d)"), ("times", "kertaa")),
+)
+
 # × is the one glyph whose reading depends on context. Between two
 # numbers it is a dimension ("884 by 900"), everywhere else it is
 # multiplication ("times"). Finnish says "kertaa" for both, but the
 # split is kept symmetrical so the two languages stay readable side by
 # side.
 _TIMES = "×"
-_DIMENSION_RE = re.compile(r"(?<=\d)\s*" + _TIMES + r"\s*(?=\d)")
+# Typed as the letter x too ("10x15 cm"); "0x1F" is a hexadecimal number.
+_DIMENSION_RE = re.compile(
+    r"(?<=\d)(?<!\b0)\s*[" + _TIMES + r"xX]\s*(?=\d)")
 
 _TIMES_WORDS = {"en": ("by", "times"), "fi": ("kertaa", "kertaa")}
 
@@ -152,6 +270,46 @@ def _split_digit_capital(text: str) -> str:
 
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 
+# "The Mill ........ 14"
+# The number ends the line, or the next row follows in the same line. It is no
+# page in "He waited.... 5, he said", "It was .... 1812. Snow fell" and
+# "Voltage ........ 230 V".
+_LEADER_RE = re.compile(
+    r"\s*(?:(?P<long>\.{6,})|\.{4,5})\s*(?P<page>\d+)\b(?=\.?[ \t]*$"
+    # A long row of dots is no ellipsis: "The Mill ............ 3. The Bridge"
+    r"|(?(long)\.?)[ \t]+(?![VWA]\b|[kKMGT]?[WBV]\b)[A-ZÅÄÖ])", re.MULTILINE)
+_CONTENTS_HEADING_RE = re.compile(
+    r"^[ \t]*(?:table of contents|contents|sisällys(?:luettelo)?|sisältö)[.:]?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
+# "Coffee ........ 3 €"
+_PRICE_NEXT_RE = re.compile(r"\s?(?:[€$£%]|(?:eur|euroa?|mk|kpl)\b)", re.IGNORECASE)
+
+
+
+
+def drop_page_numbers(text: str, fill: str) -> str:
+    """Take the page numbers off the lines of a table of contents.
+
+    The rows of a price list or a table look the same, and there the number
+    is what the row says. Rows are contents under a heading that says so, one
+    or two at a time, or when the numbers only grow.
+    """
+    rows = list(_LEADER_RE.finditer(text))
+    if not rows:
+        return text
+    pages = [int(m["page"]) for m in rows]
+    heading = _CONTENTS_HEADING_RE.search(text)
+    growing = pages == sorted(pages) and (
+        len(rows) < 3 or len(set(pages)) > 0.7 * len(pages))
+
+    def _drop(m: re.Match[str]) -> str:
+        if _PRICE_NEXT_RE.match(text, m.end()):
+            return m.group(0)
+        return fill if growing or heading and heading.end() <= m.start() + 1 \
+            else m.group(0)
+
+    return _LEADER_RE.sub(_drop, text)
+
 
 def expand_symbols(text: str, lang: str) -> str:
     """Replace meaning-carrying symbols with their spoken words.
@@ -172,6 +330,21 @@ def expand_symbols(text: str, lang: str) -> str:
         return text
 
     idx = 0 if lang == "en" else 1
+
+    text = RULE_LINE_RE.sub("", text)
+    if lang == "en":  # Finnish has its own rules for "5 §"
+        text = re.sub(r"§§\s*(?=\d)", "sections ", text)
+        text = re.sub(r"§\s*(?=\d)", "section ", text)
+        # "in" is a word too: "the house he lived in²".
+        text = re.sub(r"(?<=\d)\s?in(?=[²³])", " inches", text)
+        text = re.sub(r"(?<=inches)([²³])",
+                      lambda m: f" {_SHARED_TABLE[m[1]][0]}", text)
+    text = _read_powers(text, lang)
+    # The old spelling of "etc."; the abbreviations go on from there.
+    text = re.sub(r"(?<!\w)&c\b\.?", ("etc.", "jne.")[idx], text)
+    text = _HEART_RE.sub(r"\1", _MENU_RE.sub(_menu_step, text))
+    for pattern, words in _COMPARISONS:
+        text = pattern.sub(f" {words[idx]} ", text)
 
     dimension_word, times_word = _TIMES_WORDS[lang]
     text = _DIMENSION_RE.sub(f" {dimension_word} ", text)
@@ -210,7 +383,11 @@ def strip_unspeakable(text: str, lang: str = "") -> str:
     dropped: dict[str, int] = {}
     out: list[str] = []
     for ch in text:
-        if unicodedata.category(ch) in _UNSPEAKABLE_CATEGORIES:
+        category = unicodedata.category(ch)
+        if category == "Cf":  # an invisible mark, perhaps inside a word
+            dropped[ch] = dropped.get(ch, 0) + 1
+        elif ch != "\n" and (category in _UNSPEAKABLE_CATEGORIES
+                             or ch in _UNSPEAKABLE_PUNCTUATION):
             dropped[ch] = dropped.get(ch, 0) + 1
             out.append(" ")
         else:

@@ -239,21 +239,14 @@ class TestBackwardCompatibility:
         assert cfg.log_panel_visible is False
 
     def test_bool_field_as_string_rejected(self, tmp_config) -> None:
-        """If someone hand-edits the config and puts a string for a bool field,
-        the load function rejects it (isinstance check) and uses the default."""
+        """A string in a true/false field counts as "not set"."""
         data = {
             "engine_id": "edge",
             "log_panel_visible": "true",  # wrong type
         }
         (tmp_config / "config.json").write_text(json.dumps(data))
         cfg = load()
-        # "true" is a str, which passes isinstance(v, (str, bool)) --
-        # but Python's bool("true") != True as a constructor, so this
-        # depends on how the dataclass handles it. The filter accepts
-        # str|bool, so the string "true" will pass the filter and get
-        # assigned to the bool field as the string "true".
-        # This is a known edge case of the current implementation.
-        assert cfg.log_panel_visible in (False, "true")
+        assert cfg.log_panel_visible is True
 
 
 class TestDefaultLanguageFromLocale:

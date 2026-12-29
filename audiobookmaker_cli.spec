@@ -32,6 +32,10 @@ block_cipher = None
 _all_onnx = collect_all('onnxruntime')
 _all_piper = collect_all('piper')
 _all_pathvalidate = collect_all('pathvalidate')  # required by piper-tts
+_all_ocr = collect_all('ocrmypdf')  # loads its plugins by name
+# Without the loose .py copies: ocrmypdf sorts the plugins it finds, and one
+# that is both in the archive and on disk makes that sort raise TypeError.
+_ocr_datas = [_d for _d in _all_ocr[0] if not _d[0].endswith('.py')]
 
 hidden_imports = [
     # Async HTTP (edge-tts dependency)
@@ -66,6 +70,9 @@ hidden_imports = [
     'piper.const',
     'onnxruntime',
     'numpy',
+    # Imported from numpy's C code, where PyInstaller cannot see it. Without
+    # it numpy, and with it every Piper voice, fails to load.
+    'numpy._core._exceptions',
     'pathvalidate',
     # Finnish/English text normalizer
     'num2words',
@@ -98,16 +105,20 @@ hidden_imports = [
     'src.tts_normalizer',
     'src.tts_normalizer_fi',
     'src.tts_normalizer_fi_legal',
+    'src.tts_normalizer_fi_forms',
     'src.tts_normalizer_en',
     'src._en_pass_o_dates',
     'src._en_pass_p_telephone',
     'src._en_pass_r_urls',
     'src._en_pass_s_acronyms',
+    'src._en_pass_t_typed',
     'src._yaml_data',
     'src.tts_chunking',
     'src.tts_audio',
+    'src.file_moves',
     'src.pdf_parser',
     'src.ocr_path',
+    'src.bundle_check',
     'src.epub_parser',
     'src.docx_parser',
     'src.app_config',
@@ -126,6 +137,7 @@ hidden_imports += collect_submodules('num2words')
 hidden_imports += _all_onnx[2]
 hidden_imports += _all_piper[2]
 hidden_imports += _all_pathvalidate[2]
+hidden_imports += _all_ocr[2]
 
 # ── Defense-in-depth excludes ─────────────────────────────────────────────
 #
@@ -183,7 +195,8 @@ excludes = [
     'pytest_timeout',
     '_pytest',
     'coverage',
-    # Dev tooling that pollutes site-packages on developer machines
+    # Dev tooling that pollutes site-packages on developer machines. Not
+    # `rich`: ocrmypdf imports it, and excluding it switches OCR off.
     'cyclonedx',
     'cyclonedx_python_lib',
     'pip_audit',
@@ -191,10 +204,6 @@ excludes = [
     'pip_requirements_parser',
     'CacheControl',
     'msgpack',
-    'rich',
-    'markdown_it',
-    'mdurl',
-    'Pygments',
     'boolean',
     'docopt',
     'license_expression',
@@ -210,16 +219,58 @@ excludes = [
     'ipywidgets',
     'tornado',
     'zmq',
-    # PIL is not needed by the CLI at all — exclude wholesale.
-    # (The GUI spec keeps Bmp/Jpeg/Png/Ico for CTkImage; we have no CTkImage.)
-    'PIL',
+    # PIL itself stays: ocrmypdf and img2pdf import it. Same plugin list as
+    # audiobookmaker.spec.
+    'PIL.AvifImagePlugin',
+    'PIL.BlpImagePlugin',
+    'PIL.BufrStubImagePlugin',
+    'PIL.CurImagePlugin',
+    'PIL.DcxImagePlugin',
+    'PIL.DdsImagePlugin',
+    'PIL.EpsImagePlugin',
+    'PIL.FitsImagePlugin',
+    'PIL.FliImagePlugin',
+    'PIL.FpxImagePlugin',
+    'PIL.FtexImagePlugin',
+    'PIL.GbrImagePlugin',
+    'PIL.GribStubImagePlugin',
+    'PIL.Hdf5StubImagePlugin',
+    'PIL.IcnsImagePlugin',
+    'PIL.ImImagePlugin',
+    'PIL.ImtImagePlugin',
+    'PIL.IptcImagePlugin',
+    'PIL.McIdasImagePlugin',
+    'PIL.MicImagePlugin',
+    'PIL.MpegImagePlugin',
+    'PIL.MpoImagePlugin',
+    'PIL.MspImagePlugin',
+    'PIL.PalmImagePlugin',
+    'PIL.PcdImagePlugin',
+    'PIL.PcxImagePlugin',
+    'PIL.PdfImagePlugin',
+    'PIL.PixarImagePlugin',
+    'PIL.PpmImagePlugin',
+    'PIL.PsdImagePlugin',
+    'PIL.QoiImagePlugin',
+    'PIL.SgiImagePlugin',
+    'PIL.SpiderImagePlugin',
+    'PIL.SunImagePlugin',
+    'PIL.TgaImagePlugin',
+    'PIL.WebPImagePlugin',
+    'PIL.WmfImagePlugin',
+    'PIL.XVThumbImagePlugin',
+    'PIL.XbmImagePlugin',
+    'PIL.XpmImagePlugin',
 ]
 
-binaries = _all_onnx[1] + _all_piper[1] + _all_pathvalidate[1]
+binaries = _all_onnx[1] + _all_piper[1] + _all_pathvalidate[1] + _all_ocr[1]
 
 # ── Data files ────────────────────────────────────────────────────────────
 
 datas = []
+
+# The engine's pinned versions, which "doctor" compares an install with.
+datas.append((os.path.join('installer', 'requirements-chatterbox.txt'), 'installer'))
 
 # Bundle ffmpeg.exe and ffprobe.exe so pydub can find them via
 # src/ffmpeg_path.py::setup_ffmpeg_path() at runtime. ffplay is skipped
@@ -235,27 +286,29 @@ if os.path.exists(_ffprobe_src):
 # CI populates dist/ocr/ before invoking PyInstaller; a local build without
 # that step gracefully degrades to no-OCR mode (EmptyPDFError on scanned
 # PDFs). See src/ocr_path.py.
+# In a folder of its own, see src/ocr_path.py.
 _OCR_SRC = os.path.join('dist', 'ocr')
 if os.path.isdir(_OCR_SRC):
     for _f in glob.glob(os.path.join(_OCR_SRC, '*.exe')):
-        datas.append((_f, '.'))
+        datas.append((_f, 'ocr'))
     for _f in glob.glob(os.path.join(_OCR_SRC, '*.dll')):
-        datas.append((_f, '.'))
+        datas.append((_f, 'ocr'))
     _tessdata = os.path.join(_OCR_SRC, 'tessdata')
     if os.path.isdir(_tessdata):
         for _td in glob.glob(os.path.join(_tessdata, '*.traineddata')):
-            datas.append((_td, 'tessdata'))
+            datas.append((_td, os.path.join('ocr', 'tessdata')))
         _tessconfigs = os.path.join(_tessdata, 'configs')
         if os.path.isdir(_tessconfigs):
             for _cfg in glob.glob(os.path.join(_tessconfigs, '*')):
                 if os.path.isfile(_cfg):
-                    datas.append((_cfg, os.path.join('tessdata', 'configs')))
+                    datas.append((_cfg, os.path.join('ocr', 'tessdata', 'configs')))
 
 # piper / onnxruntime / pathvalidate data (espeak-ng-data, onnxruntime
 # config files, etc.) from collect_all().
 datas += _all_onnx[0]
 datas += _all_piper[0]
 datas += _all_pathvalidate[0]
+datas += _ocr_datas
 
 # edge_tts package data
 datas += collect_data_files('edge_tts')
@@ -273,16 +326,19 @@ datas += [
     (os.path.join('src', 'tts_normalizer.py'), 'src'),
     (os.path.join('src', 'tts_normalizer_fi.py'), 'src'),
     (os.path.join('src', 'tts_normalizer_fi_legal.py'), 'src'),
+    (os.path.join('src', 'tts_normalizer_fi_forms.py'), 'src'),
     (os.path.join('src', 'tts_normalizer_en.py'), 'src'),
     (os.path.join('src', 'tts_symbols.py'), 'src'),
     (os.path.join('src', '_en_pass_o_dates.py'), 'src'),
     (os.path.join('src', '_en_pass_p_telephone.py'), 'src'),
     (os.path.join('src', '_en_pass_r_urls.py'), 'src'),
     (os.path.join('src', '_en_pass_s_acronyms.py'), 'src'),
+    (os.path.join('src', '_en_pass_t_typed.py'), 'src'),
     (os.path.join('src', 'tts_chunking.py'), 'src'),
     (os.path.join('src', 'process_lock.py'), 'src'),
     (os.path.join('src', 'take_scoring.py'), 'src'),
     (os.path.join('src', 'tts_audio.py'), 'src'),
+    (os.path.join('src', 'file_moves.py'), 'src'),
     (os.path.join('src', 'pdf_parser.py'), 'src'),
     (os.path.join('src', 'ocr_path.py'), 'src'),
     (os.path.join('src', 'epub_parser.py'), 'src'),

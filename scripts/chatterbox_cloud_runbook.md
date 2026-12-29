@@ -84,63 +84,47 @@ scp -P <port> -i ~/.ssh/runpod \
     /path/to/book.pdf root@<pod-ip>:/workspace/book.pdf
 ```
 
-### 4. Install Chatterbox and dependencies
+### 4. Install the app and Chatterbox
 
 SSH in, then:
 ```bash
 cd /workspace
+git clone https://github.com/MikkoNumminen/AudiobookMaker
+cd AudiobookMaker
 pip install --upgrade pip
-# Pin the load-bearing chain so the pod resolves the same versions the app
-# ships — a floating transformers triggers the cryptic "Could not import
-# module 'LlamaModel'" failure. installer/requirements-chatterbox.txt is the
-# canonical pinned set; match it (prefer `-r` it if the repo is on the pod).
-pip install chatterbox-tts==0.1.7 transformers==5.2.0 tokenizers==0.22.2 \
-    pypdf soundfile pydub
+# The pinned set the app itself installs. A floating transformers triggers the
+# cryptic "Could not import module 'LlamaModel'" failure.
+pip install -r installer/requirements-chatterbox.txt \
+    ebooklib==0.20 beautifulsoup4==4.14.3 PyYAML==6.0.3
 apt-get update && apt-get install -y ffmpeg
 ```
 
-### 5. Pull the Finnish finetune
+### 5. Run synthesis
 
 ```bash
-python -c "
-from huggingface_hub import snapshot_download
-snapshot_download('Finnish-NLP/chatterbox-multilingual-fi',
-                  local_dir='/workspace/chatterbox-fi')
-"
-```
-(Replace with the exact HF repo once the finetune is published. Estimate
-based on typical Chatterbox finetune size: ~4 GB, ~2 minutes on RunPod's
-network.)
-
-### 6. Run synthesis
-
-Upload the Chatterbox runner script from your Mac:
-```bash
-scp -P <port> -i ~/.ssh/runpod \
-    scripts/generate_audiobook_chatterbox.py \
-    root@<pod-ip>:/workspace/
+python scripts/generate_chatterbox_audiobook.py \
+    --pdf /workspace/book.pdf --out /workspace/out \
+    --language fi --device cuda
 ```
 
-On the pod:
-```bash
-cd /workspace
-python generate_audiobook_chatterbox.py book.pdf book.mp3 \
-    --model /workspace/chatterbox-fi \
-    --device cuda
-```
+The first run downloads the models (about 5 GB). `--epub`, `--docx` and
+`--text-file` take the other formats.
 
 Expect ~35–40 minutes of wall-clock for a 6-hour book. Watch `nvidia-smi`
 in another SSH session to confirm the GPU is actually pegged (>90% util).
+When the run is cut off, start the same command again: finished parts are
+kept.
 
-### 7. Download the MP3
+### 6. Download the MP3
 
-From your Mac:
+The MP3 is in a folder named after the book: `00_full.mp3`, or
+`01_<title>.mp3` when the book has one chapter. From your Mac:
 ```bash
 scp -P <port> -i ~/.ssh/runpod \
-    root@<pod-ip>:/workspace/book.mp3 ./book.mp3
+    "root@<pod-ip>:/workspace/out/book/*.mp3" .
 ```
 
-### 8. **TEAR DOWN** (critical — don't skip)
+### 7. **TEAR DOWN** (critical — don't skip)
 
 1. Back in the RunPod web UI → **Pods**.
 2. Click the **Stop** button on your pod — this halts billing for GPU time.

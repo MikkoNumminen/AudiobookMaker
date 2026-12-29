@@ -18,11 +18,12 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from src.system_checks import (
     check_disk_space,
@@ -124,7 +125,20 @@ PIP_PACKAGES_MAIN = [
 # Finnish SHA matches FINNISH_REVISION in the synthesis runner so the prefetch
 # populates exactly the revision the runner later requests.
 HF_REPOS = [
-    ("ResembleAI/chatterbox", None, "ef85ce7bef2f3f1a74d0d837d379d2fcb68203cd"),
+    (
+        "ResembleAI/chatterbox",
+        # What ChatterboxMultilingualTTS.from_pretrained asks for. The other
+        # model variants in the repository are 8 GB that nothing here reads.
+        [
+            "ve.pt",
+            "t3_mtl23ls_v2.safetensors",
+            "s3gen.pt",
+            "grapheme_mtl_merged_expanded_v1.json",
+            "conds.pt",
+            "Cangjie5_TC.json",
+        ],
+        "ef85ce7bef2f3f1a74d0d837d379d2fcb68203cd",
+    ),
     (
         "Finnish-NLP/Chatterbox-Finnish",
         [
@@ -143,6 +157,8 @@ HF_REPOS = [
 CHATTERBOX_BASE_REVISION = "ef85ce7bef2f3f1a74d0d837d379d2fcb68203cd"
 
 DEFAULT_VENV_PATH = Path(r"C:\AudiobookMaker\.venv-chatterbox")
+
+INSTALL_STEPS = 6  # of the Chatterbox install, as shown in its progress
 
 # The synthesis runner script, resolved the same way the GUI resolves it
 # (repo root in dev, the _internal bundle dir in a frozen app). The smoke
@@ -247,6 +263,9 @@ _CORRUPTION_SMOKE_SIGNATURES = (
     # genuine "Found no NVIDIA driver" / "CUDA error", which a rebuild can't fix
     # and which therefore is NOT in this list.
     "torch not compiled with cuda enabled",
+    # Files cut short or filled with zeros by a crash or a power cut.
+    "null bytes",
+    "syntaxerror",
 )
 
 
@@ -348,7 +367,7 @@ _STRINGS = {
         "disk_under_200mb": "Levytilaa alle 200 MB",
         "no_nvidia_gpu": "NVIDIA-näytönohjainta ei löytynyt",
         "low_vram": "Näytönohjaimessa vain {vram} MB muistia (suositus 8 GB+)",
-        "low_disk": "Levytilaa vain {free} GB (tarvitaan vähintään 16 GB)",
+        "low_disk": "Levytilaa vain {free} GB (tarvitaan vähintään {need} GB)",
         "python_install_failed": "Python-asennus epäonnistui (koodi {code})",
         "venv_create_failed": "Ympäristön luonti epäonnistui: {err}",
         "torch_install_failed": "torch-asennus epäonnistui",
@@ -364,12 +383,57 @@ _STRINGS = {
             "{build}. Muunnos toimii, mutta on paljon hitaampi."
         ),
         "chatterbox_install_failed": "chatterbox-asennus epäonnistui",
+        "downloading": "Ladataan {name}",
+        "ready": "Valmis",
+        "piper_step": "Ladataan Piper Harri -ääni",
+        "piper_done": "Piper-ääni asennettu.",
+        "step_python": "Varmistetaan Python 3.11",
+        "step_venv": "Luodaan Python-ympäristö",
+        "step_torch": "Asennetaan torch + CUDA",
+        "step_packages": "Asennetaan torch + chatterbox-tts",
+        "step_models": "Ladataan AI-mallit",
+        "step_patch": "Sovelletaan korjaukset",
+        "step_check": "Tarkistetaan asennus",
+        "step_rebuild": "Rakennetaan ympäristö uudelleen",
+        "step_broken": "Asennus ei toimi",
+        "step_pip": "Päivitetään pip",
+        "step_torch_build": "Asennetaan torch {build}",
+        "step_chatterbox_deps": "Asennetaan chatterbox + riippuvuudet",
+        "step_chatterbox": "Asennetaan chatterbox",
+        "step_python_found": "Python 3.11 löytyi",
+        "step_python_download": "Ladataan Python 3.11",
+        "step_python_install": "Asennetaan Python 3.11",
+        "step_venv_found": "Python-ympäristö löytyi",
+        "msg_target": "Kohde: {path}",
+        "msg_path": "Polku: {path}",
+        "msg_reusing": "Käytetään olemassa olevaa: {path}",
+        "msg_takes_long": "Tämä voi kestää 15-30 minuuttia...",
+        "msg_models": "Ladataan ~5 GB mallitiedostoja...",
+        "msg_patch": "Korjataan suomen kielen gemination...",
+        "msg_loading": "Yritetään ladata torch ja Chatterbox...",
+        "msg_rebuild": "Korjaus ei riittänyt, joten ympäristö asennetaan alusta.",
+        "msg_check_failed": "Asennus valmistui, mutta tarkistus epäonnistui. Lähetä alla oleva virhe kehittäjälle.",
+        "chatterbox_done": "Chatterbox (Isoäiti + Grandmom) asennettu ja toimii.",
+        "msg_python_download": "Ladataan python.org:sta (~{mb} MB)...",
+        "msg_python_install": "Hiljainen asennus käynnissä...",
+        "python_missing": "Python 3.11 ei löytynyt. Asenna se manuaalisesti.",
+        "python_missing_after": "Python 3.11 ei löytynyt asennuksen jälkeen",
+        "venv_python_missing": "Ympäristön python ei löytynyt: {path}",
+        "models_failed": "Mallien lataus epäonnistui. Tarkista internet-yhteys.",
+        "no_internet": "Internet-yhteyttä ei ole ({error}). Asennettuun moottoriin ei koskettu. Yritä uudelleen, kun yhteys toimii.",
+        "patch_skipped": "Korjaus ohitettu",
+        "patch_present": "Korjaus jo sovellettu",
+        "patch_done": "Korjaus sovellettu",
+        "msg_patch_missing": "alignment_stream_analyzer.py ei löytynyt",
+        "msg_patch_present": "Gemination-korjaus on jo paikallaan.",
+        "msg_patch_upstream": "Lähdekoodia on muutettu upstreamissa.",
+        "msg_patch_done": "Gemination-korjaus asennettu.",
     },
     "en": {
         "disk_under_200mb": "Less than 200 MB of disk space",
         "no_nvidia_gpu": "No NVIDIA graphics card found",
         "low_vram": "Graphics card has only {vram} MB of memory (8 GB+ recommended)",
-        "low_disk": "Only {free} GB of disk space (at least 16 GB required)",
+        "low_disk": "Only {free} GB of disk space (at least {need} GB required)",
         "python_install_failed": "Python install failed (code {code})",
         "venv_create_failed": "Virtualenv creation failed: {err}",
         "torch_install_failed": "torch install failed",
@@ -384,6 +448,51 @@ _STRINGS = {
             "installed. Conversion works, but much more slowly."
         ),
         "chatterbox_install_failed": "chatterbox install failed",
+        "downloading": "Downloading {name}",
+        "ready": "Done",
+        "piper_step": "Downloading the Piper voice Harri",
+        "piper_done": "Piper voice installed.",
+        "step_python": "Checking Python 3.11",
+        "step_venv": "Creating the Python environment",
+        "step_torch": "Installing torch + CUDA",
+        "step_packages": "Installing torch + chatterbox-tts",
+        "step_models": "Downloading the AI models",
+        "step_patch": "Applying fixes",
+        "step_check": "Checking the install",
+        "step_rebuild": "Rebuilding the environment",
+        "step_broken": "The install does not work",
+        "step_pip": "Updating pip",
+        "step_torch_build": "Installing torch {build}",
+        "step_chatterbox_deps": "Installing chatterbox + dependencies",
+        "step_chatterbox": "Installing chatterbox",
+        "step_python_found": "Python 3.11 found",
+        "step_python_download": "Downloading Python 3.11",
+        "step_python_install": "Installing Python 3.11",
+        "step_venv_found": "Python environment found",
+        "msg_target": "Folder: {path}",
+        "msg_path": "Path: {path}",
+        "msg_reusing": "Using the existing one: {path}",
+        "msg_takes_long": "This can take 15-30 minutes...",
+        "msg_models": "Downloading ~5 GB of model files...",
+        "msg_patch": "Fixing long Finnish consonants...",
+        "msg_loading": "Trying to load torch and Chatterbox...",
+        "msg_rebuild": "The repair was not enough, so the environment is installed from scratch.",
+        "msg_check_failed": "The install finished, but the check failed. Send the error below to the developer.",
+        "chatterbox_done": "Chatterbox (Isoäiti + Grandmom) is installed and works.",
+        "msg_python_download": "Downloading from python.org (~{mb} MB)...",
+        "msg_python_install": "Installing in the background...",
+        "python_missing": "Python 3.11 was not found. Install it yourself.",
+        "python_missing_after": "Python 3.11 was not found after installing it",
+        "venv_python_missing": "The environment's python was not found: {path}",
+        "models_failed": "Downloading the models failed. Check the internet connection.",
+        "no_internet": "There is no internet connection ({error}). The installed engine was not touched. Try again when the connection works.",
+        "patch_skipped": "Fix skipped",
+        "patch_present": "Fix already applied",
+        "patch_done": "Fix applied",
+        "msg_patch_missing": "alignment_stream_analyzer.py was not found",
+        "msg_patch_present": "The long consonant fix is already there.",
+        "msg_patch_upstream": "The source code has changed upstream.",
+        "msg_patch_done": "The long consonant fix was installed.",
     },
 }
 
@@ -446,6 +555,9 @@ class EngineInstaller(ABC):
     # check_prerequisites() or install().
     ui_lang: str = "fi"
 
+    def _t(self, key: str, **fmt) -> str:
+        return _s(key, self.ui_lang, **fmt)
+
     @abstractmethod
     def check_prerequisites(self, ui_lang: str = "fi") -> list[str]:
         """Return list of unmet prerequisites (empty = all OK)."""
@@ -453,6 +565,10 @@ class EngineInstaller(ABC):
     @abstractmethod
     def get_steps(self) -> list[InstallStep]:
         """Return the planned install steps for display."""
+
+    def installed_files(self) -> Iterable[Path]:
+        """The files the engine takes up on disk, for the size shown."""
+        return ()
 
     @abstractmethod
     def install(
@@ -479,6 +595,17 @@ class EngineInstaller(ABC):
         override this to force the pinned versions back into place.
         """
         self.install(progress_cb, cancel_event)
+
+    def has_leftovers(self) -> bool:
+        """True when an unfinished install takes up space that remove() frees."""
+        return False
+
+    def models_size(self) -> int:
+        """Bytes of model files that remove() leaves on the disk."""
+        return 0
+
+    def remove_models(self) -> None:
+        """Delete the files that :meth:`models_size` counts."""
 
 
 # ---------------------------------------------------------------------------
@@ -533,10 +660,12 @@ def _download_file(
                             )
                         )
 
-        # Atomic rename.
-        if dest.exists():
-            dest.unlink()
-        tmp.rename(dest)
+        if total_bytes and downloaded != total_bytes:
+            # A server that closes early raises nothing by itself.
+            raise RuntimeError(
+                f"The download of {dest.name} stopped at {downloaded} of "
+                f"{total_bytes} bytes. Try again.")
+        os.replace(tmp, dest)
 
     except InterruptedError:
         if tmp.exists():
@@ -548,12 +677,27 @@ def _download_file(
         raise
 
 
-# 30 minutes. Covers the worst case we have in production: a fresh torch
-# + CUDA wheel install on a slow residential connection. Anything longer
-# is almost certainly a hung process, not real progress — freezing the
-# install modal forever (the old behaviour) is worse than surfacing the
-# hang to the caller as a TimeoutExpired.
-_DEFAULT_SUBPROCESS_TIMEOUT_S = 1800
+# No console window for pip and Python started from the windowed app.
+_NO_WINDOW = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+)
+
+
+def _why(output: str) -> str:
+    """The end of a failed command's output, to put under its error."""
+    lines = [line for line in (output or "").splitlines() if line.strip()]
+    return "\n\n" + "\n".join(lines[-12:]) if lines else ""
+
+
+def _stop_process(proc: subprocess.Popen) -> None:
+    """End a child process, by force if it does not go by itself."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
 
 
 def _run_subprocess(
@@ -564,21 +708,19 @@ def _run_subprocess(
     step_label: str = "",
     cancel_event: Optional[threading.Event] = None,
     env: Optional[dict] = None,
-    timeout: float = _DEFAULT_SUBPROCESS_TIMEOUT_S,
 ) -> subprocess.CompletedProcess:
     """Run a subprocess and stream its output to progress_cb.
 
-    Raises ``subprocess.TimeoutExpired`` if the child does not finish
-    within ``timeout`` seconds. Callers that expect legitimately long
-    installs (pip install torch) can raise the timeout; everyone else
-    gets a safe default so a hung pip never freezes the install modal
-    indefinitely.
+    Raises ``InterruptedError`` within a second of ``cancel_event``, also
+    while the child is silent. There is no time limit: pip prints nothing
+    while it downloads gigabytes, and a slow line is not a hung one.
     """
-    # Every caller runs the venv python (pip, the model prefetch). Have it
-    # write UTF-8 and read it back as UTF-8: pip prints install paths, and a
-    # name the ANSI codepage cannot encode would otherwise raise in the child
-    # or come back garbled in the progress text.
-    merged_env = {**os.environ, "PYTHONIOENCODING": "utf-8:replace", **(env or {})}
+    # Every caller runs the venv python (pip, the model prefetch), so it gets
+    # the environment synthesis gets: nothing that points it at another
+    # Python's packages, and UTF-8 output (pip prints install paths).
+    from src.launcher_bridge import isolated_python_env
+
+    merged_env = {**isolated_python_env(), **(env or {})}
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -588,13 +730,26 @@ def _run_subprocess(
         errors="replace",
         bufsize=1,
         env=merged_env,
+        **_NO_WINDOW,
     )
+
+    finished = threading.Event()
+
+    def stop_when_cancelled() -> None:
+        while not finished.is_set():
+            if cancel_event.wait(0.2):
+                _stop_process(proc)
+                return
+
+    if cancel_event is not None:
+        threading.Thread(
+            target=stop_when_cancelled, daemon=True, name="install-cancel",
+        ).start()
 
     output_lines: list[str] = []
     # Wrap the stdout iteration in try/finally: if the progress_cb
-    # raises, or if we hit the TimeoutExpired path below, the pipe still
-    # gets closed. Without this the read end would linger until GC and
-    # the child could block on a full PIPE buffer.
+    # raises, the pipe still gets closed. Without this the read end would
+    # linger until GC and the child could block on a full PIPE buffer.
     try:
         for line in proc.stdout:  # type: ignore[union-attr]
             line = line.rstrip()
@@ -609,22 +764,18 @@ def _run_subprocess(
                     )
                 )
             if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    # After kill() the OS will reap quickly; 5s is a
-                    # safety net against a kernel-level zombie window
-                    # on shared CI machines.
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
-                raise InterruptedError("Cancelled")
+                _stop_process(proc)
+                break
 
-        proc.wait(timeout=timeout)
+        proc.wait()
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled")
+    except BaseException:
+        # Without a console of its own the child never sees Ctrl-C.
+        _stop_process(proc)
+        raise
     finally:
+        finished.set()
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
@@ -652,7 +803,6 @@ PIPER_VOICE_BASE_URL = (
     "b710b0ba0740da88dc36e1ab8fa6b310d43a3a48/"
     "fi/fi_FI/harri/medium/"
 )
-PIPER_VOICE_DIR_NAME = "fi_FI-harri-medium"
 
 
 class PiperInstaller(EngineInstaller):
@@ -662,12 +812,9 @@ class PiperInstaller(EngineInstaller):
     display_name = "Piper (offline)"
 
     def __init__(self) -> None:
-        self._voice_dir = (
-            Path.home()
-            / ".audiobookmaker"
-            / "piper_voices"
-            / PIPER_VOICE_DIR_NAME
-        )
+        # The folder the engine reads, not one of our own.
+        from src.tts_piper import _cache_dir
+        self._voice_dir = _cache_dir()
 
     def check_prerequisites(self, ui_lang: str = "fi") -> list[str]:
         issues = []
@@ -680,7 +827,7 @@ class PiperInstaller(EngineInstaller):
         return [
             InstallStep(
                 name="download_voice",
-                label="Ladataan Piper Harri -ääni",
+                label=self._t("piper_step"),
                 estimated_size_mb=60,
                 estimated_minutes=2,
             )
@@ -691,35 +838,50 @@ class PiperInstaller(EngineInstaller):
             (self._voice_dir / f).exists() for f in PIPER_VOICE_FILES
         )
 
+    def installed_files(self) -> Iterable[Path]:
+        return [self._voice_dir / name for name in PIPER_VOICE_FILES]
+
     def remove(self) -> bool:
         """Delete the installed voice files. Returns True if anything was removed."""
-        import shutil as _shutil
-        if self._voice_dir.exists():
-            _shutil.rmtree(self._voice_dir, ignore_errors=False)
-            return True
-        return False
+        removed = False
+        for name in PIPER_VOICE_FILES:  # other voices share the folder
+            path = self._voice_dir / name
+            if path.exists():
+                path.unlink()
+                removed = True
+        return removed
+
+    def force_reinstall(
+        self,
+        progress_cb: ProgressCallback,
+        cancel_event: threading.Event,
+    ) -> None:
+        """Download the voice again. A good file stays until the new one is
+        complete, so a repair without a connection changes nothing."""
+        self.install(progress_cb, cancel_event, force=True)
 
     def install(
         self,
         progress_cb: ProgressCallback,
         cancel_event: threading.Event,
+        force: bool = False,
     ) -> None:
         total = 1
         step = 1
 
         for i, filename in enumerate(PIPER_VOICE_FILES):
             dest = self._voice_dir / filename
-            if dest.exists():
+            if dest.exists() and not force:
                 continue
 
             url = PIPER_VOICE_BASE_URL + filename
-            label = f"Ladataan {filename}"
+            label = self._t("downloading", name=filename)
             progress_cb(
                 InstallProgress(
                     step=step,
                     total_steps=total,
                     step_label=label,
-                    message=f"Ladataan {filename}...",
+                    message=f"{label}...",
                 )
             )
             _download_file(
@@ -736,9 +898,9 @@ class PiperInstaller(EngineInstaller):
             InstallProgress(
                 step=step,
                 total_steps=total,
-                step_label="Valmis",
+                step_label=self._t("ready"),
                 done=True,
-                message="Piper-ääni asennettu.",
+                message=self._t("piper_done"),
             )
         )
 
@@ -746,6 +908,72 @@ class PiperInstaller(EngineInstaller):
 # ---------------------------------------------------------------------------
 # Chatterbox installer
 # ---------------------------------------------------------------------------
+
+
+def _hf_cache_dir() -> Path:
+    """Where huggingface_hub keeps its downloads, for every program."""
+    if folder := os.environ.get("HF_HUB_CACHE"):
+        return Path(folder)
+    home = os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface"
+    return Path(home) / "hub"
+
+
+def _model_snapshots() -> list[tuple[Path, list[str]]]:
+    """The folder of each pinned model revision, and the files we need in it."""
+    return [
+        (_hf_cache_dir() / f"models--{repo.replace('/', '--')}" / "snapshots" / sha,
+         files)
+        for repo, files, sha in HF_REPOS
+    ]
+
+
+def _delete_snapshot(snapshot: Path) -> None:
+    """Delete one revision of a model, and what only that revision uses."""
+    repo = snapshot.parent.parent
+    others = [p for p in snapshot.parent.iterdir() if p != snapshot]
+    if not others:
+        shutil.rmtree(repo)
+        return
+    # The files are links to blobs/, or on Windows as a rule the files themselves.
+    def blobs(folder: Path) -> set[Path]:
+        return {p.resolve() for p in folder.rglob("*") if p.is_symlink()}
+
+    unused = blobs(snapshot).difference(*map(blobs, others))
+    shutil.rmtree(snapshot)
+    for blob in unused:
+        if blob.parent == (repo / "blobs").resolve():
+            blob.unlink(missing_ok=True)
+    for ref in (repo / "refs").rglob("*"):
+        if ref.is_file() and ref.read_text().strip() == snapshot.name:
+            ref.unlink()
+
+
+def _delete_venv(root: Path) -> None:
+    """Delete an environment so that half of one never looks usable.
+
+    Its Python goes first. Windows refuses that while the engine runs, and
+    then nothing has changed. When a file in use stops the deletion later, an
+    environment without a Python counts as not installed.
+    """
+    for python in (root / "Scripts" / "python.exe", root / "bin" / "python"):
+        python.unlink(missing_ok=True)
+    shutil.rmtree(root)
+
+
+def _checkout_venv() -> Optional[Path]:
+    """The engine folder a source checkout uses, or None.
+
+    Convert takes the environment ``resolve_chatterbox_python`` finds. In a
+    checkout that can be another one than the installed app's, and repairing
+    that one would not help. The installed app has a single managed folder.
+    """
+    if getattr(sys, "frozen", False):
+        return None
+    from src.launcher_bridge import resolve_chatterbox_python
+
+    python = resolve_chatterbox_python()
+    root = Path(python).parent.parent if python is not None else None
+    return root if root is not None and (root / "pyvenv.cfg").is_file() else None
 
 
 class ChatterboxInstaller(EngineInstaller):
@@ -771,8 +999,10 @@ class ChatterboxInstaller(EngineInstaller):
         # ../Windows/System32/foo") now fails fast at construction
         # instead of causing subprocess.run to write outside the intended
         # install root.
-        candidate = venv_path or DEFAULT_VENV_PATH
-        self._venv_path = _canonicalize_venv_path(candidate)
+        self._venv_path = (
+            _checkout_venv() if venv_path is None else None
+        ) or _canonicalize_venv_path(venv_path or DEFAULT_VENV_PATH)
+        self._kept_venv = False
 
     @property
     def _venv_python(self) -> Path:
@@ -788,6 +1018,7 @@ class ChatterboxInstaller(EngineInstaller):
     def _mark_incomplete(self) -> None:
         """Mark the venv as not-yet-usable (best-effort)."""
         try:
+            self._venv_path.mkdir(parents=True, exist_ok=True)
             self._install_marker.write_text("installing\n", encoding="utf-8")
         except OSError:
             pass
@@ -806,20 +1037,27 @@ class ChatterboxInstaller(EngineInstaller):
         gpu = detect_gpu()
         if not gpu.has_nvidia:
             issues.append(_s("no_nvidia_gpu", ui_lang))
-        elif gpu.vram_mb < 6000:
+        elif 0 < gpu.vram_mb < 6000:  # 0 = could not be read
             issues.append(_s("low_vram", ui_lang, vram=gpu.vram_mb))
         disk = check_disk_space(str(self._venv_path.parent))
-        if disk.free_gb < 16:
-            issues.append(_s("low_disk", ui_lang, free=disk.free_gb))
+        # The packages take about 7 GB with their downloads, the models 5 GB.
+        # An environment that exists is reused, but torch is unpacked again.
+        if all((folder / name).exists()
+               for folder, names in _model_snapshots() for name in names):
+            need = 8
+        else:
+            need = 12 if self._venv_python.exists() else 16
+        if disk.free_gb < need:
+            issues.append(_s("low_disk", ui_lang, free=disk.free_gb, need=need))
         return issues
 
     def get_steps(self) -> list[InstallStep]:
         return [
-            InstallStep("python311", "Varmistetaan Python 3.11", 25, 3),
-            InstallStep("venv", "Luodaan Python-ympäristö", 0, 1),
-            InstallStep("torch", "Asennetaan torch + CUDA", 5000, 20),
-            InstallStep("models", "Ladataan AI-mallit", 7000, 30),
-            InstallStep("patch", "Sovelletaan korjaukset", 0, 1),
+            InstallStep("python311", self._t("step_python"), 25, 3),
+            InstallStep("venv", self._t("step_venv"), 0, 1),
+            InstallStep("torch", self._t("step_torch"), 5000, 20),
+            InstallStep("models", self._t("step_models"), 5000, 20),
+            InstallStep("patch", self._t("step_patch"), 0, 1),
         ]
 
     def is_installed(self) -> bool:
@@ -841,6 +1079,11 @@ class ChatterboxInstaller(EngineInstaller):
             return False
         return not is_install_incomplete(resolved)
 
+    def installed_files(self) -> Iterable[Path]:
+        for folder, _dirs, names in os.walk(self._venv_path):
+            for name in names:
+                yield Path(folder, name)
+
     def remove(self) -> bool:
         """Delete the Chatterbox venv. Returns True if anything was removed.
 
@@ -852,9 +1095,8 @@ class ChatterboxInstaller(EngineInstaller):
         and ``engines remove chatterbox_grandmom`` would refuse with
         "not installed" — a confusing UX gap.
         """
-        import shutil as _shutil
         if self._venv_path.exists():
-            _shutil.rmtree(self._venv_path, ignore_errors=False)
+            _delete_venv(self._venv_path)
             return True
         try:
             from src.launcher_bridge import resolve_chatterbox_python
@@ -878,9 +1120,28 @@ class ChatterboxInstaller(EngineInstaller):
         if not (venv_root / "pyvenv.cfg").is_file():
             return False
         if venv_root.exists() and venv_root.is_dir():
-            _shutil.rmtree(venv_root, ignore_errors=False)
+            _delete_venv(venv_root)
             return True
         return False
+
+    def has_leftovers(self) -> bool:
+        return self._venv_path.exists() and not self.is_installed()
+
+    def models_size(self) -> int:
+        size = 0
+        for folder, _names in _model_snapshots():
+            for path in folder.rglob("*"):
+                try:
+                    if path.is_file():
+                        size += path.stat().st_size
+                except OSError:
+                    pass
+        return size
+
+    def remove_models(self) -> None:
+        for folder, _names in _model_snapshots():
+            if folder.is_dir():
+                _delete_snapshot(folder)
 
     def force_reinstall(
         self,
@@ -909,17 +1170,22 @@ class ChatterboxInstaller(EngineInstaller):
         pip would otherwise consider a package "already satisfied". Used by
         :meth:`force_reinstall` (the ``engines repair`` path).
 
-        ``_allow_clean_rebuild`` (internal) lets a repair that still fails its
-        smoke test escalate ONCE to deleting the venv and rebuilding from
-        scratch — the only way to fix a corrupt torch, which the in-place
-        ``--force-reinstall`` does not touch. The recursive rebuild passes
-        ``False`` to stop further escalation.
+        ``_allow_clean_rebuild`` (internal) lets an install into an existing
+        environment that still fails its smoke test escalate ONCE to deleting
+        it and rebuilding from scratch — the only way to fix a corrupt torch,
+        which the in-place ``--force-reinstall`` does not touch. The recursive
+        rebuild passes ``False`` to stop further escalation.
         """
-        total = 6
+        total = INSTALL_STEPS
+        reused = force or self._venv_python.exists()
+        was_complete = not self._install_marker.exists()
+        if self._venv_python.exists():
+            # Offline, pip would fail after the engine was marked unusable.
+            self._require_network()
 
         # Step 1: Python 3.11
         progress_cb(
-            InstallProgress(1, total, "Varmistetaan Python 3.11")
+            InstallProgress(1, total, self._t("step_python"))
         )
         python_exe = self._ensure_python311(progress_cb, cancel_event)
 
@@ -929,16 +1195,15 @@ class ChatterboxInstaller(EngineInstaller):
         # Step 2: Create venv
         progress_cb(
             InstallProgress(
-                2, total, "Luodaan Python-ympäristö",
-                message=f"Kohde: {self._venv_path}",
+                2, total, self._t("step_venv"),
+                message=self._t("msg_target", path=self._venv_path),
             )
         )
-        venv_py = self._create_venv(python_exe, progress_cb)
-        # The venv exists now but its packages do not. Mark it incomplete so
-        # is_installed()/check_status() refuse to treat it as usable until the
-        # smoke test passes — this is what blocks a Convert against the
-        # half-built venv from looking like a working engine.
+        # Marked before anything in it changes: is_installed()/check_status()
+        # refuse to treat it as usable until the smoke test passes, which is
+        # what keeps a half-built venv from looking like a working engine.
         self._mark_incomplete()
+        venv_py = self._create_venv(python_exe, progress_cb)
 
         if cancel_event.is_set():
             return
@@ -946,11 +1211,16 @@ class ChatterboxInstaller(EngineInstaller):
         # Step 3: pip install
         progress_cb(
             InstallProgress(
-                3, total, "Asennetaan torch + chatterbox-tts",
-                message="Tämä voi kestää 15-30 minuuttia...",
+                3, total, self._t("step_packages"),
+                message=self._t("msg_takes_long"),
             )
         )
-        self._pip_install(venv_py, progress_cb, cancel_event, force=force)
+        # Forcing leaves out the dependencies of the pinned packages, so it is
+        # only for an environment that has them: not a new one, and not one
+        # whose install was cut off.
+        self._pip_install(
+            venv_py, progress_cb, cancel_event,
+            force=force and was_complete and self._kept_venv)
 
         if cancel_event.is_set():
             return
@@ -958,10 +1228,18 @@ class ChatterboxInstaller(EngineInstaller):
         # Step 4: Prefetch models
         progress_cb(
             InstallProgress(
-                4, total, "Ladataan AI-mallit",
-                message="Ladataan ~7 GB mallitiedostoja...",
+                4, total, self._t("step_models"),
+                message=self._t("msg_models"),
             )
         )
+        # Asked apart from the download, whose failure is one of the network.
+        broken = self._import_error(venv_py)
+        if broken is not None:
+            if reused and _allow_clean_rebuild and not cancel_event.is_set():
+                self._rebuild(progress_cb, cancel_event)
+                return
+            raise RuntimeError(
+                self._t("chatterbox_install_failed") + _why(broken))
         self._prefetch_models(venv_py, progress_cb, cancel_event)
 
         if cancel_event.is_set():
@@ -970,8 +1248,8 @@ class ChatterboxInstaller(EngineInstaller):
         # Step 5: Gemination patch + base-model revision pin
         progress_cb(
             InstallProgress(
-                5, total, "Sovelletaan korjaukset",
-                message="Korjataan suomen kielen gemination...",
+                5, total, self._t("step_patch"),
+                message=self._t("msg_patch"),
             )
         )
         self._apply_patch(progress_cb)
@@ -996,14 +1274,14 @@ class ChatterboxInstaller(EngineInstaller):
         # watching the install dialog, instead of much later mid-Convert.
         progress_cb(
             InstallProgress(
-                6, total, "Tarkistetaan asennus",
-                message="Yritetään ladata torch ja Chatterbox...",
+                6, total, self._t("step_check"),
+                message=self._t("msg_loading"),
             )
         )
         smoke_error = self._smoke_test(venv_py, cancel_event)
         if smoke_error is not None:
             if (
-                force and _allow_clean_rebuild
+                reused and _allow_clean_rebuild
                 and not cancel_event.is_set()
                 and _smoke_error_looks_like_corruption(smoke_error)
             ):
@@ -1015,36 +1293,13 @@ class ChatterboxInstaller(EngineInstaller):
                 # reinstalls torch too. (A non-corruption failure such as CUDA
                 # being unavailable is NOT rebuilt — see
                 # _smoke_error_looks_like_corruption.)
-                progress_cb(
-                    InstallProgress(
-                        6, total, "Rakennetaan ympäristö uudelleen",
-                        message=(
-                            "Korjaus ei riittänyt — asennetaan puhtaalta "
-                            "pöydältä."
-                        ),
-                    )
-                )
-                # Do NOT clear the marker first: let remove() delete it with the
-                # venv. If remove() fails (locked files — the very corruption
-                # case), the broken venv keeps its marker and still reads as
-                # incomplete; the rebuild's _mark_incomplete re-writes it.
-                try:
-                    self.remove()
-                except OSError:
-                    pass
-                self.install(
-                    progress_cb, cancel_event,
-                    force=False, _allow_clean_rebuild=False,
-                )
+                self._rebuild(progress_cb, cancel_event)
                 return
             progress_cb(
                 InstallProgress(
-                    6, total, "Asennus ei toimi",
+                    6, total, self._t("step_broken"),
                     error=smoke_error,
-                    message=(
-                        "Asennus valmistui mutta tarkistus epäonnistui. "
-                        "Lähetä alla oleva virhe kehittäjälle."
-                    ),
+                    message=self._t("msg_check_failed"),
                 )
             )
             return
@@ -1059,13 +1314,41 @@ class ChatterboxInstaller(EngineInstaller):
         # Install verified — clear the incomplete marker so the engine reports
         # ready.
         self._clear_incomplete()
+        from src.chatterbox_fast_decode import clear_markers
+
+        clear_markers(self._venv_path)
         progress_cb(
             InstallProgress(
-                6, total, "Valmis",
+                6, total, self._t("ready"),
                 done=True,
-                message="Chatterbox (Isoäiti + Grandmom) asennettu ja toimii.",
+                message=self._t("chatterbox_done"),
             )
         )
+
+    def _rebuild(
+        self, progress_cb: ProgressCallback, cancel_event: threading.Event,
+    ) -> None:
+        """Delete the environment and install once more, from nothing."""
+        progress_cb(InstallProgress(
+            INSTALL_STEPS, INSTALL_STEPS, self._t("step_rebuild"),
+            message=self._t("msg_rebuild")))
+        self.remove()
+        self.install(progress_cb, cancel_event, _allow_clean_rebuild=False)
+
+    def _import_error(self, venv_py: Path) -> Optional[str]:
+        """Why the model download cannot even start, or None when it can."""
+        result = _run_subprocess(
+            [str(venv_py), "-c", "from huggingface_hub import snapshot_download"])
+        return None if result.returncode == 0 else result.stdout
+
+    def _require_network(self) -> None:
+        """Raise when pip's package index cannot be reached."""
+        try:
+            urllib.request.urlopen("https://pypi.org/simple/pip/", timeout=20).close()
+        except urllib.error.HTTPError:
+            pass  # it answered
+        except OSError as exc:
+            raise RuntimeError(self._t("no_internet", error=exc)) from exc
 
     def _smoke_test(
         self,
@@ -1138,6 +1421,7 @@ class ChatterboxInstaller(EngineInstaller):
                 errors="replace",
                 bufsize=1,
                 env=isolated_python_env(),
+                **_NO_WINDOW,
             )
         except Exception as exc:
             return f"Smoke test could not run: {exc}"
@@ -1271,22 +1555,20 @@ class ChatterboxInstaller(EngineInstaller):
         if info.found and info.path:
             progress_cb(
                 InstallProgress(
-                    1, 5, "Python 3.11 löytyi",
-                    message=f"Polku: {info.path}",
+                    1, INSTALL_STEPS, self._t("step_python_found"),
+                    message=self._t("msg_path", path=info.path),
                 )
             )
             return info.path
 
         if sys.platform != "win32":
-            raise RuntimeError(
-                "Python 3.11 ei löytynyt. Asenna se manuaalisesti."
-            )
+            raise RuntimeError(self._t("python_missing"))
 
         # Download and install silently.
         progress_cb(
             InstallProgress(
-                1, 5, "Ladataan Python 3.11",
-                message=f"Ladataan python.org:sta (~{PYTHON_INSTALLER_SIZE_MB} MB)...",
+                1, INSTALL_STEPS, self._t("step_python_download"),
+                message=self._t("msg_python_download", mb=PYTHON_INSTALLER_SIZE_MB),
             )
         )
 
@@ -1300,8 +1582,8 @@ class ChatterboxInstaller(EngineInstaller):
                 installer_path,
                 progress_cb=progress_cb,
                 step=1,
-                total_steps=5,
-                step_label="Ladataan Python 3.11",
+                total_steps=INSTALL_STEPS,
+                step_label=self._t("step_python_download"),
                 cancel_event=cancel_event,
             )
 
@@ -1311,8 +1593,8 @@ class ChatterboxInstaller(EngineInstaller):
         # Silent install (per-user, no UAC).
         progress_cb(
             InstallProgress(
-                1, 5, "Asennetaan Python 3.11",
-                message="Hiljainen asennus käynnissä...",
+                1, INSTALL_STEPS, self._t("step_python_install"),
+                message=self._t("msg_python_install"),
             )
         )
         result = subprocess.run(
@@ -1334,6 +1616,8 @@ class ChatterboxInstaller(EngineInstaller):
         )
 
         if result.returncode != 0:
+            # An older version could keep a download that was cut short.
+            installer_path.unlink(missing_ok=True)
             raise RuntimeError(
                 _s("python_install_failed", self.ui_lang, code=result.returncode)
             )
@@ -1348,9 +1632,7 @@ class ChatterboxInstaller(EngineInstaller):
             )
             if known.exists():
                 return known
-            raise RuntimeError(
-                "Python 3.11 ei löytynyt asennuksen jälkeen"
-            )
+            raise RuntimeError(self._t("python_missing_after"))
         return info.path
 
     def _create_venv(
@@ -1358,18 +1640,30 @@ class ChatterboxInstaller(EngineInstaller):
         python_exe: Path,
         progress_cb: ProgressCallback,
     ) -> Path:
-        """Create or reuse the Chatterbox venv."""
-        if self._venv_python.exists():
-            progress_cb(
-                InstallProgress(
-                    2, 5, "Python-ympäristö löytyi",
-                    message=f"Käytetään olemassa olevaa: {self._venv_path}",
-                )
-            )
-            return self._venv_python
-
-        self._venv_path.parent.mkdir(parents=True, exist_ok=True)
+        """Create the Chatterbox venv, or reuse one whose Python works."""
         from src.launcher_bridge import isolated_python_env
+
+        self._kept_venv = False
+        if self._venv_python.exists():
+            if self._pip_works():
+                self._kept_venv = True
+                progress_cb(
+                    InstallProgress(
+                        2, INSTALL_STEPS, self._t("step_venv_found"),
+                        message=self._t("msg_reusing", path=self._venv_path),
+                    )
+                )
+                return self._venv_python
+            # Cut off while it was created, or its Python 3.11 is gone. No
+            # package install can fix that.
+            log.warning("Rebuilding %s: its Python does not start", self._venv_path)
+            self.remove()
+            self._mark_incomplete()
+        elif (self._venv_path / "Lib" / "site-packages").is_dir():
+            # The rest of a removal that a file in use stopped. pip would take
+            # its half-deleted packages for installed ones.
+            self.remove()
+            self._mark_incomplete()
 
         result = subprocess.run(
             [str(python_exe), "-m", "venv", str(self._venv_path)],
@@ -1379,16 +1673,27 @@ class ChatterboxInstaller(EngineInstaller):
             encoding="utf-8",
             errors="replace",
             env=isolated_python_env(),
+            **_NO_WINDOW,
         )
         if result.returncode != 0:
-            raise RuntimeError(
-                _s("venv_create_failed", self.ui_lang, err=result.stderr.strip())
-            )
+            err = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(self._t("venv_create_failed", err=err))
         if not self._venv_python.exists():
             raise RuntimeError(
-                f"Ympäristön python ei löytynyt: {self._venv_python}"
-            )
+                self._t("venv_python_missing", path=self._venv_python))
         return self._venv_python
+
+    def _pip_works(self) -> bool:
+        from src.launcher_bridge import isolated_python_env
+
+        try:
+            return subprocess.run(
+                [str(self._venv_python), "-m", "pip", "--version"],
+                capture_output=True, timeout=120, env=isolated_python_env(),
+                **_NO_WINDOW,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def _select_torch_build(
         self, installed: Optional[str] = None
@@ -1426,6 +1731,7 @@ class ChatterboxInstaller(EngineInstaller):
                 encoding="utf-8",
                 errors="replace",
                 timeout=60,
+                **_NO_WINDOW,
                 # The venv's own torch, as synthesis would import it.
                 env=isolated_python_env(),
             )
@@ -1464,8 +1770,8 @@ class ChatterboxInstaller(EngineInstaller):
             [str(venv_py), "-m", "pip", "install", "--upgrade", "pip"],
             progress_cb=progress_cb,
             step=3,
-            total_steps=5,
-            step_label="Päivitetään pip",
+            total_steps=INSTALL_STEPS,
+            step_label=self._t("step_pip"),
             cancel_event=cancel_event,
         )
 
@@ -1475,7 +1781,8 @@ class ChatterboxInstaller(EngineInstaller):
         installed = self._installed_torch_version(venv_py)
         build, build_msg = self._select_torch_build(installed)
         log.info("Chatterbox torch build: %s", build.local_version)
-        progress_cb(InstallProgress(3, 5, "Asennetaan torch", message=build_msg))
+        progress_cb(InstallProgress(
+            3, INSTALL_STEPS, self._t("step_torch"), message=build_msg))
 
         torch_cmd = [
             str(venv_py), "-m", "pip", "install",
@@ -1498,12 +1805,13 @@ class ChatterboxInstaller(EngineInstaller):
             torch_cmd,
             progress_cb=progress_cb,
             step=3,
-            total_steps=5,
-            step_label=f"Asennetaan torch {build.local_version}",
+            total_steps=INSTALL_STEPS,
+            step_label=self._t("step_torch_build", build=build.local_version),
             cancel_event=cancel_event,
         )
         if result.returncode != 0:
-            raise RuntimeError(_s("torch_install_failed", self.ui_lang))
+            raise RuntimeError(
+                self._t("torch_install_failed") + _why(result.stdout))
 
         if cancel_event.is_set():
             return
@@ -1536,12 +1844,13 @@ class ChatterboxInstaller(EngineInstaller):
             main_cmd,
             progress_cb=progress_cb,
             step=3,
-            total_steps=5,
-            step_label="Asennetaan chatterbox + riippuvuudet",
+            total_steps=INSTALL_STEPS,
+            step_label=self._t("step_chatterbox_deps"),
             cancel_event=cancel_event,
         )
         if result.returncode != 0:
-            raise RuntimeError(_s("chatterbox_install_failed", self.ui_lang))
+            raise RuntimeError(
+                self._t("chatterbox_install_failed") + _why(result.stdout))
 
         if chatterbox_separately and not cancel_event.is_set():
             chatterbox_pin = next(
@@ -1551,12 +1860,13 @@ class ChatterboxInstaller(EngineInstaller):
                 [str(venv_py), "-m", "pip", "install", "--no-deps", chatterbox_pin],
                 progress_cb=progress_cb,
                 step=3,
-                total_steps=5,
-                step_label="Asennetaan chatterbox",
+                total_steps=INSTALL_STEPS,
+                step_label=self._t("step_chatterbox"),
                 cancel_event=cancel_event,
             )
             if result.returncode != 0:
-                raise RuntimeError(_s("chatterbox_install_failed", self.ui_lang))
+                raise RuntimeError(
+                    self._t("chatterbox_install_failed") + _why(result.stdout))
 
     def _prefetch_models(
         self,
@@ -1567,31 +1877,22 @@ class ChatterboxInstaller(EngineInstaller):
         """Download HuggingFace model weights."""
         code_lines = ["from huggingface_hub import snapshot_download"]
         for repo_id, allow, revision in HF_REPOS:
-            if allow is None:
-                code_lines.append(
-                    f"snapshot_download({repo_id!r}, repo_type='model', "
-                    f"revision={revision!r})"
-                )
-            else:
-                allow_str = repr(list(allow))
-                code_lines.append(
-                    f"snapshot_download({repo_id!r}, repo_type='model', "
-                    f"allow_patterns={allow_str}, revision={revision!r})"
-                )
+            code_lines.append(
+                f"snapshot_download({repo_id!r}, repo_type='model', "
+                f"allow_patterns={list(allow)!r}, revision={revision!r})"
+            )
         code = "; ".join(code_lines)
 
         result = _run_subprocess(
             [str(venv_py), "-c", code],
             progress_cb=progress_cb,
             step=4,
-            total_steps=5,
-            step_label="Ladataan AI-mallit HuggingFacesta",
+            total_steps=INSTALL_STEPS,
+            step_label=self._t("step_models"),
             cancel_event=cancel_event,
         )
         if result.returncode != 0:
-            raise RuntimeError(
-                "Mallien lataus epäonnistui. Tarkista internet-yhteys."
-            )
+            raise RuntimeError(self._t("models_failed") + _why(result.stdout))
 
     def _apply_patch(self, progress_cb: ProgressCallback) -> None:
         """Apply Finnish gemination patch to alignment_stream_analyzer.py."""
@@ -1604,8 +1905,8 @@ class ChatterboxInstaller(EngineInstaller):
         if path is None:
             progress_cb(
                 InstallProgress(
-                    5, 5, "Korjaus ohitettu",
-                    message="alignment_stream_analyzer.py ei löytynyt",
+                    5, INSTALL_STEPS, self._t("patch_skipped"),
+                    message=self._t("msg_patch_missing"),
                 )
             )
             return
@@ -1621,8 +1922,8 @@ class ChatterboxInstaller(EngineInstaller):
         if new_window in original and new_guard in original:
             progress_cb(
                 InstallProgress(
-                    5, 5, "Korjaus jo sovellettu",
-                    message="Gemination-korjaus on jo paikallaan.",
+                    5, INSTALL_STEPS, self._t("patch_present"),
+                    message=self._t("msg_patch_present"),
                 )
             )
             return
@@ -1630,8 +1931,8 @@ class ChatterboxInstaller(EngineInstaller):
         if old_window not in original:
             progress_cb(
                 InstallProgress(
-                    5, 5, "Korjaus ohitettu",
-                    message="Lähdekoodia on muutettu upstreamissa.",
+                    5, INSTALL_STEPS, self._t("patch_skipped"),
+                    message=self._t("msg_patch_upstream"),
                 )
             )
             return
@@ -1644,8 +1945,8 @@ class ChatterboxInstaller(EngineInstaller):
         path.write_text(patched, encoding="utf-8")
         progress_cb(
             InstallProgress(
-                5, 5, "Korjaus sovellettu",
-                message="Gemination-korjaus asennettu.",
+                5, INSTALL_STEPS, self._t("patch_done"),
+                message=self._t("msg_patch_done"),
             )
         )
         # NOTE: the base-model revision pin is NOT applied here — install()

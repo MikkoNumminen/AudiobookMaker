@@ -13,15 +13,27 @@ separately via :func:`validate_pack_dir`.
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import os
 import re
 import shutil
 import tempfile
+import time
+import unicodedata
+import uuid
 import zipfile
+import zlib
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from src.file_moves import discard, move_into_place, part_path
+
+logger = logging.getLogger(__name__)
 
 VOICE_PACK_FORMAT_VERSION: int = 1
 VALID_TIERS: tuple[str, ...] = ("full_lora", "reduced_lora", "few_shot")
@@ -54,6 +66,13 @@ def _non_negative_int(value: Any) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def normalize_language(value: Any) -> str:
+    """"fi-FI", "fin" and "FI" are all "fi", the code the app uses."""
+    code = str(value or "").strip().lower().replace("_", "-").split("-")[0]
+    return {"fin": "fi", "finnish": "fi", "eng": "en", "english": "en"}.get(
+        code, code)
 
 
 @dataclass
@@ -93,7 +112,7 @@ class VoicePackMeta:
                 raise KeyError(key)
         return cls(
             name=str(data["name"]),
-            language=str(data["language"]),
+            language=normalize_language(data["language"]),
             tier=str(data["tier"]),
             tier_reason=str(data["tier_reason"]),
             total_source_minutes=float(data["total_source_minutes"]),
@@ -177,7 +196,7 @@ def validate_pack_dir(pack_dir: str | Path) -> list[str]:
 
     try:
         raw = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
         issues.append(f"meta.yaml parse error: {exc}")
         return issues
 
@@ -240,7 +259,7 @@ def load_pack(pack_dir: str | Path) -> VoicePack:
 
     try:
         raw = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
         raise VoicePackError(f"meta.yaml parse error in {pack_dir}: {exc}") from exc
 
     if not isinstance(raw, dict):
@@ -288,7 +307,7 @@ def load_pack(pack_dir: str | Path) -> VoicePack:
 def list_packs(root: str | Path | None = None) -> list[VoicePack]:
     """Scan a voice-packs root and return every valid pack inside.
 
-    Invalid pack subdirectories are skipped silently; the UI surfaces them
+    Invalid pack subdirectories are skipped and logged; the UI surfaces them
     via a separate :func:`validate_pack_dir` health-check pass. Returned
     packs are sorted by lowercased display name.
     """
@@ -299,11 +318,13 @@ def list_packs(root: str | Path | None = None) -> list[VoicePack]:
 
     packs: list[VoicePack] = []
     for child in root_path.iterdir():
-        if not child.is_dir():
+        # A dot marks a folder that staged_folder was still filling.
+        if not child.is_dir() or child.name.startswith("."):
             continue
         try:
             packs.append(load_pack(child))
-        except (FileNotFoundError, VoicePackError):
+        except (FileNotFoundError, VoicePackError) as exc:
+            logger.warning("Skipping voice pack %s: %s", child.name, exc)
             continue
 
     packs.sort(key=lambda p: p.meta.name.lower())
@@ -317,15 +338,85 @@ _SLUG_COLLAPSE_RE = re.compile(r"_+")
 def _slugify(name: str) -> str:
     """Turn a display name into a filesystem-safe folder slug.
 
-    Lowercases, replaces any run of non-``[a-z0-9_-]`` characters with a
-    single underscore, collapses repeats, and strips leading/trailing
-    underscores. Falls back to ``'voice-pack'`` if the result is empty.
+    Drops accents (``ä`` becomes ``a``), lowercases, replaces any run of
+    non-``[a-z0-9_-]`` characters with a single underscore, collapses
+    repeats, and strips leading/trailing underscores. Falls back to
+    ``'voice-pack'`` if the result is empty.
     """
 
-    lowered = name.strip().lower()
-    cleaned = _SLUG_CLEAN_RE.sub("_", lowered)
+    folded = unicodedata.normalize("NFKD", name)
+    ascii_only = folded.encode("ascii", "ignore").decode("ascii")
+    return _clean_slug(ascii_only)
+
+
+def _clean_slug(name: str) -> str:
+    cleaned = _SLUG_CLEAN_RE.sub("_", name.strip().lower())
     collapsed = _SLUG_COLLAPSE_RE.sub("_", cleaned).strip("_")
     return collapsed or "voice-pack"
+
+
+def _install_slug(root: Path, meta: VoicePackMeta) -> str:
+    """The folder name for a pack: its own folder if it is installed already.
+
+    Two voices can lead to the same slug (``Mäki`` and ``Maki``, or one
+    voice's Finnish and English packs); the later one gets a number.
+    """
+    def is_same_voice(slug: str) -> bool:
+        try:
+            other = load_pack(root / slug).meta
+        except (FileNotFoundError, VoicePackError):
+            return False
+        return (other.name, other.language) == (meta.name, meta.language)
+
+    def is_taken(slug: str) -> bool:
+        """What a failed import left is not. A pack that only cannot be read
+        is: one wrong character in meta.yaml must not cost the training."""
+        folder = root / slug
+        return not validate_pack_dir(folder) or any(
+            path.is_file() for pattern in (
+                "adapter.pt", "adapter_model*", "reference.wav")
+            for path in folder.glob(pattern))
+
+    slug = _slugify(meta.name)
+    # Versions up to 3.24 did not drop accents.
+    own = {slug, _clean_slug(meta.name)}
+    numbered = sorted(
+        (int(match[1]), folder.name) for folder in root.glob(f"{slug}_*")
+        if (match := re.fullmatch(rf"{re.escape(slug)}_(\d+)", folder.name)))
+    for candidate in [*sorted(own), *(name for _n, name in numbered)]:
+        if is_same_voice(candidate):
+            return candidate
+    candidate, number = slug, 2
+    while is_taken(candidate):
+        candidate, number = f"{slug}_{number}", number + 1
+    return candidate
+
+
+@contextlib.contextmanager
+def staged_folder(destination: Path) -> Iterator[Path]:
+    """Yield an empty folder that takes *destination*'s place at the end.
+
+    The old folder stays as it is until the new one is complete, so the new
+    contents may come from it, and a full disk cannot leave half a pack.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    mark = uuid.uuid4().hex[:8]
+    new = destination.parent / f".new_{mark}"
+    old = destination.parent / f".old_{mark}"
+    new.mkdir()
+    try:
+        yield new
+        if destination.exists():
+            os.replace(destination, old)
+        try:
+            os.replace(new, destination)
+        except OSError:
+            if old.exists():
+                os.replace(old, destination)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
 
 
 def install_pack(
@@ -338,9 +429,10 @@ def install_pack(
     """Copy a voice pack from ``source_dir`` into ``root`` and load it.
 
     The destination folder name is ``rename_to`` if given, otherwise a slug
-    derived from ``meta.name``. If the destination already exists and
-    ``overwrite`` is False, :class:`FileExistsError` is raised. If the
-    source is not a valid pack, :class:`VoicePackError` is raised.
+    derived from ``meta.name``. If a valid pack is already there and
+    ``overwrite`` is False, :class:`FileExistsError` is raised; what a failed
+    import left behind is replaced. If the source is not a valid pack,
+    :class:`VoicePackError` is raised.
     """
 
     source_path = Path(source_dir)
@@ -356,19 +448,19 @@ def install_pack(
     root_path = Path(root) if root is not None else default_voice_packs_root()
     root_path.mkdir(parents=True, exist_ok=True)
 
-    slug = rename_to if rename_to is not None else _slugify(source_pack.meta.name)
-    if not slug:
-        slug = "voice-pack"
+    if rename_to is not None:
+        slug = rename_to or "voice-pack"
+    else:
+        slug = _install_slug(root_path, source_pack.meta)
     destination = root_path / slug
 
-    if destination.exists():
-        if not overwrite:
-            raise FileExistsError(
-                f"voice pack destination already exists: {destination}"
-            )
-        shutil.rmtree(destination)
+    if destination.exists() and not overwrite and not validate_pack_dir(destination):
+        raise FileExistsError(
+            f"voice pack destination already exists: {destination}"
+        )
 
-    shutil.copytree(source_path, destination)
+    with staged_folder(destination) as new:
+        shutil.copytree(source_path, new, dirs_exist_ok=True)
     return load_pack(destination)
 
 
@@ -419,13 +511,43 @@ def export_pack(pack_dir: str | Path, out_path: str | Path | None = None) -> Pat
 
     # Sort for a deterministic archive layout (helps reproducible bytes and
     # makes the member order predictable in tests).
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path in sorted(pack_dir.rglob("*")):
-            if not file_path.is_file():
-                continue
-            arcname = Path(slug) / file_path.relative_to(pack_dir)
-            zf.write(file_path, arcname.as_posix())
+    # Listed before the archive exists: written into the pack's own folder, it
+    # would otherwise pack itself without end.
+    files = [
+        p for p in sorted(pack_dir.rglob("*"))
+        if p.is_file() and not (out_path.exists() and p.samefile(out_path))
+    ]
+    # Under a temporary name first: an export that fails must not cost the
+    # archive that was made earlier.
+    part = part_path(out_path)
+    try:
+        with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED,
+                             strict_timestamps=False) as zf:
+            for file_path in files:
+                arcname = Path(slug) / file_path.relative_to(pack_dir)
+                zf.write(file_path, arcname.as_posix())
+        move_into_place(part, out_path)
+    finally:
+        discard(part)
     return out_path
+
+
+def _extract_with_times(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """Unpack, and give every file the time it has in the archive.
+
+    The finished parts of a book are kept under names made from the voice,
+    file times included. A pack imported again from the same archive must be
+    the same voice, or an unfinished book would start over.
+    """
+    for info in zf.infolist():
+        path = zf.extract(info, dest_dir)
+        if info.is_dir():
+            continue
+        try:
+            when = time.mktime((*info.date_time, 0, 0, -1))
+            os.utime(path, (when, when))
+        except (ValueError, OverflowError, OSError):
+            pass  # no usable time in the archive
 
 
 def _extract_pack_archive(zip_path: str | Path, dest_dir: str | Path) -> Path:
@@ -441,22 +563,26 @@ def _extract_pack_archive(zip_path: str | Path, dest_dir: str | Path) -> Path:
 
     zip_path = Path(zip_path)
     dest_dir = Path(dest_dir)
-    dest_root = dest_dir.resolve()
 
     try:
         with zipfile.ZipFile(zip_path) as zf:
             for member in zf.namelist():
                 # Reject absolute paths and parent-dir escapes before extracting.
-                target = (dest_root / member).resolve()
-                try:
-                    target.relative_to(dest_root)
-                except ValueError as exc:
+                # As text only: asking Windows to resolve "//server/share/x"
+                # connects to that server.
+                parts = re.split(r"[/\\]", member)
+                if not parts[0] or ".." in parts or ":" in member:
                     raise VoicePackError(
                         f"unsafe path in voice pack archive: {member!r}"
-                    ) from exc
-            zf.extractall(dest_dir)
-    except zipfile.BadZipFile as exc:
-        raise VoicePackError(f"not a valid zip archive: {zip_path}") from exc
+                    )
+            _extract_with_times(zf, dest_dir)
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise VoicePackError(
+            f"not a valid zip archive, or a damaged one: {zip_path}"
+        ) from exc
+    except (RuntimeError, NotImplementedError) as exc:
+        # A password, or a compression method Python does not have.
+        raise VoicePackError(f"cannot unpack {zip_path}: {exc}") from exc
 
     meta_files = sorted(dest_dir.rglob("meta.yaml"), key=lambda p: len(p.parts))
     if not meta_files:

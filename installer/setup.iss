@@ -107,14 +107,27 @@ DisableReadyPage=no
 ; Show an "Installation finished" page at the end.
 DisableFinishedPage=no
 
-; Prompt the user before cancelling if they click the X button mid-install.
-; This prevents accidental aborts.
-CloseApplications=yes
+; End the programs that keep our files open, also without their consent. An
+; engine left behind by an app that was closed during a conversion does not
+; answer a polite request, and the silent install stopped halfway.
+CloseApplications=force
+
+; The person may have moved the app folder and left a junction in its place.
+; Inno Setup 6.7 refuses to pass through one. This installer runs with the
+; person's own rights, so the guard protects nothing here.
+#if Ver >= 0x06070000
+RedirectionGuard=no
+#endif
 
 ; Named mutex used by the app's single-instance guard (src/single_instance.py).
 ; When running with /VERYSILENT, Inno Setup uses this to wait for the app
 ; to exit before overwriting files — prevents "file in use" failures.
 AppMutex=AudiobookMaker_SingleInstance
+
+; Held by this installer while it runs. An app opened by hand during an update
+; sees it and closes again, instead of locking the files being replaced
+; (src/process_lock.py, src/main.py).
+SetupMutex=AudiobookMaker_Setup
 
 ; Restart the application after installation if it was running beforehand
 ; and had to be closed.
@@ -160,6 +173,14 @@ Name: "desktopicon";       \
 ; -----------------------------------------------------------------------------
 ; [Files] — Files to copy to the installation directory
 ; -----------------------------------------------------------------------------
+[InstallDelete]
+; Up to 3.24.x the OCR programs were in _internal itself. They are in
+; _internal\ocr now; the old copies are about 80 MB that nothing uses.
+Type: files; Name: "{app}\_internal\tesseract.exe"
+Type: files; Name: "{app}\_internal\gswin64c.exe"
+Type: files; Name: "{app}\_internal\gsdll64.dll"
+Type: filesandordirs; Name: "{app}\_internal\tessdata"
+
 [Files]
 
 ; Copy the entire PyInstaller output folder (dist\AudiobookMaker\) into the
@@ -173,7 +194,23 @@ Name: "desktopicon";       \
 ;   createallsubdirs  — recreate the original sub-folder structure
 Source: "..\dist\AudiobookMaker\*"; \
   DestDir: "{app}"; \
+  Excludes: "\_internal\assets\icon.png,\_internal\build_stamp.txt"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
+
+; The update splash of every version up to 3.24.4 keeps this picture open while
+; the silent install runs. Replacing it fails there, and Setup then aborts
+; halfway (exit code 5), so an update must never write over it. A changed
+; picture needs a new file name.
+Source: "..\dist\AudiobookMaker\_internal\assets\icon.png"; \
+  DestDir: "{app}\_internal\assets"; \
+  Flags: onlyifdoesntexist
+
+; Keep this entry last. The app compares the stamp with its own version to
+; notice a half-finished update (detect_inconsistent_install), so the new stamp
+; may only arrive after every other file.
+Source: "..\dist\AudiobookMaker\_internal\build_stamp.txt"; \
+  DestDir: "{app}\_internal"; \
+  Flags: ignoreversion
 
 
 ; -----------------------------------------------------------------------------
@@ -209,7 +246,9 @@ Name: "{autodesktop}\AudiobookMaker"; \
 ; Offer to launch AudiobookMaker immediately after installation completes.
 ; The "postinstall" flag adds a checkbox on the final wizard page.
 ; "skipifsilent" skips this step during silent (/SILENT or /VERYSILENT) installs.
+; --installed: open although this installer is still running.
 Filename: "{app}\AudiobookMaker.exe"; \
+  Parameters: "--installed"; \
   Description: "{cm:LaunchProgram,AudiobookMaker}"; \
   Flags: nowait postinstall skipifsilent
 
@@ -251,6 +290,9 @@ Root: HKCU; \
 ; {app} directly and MUST survive uninstall / reinstall.
 Type: files; Name: "{app}\*.log"
 Type: files; Name: "{app}\*.tmp"
+; Written by the engine's Python when it uses the app's modules.
+Type: filesandordirs; Name: "{app}\_internal\src\__pycache__"
+Type: filesandordirs; Name: "{app}\_internal\scripts\__pycache__"
 
 
 ; -----------------------------------------------------------------------------

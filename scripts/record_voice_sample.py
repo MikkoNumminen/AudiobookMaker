@@ -46,6 +46,7 @@ import platform as _plat
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -366,7 +367,8 @@ def list_input_devices() -> str:
         cmd += ["-list_devices", "true", "-i", "dummy"]
     else:
         cmd += ["-list_devices", "true", "-i", "default"]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                          errors="replace")
     # ffmpeg writes the list to stderr; stdout is empty.
     return proc.stderr
 
@@ -476,11 +478,17 @@ def synthesize_with_cloned_voice(
     if not CHATTERBOX_SCRIPT.exists():
         raise RuntimeError(f"{CHATTERBOX_SCRIPT} not found.")
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
+    # A chapter is longer than a Windows command line may be.
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".txt", encoding="utf-8", delete=False
+    ) as fh:
+        fh.write(text)
+    text_file = Path(fh.name)
     cmd = [
         str(venv_py),
         str(CHATTERBOX_SCRIPT),
-        "--text",
-        text,
+        "--text-file",
+        str(text_file),
         "--ref-audio",
         str(ref_wav),
         "--output",
@@ -492,7 +500,10 @@ def synthesize_with_cloned_voice(
         str(chunk_chars),
     ]
     print(f"▶ running Chatterbox: {' '.join(cmd)}")
-    return subprocess.run(cmd).returncode
+    try:
+        return subprocess.run(cmd).returncode
+    finally:
+        text_file.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +666,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     if args.list_devices:
         print(list_input_devices())
@@ -698,8 +712,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Optional: auto-trim leading/trailing silence.
     if not args.skip_trim:
-        trimmed = apply_trim(clip_path)
-        print(f"  auto-trimmed leading/trailing silence → {trimmed}")
+        # The user's own recording is not ours to change.
+        out_path = (args.output or _timestamped_wav()) if args.use_existing else None
+        clip_path = apply_trim(clip_path, out_path)
+        print(f"  auto-trimmed leading/trailing silence → {clip_path}")
 
     # Preflight.
     if not args.skip_preflight:

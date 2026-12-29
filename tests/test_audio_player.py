@@ -28,6 +28,7 @@ def fake_pygame(monkeypatch):
             load=MagicMock(),
             play=MagicMock(),
             stop=MagicMock(),
+            unload=MagicMock(),
             get_busy=MagicMock(return_value=False),
         ),
     )

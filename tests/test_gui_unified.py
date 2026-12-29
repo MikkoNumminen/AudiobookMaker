@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src.launcher_bridge import ProgressEvent
 from src.tts_base import (
     EngineStatus,
     TTSEngine,
@@ -112,7 +113,7 @@ class TestRunningFlagNoOps:
         # Deliberately arrange invalid state so that any real validation
         # path would fire an error — the running-flag guard must short
         # circuit before we reach any of those branches.
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -127,7 +128,7 @@ class TestRunningFlagNoOps:
         self, mock_info, mock_error, app,
     ):
         app._synth_running = True
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -142,7 +143,7 @@ class TestRunningFlagNoOps:
         self, mock_info, mock_error, app,
     ):
         app._listening = True
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -157,7 +158,7 @@ class TestRunningFlagNoOps:
         self, mock_info, mock_error, app,
     ):
         app._synth_running = True
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -177,7 +178,7 @@ class TestSampleValidationGaps:
     @patch("tkinter.messagebox.showerror")
     def test_sample_placeholder_text_counts_as_empty(self, mock_error, app):
         """Placeholder text in text mode must be treated as empty input."""
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app._text_has_placeholder = True
         app.update_idletasks()
 
@@ -207,7 +208,7 @@ class TestSampleValidationGaps:
                 break
         app.update_idletasks()
 
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Riittävän pitkä näyteteksti testiä varten.")
@@ -242,11 +243,12 @@ class TestSampleTruncation:
         class _FakeEngine:
             display_name = "Fake"
             uses_subprocess = False
+            supports_voice_cloning = False
 
             def check_status(self):
                 return EngineStatus(available=True)
 
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         long_text = (
             ("alku " * 30)
@@ -262,11 +264,11 @@ class TestSampleTruncation:
              patch.object(app, "_current_engine", return_value=_FakeEngine()), \
              patch.object(app, "_current_voice", return_value=fake_voice), \
              patch.object(app, "_save_current_config"), \
-             patch.object(app, "_start_inprocess_engine") as mock_start:
+             patch.object(app, "_run_inprocess") as mock_start:
             app._on_sample_click()
 
         mock_start.assert_called_once()
-        text_override = mock_start.call_args.kwargs["text_override"]
+        text_override = mock_start.call_args.args[0].input_text
         assert 0 < len(text_override) <= 500, (
             f"Expected 1..500 chars, got {len(text_override)}"
         )
@@ -290,7 +292,7 @@ class TestConvertTextModeBypassesPdfCheck:
         'no_pdf' error — the PDF check is only active when the Kirja
         tab is selected.
         """
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app._pdf_path = None
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Jokin mielekäs teksti muunnosta varten.")
@@ -343,7 +345,7 @@ class TestSampleRunFlag:
         app._sample_output_path = "leftover.mp3"
 
         # Arrange a failing path so we exit quickly after the reset.
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -364,11 +366,12 @@ class TestSampleRunFlag:
         class _FakeEngine:
             display_name = "Fake"
             uses_subprocess = False
+            supports_voice_cloning = False
 
             def check_status(self):
                 return EngineStatus(available=True)
 
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert(
@@ -383,7 +386,7 @@ class TestSampleRunFlag:
              patch.object(app, "_current_voice", return_value=fake_voice), \
              patch.object(app, "_save_current_config"), \
              patch.object(app, "_set_running_state"), \
-             patch.object(app, "_start_inprocess_engine"):
+             patch.object(app, "_run_inprocess"):
             app._on_sample_click()
 
         assert app._is_sample_run is True
@@ -450,6 +453,151 @@ class TestChunkCharsVisibility:
         assert app._chunk_chars_label.grid_info() != {}, (
             "chunk-chars label must be visible when Chatterbox is selected"
         )
+
+
+def _select_engine(app, engine_id: str, engine_cls) -> None:
+    """Pick an engine the way a click does, whatever ran before."""
+    if engine_id not in _REGISTRY:
+        _REGISTRY[engine_id] = engine_cls
+    app._populate_engine_list()
+    display = next(d for d, e in app._engine_display_to_id.items() if e == engine_id)
+    app._engine_cb.set(display)
+    app._refresh_voice_list()
+    app.update_idletasks()
+
+
+class TestSpeedReachesSynthesis:
+    """The dropdown used to be saved to the config and never used."""
+
+    @pytest.fixture
+    def edge(self, app):
+        from src.tts_edge import EdgeTTSEngine
+
+        _select_engine(app, "edge", EdgeTTSEngine)
+        app._set_speed_label("Nopea (+25%)" if app._ui_lang == "fi" else "Fast (+25%)")
+        yield app
+        app._set_speed_label("Normaali" if app._ui_lang == "fi" else "Normal")
+
+    def test_convert_passes_the_rate(self, edge, tmp_path):
+        with patch("src.gui_unified.threading.Thread") as thread:
+            edge._start_inprocess_engine("edge", text_override="hei",
+                                         output_path_override=str(tmp_path / "o.mp3"))
+        assert thread.call_args.kwargs["args"][0].rate == "+25%"
+
+    def test_voice_test_passes_the_rate(self, edge):
+        with patch("src.gui_unified.threading.Thread") as thread:
+            edge._on_test_voice()
+        edge._testing_voice = False
+        edge._test_btn.configure(state="normal")
+        with patch("src.tts_edge.EdgeTTSEngine.synthesize", autospec=True) as synth, \
+             patch.object(edge, "_safe_play_sample"), patch.object(edge, "after"):
+            edge._test_voice_worker(*thread.call_args.kwargs["args"])
+        assert synth.call_args.kwargs["rate"] == "+25%"
+
+    def test_greyed_out_for_an_engine_that_ignores_it(self, edge):
+        """And the choice survives: a disabled combobox drops set() calls."""
+        from src.tts_piper import PiperTTSEngine
+
+        assert edge._speed_cb.cget("state") == "readonly"
+        _select_engine(edge, "piper", PiperTTSEngine)
+        assert edge._speed_cb.cget("state") == "disabled"
+        normal = "Normaali" if edge._ui_lang == "fi" else "Normal"
+        edge._set_speed_label(normal)
+        assert edge._speed_cb.get() == normal
+        assert edge._speed_cb.cget("state") == "disabled"
+
+
+class TestNoNewWorkDuringAnUpdate:
+    @pytest.mark.parametrize("click", ["_on_convert_click", "_on_sample_click"])
+    def test_refused(self, app, click):
+        app._updating = object()
+        try:
+            with patch("src.gui_unified.messagebox.showinfo") as info, \
+                 patch.object(app, "_set_running_state") as start:
+                getattr(app, click)()
+        finally:
+            app._updating = None
+        info.assert_called_once()
+        start.assert_not_called()
+
+
+class TestOneMp3PerChapter:
+    """The Output dropdown used to change nothing but the saved path."""
+
+    CHAPTERS = ("Yksi MP3 per luku", "One MP3 per chapter")
+
+    @pytest.fixture
+    def per_chapter(self, app):
+        from src.tts_edge import EdgeTTSEngine
+
+        _select_engine(app, "edge", EdgeTTSEngine)
+        app._output_mode_cb.set(self.CHAPTERS[app._ui_lang == "en"])
+        app._last_playable_path = None
+        yield app
+        app._output_mode_cb.set("Yksi MP3" if app._ui_lang == "fi" else "Single MP3")
+        app._last_playable_path = None
+
+    def _request(self, app, **kwargs):
+        with patch("src.gui_unified.threading.Thread") as thread:
+            app._start_inprocess_engine("edge", **kwargs)
+        return thread.call_args.kwargs["args"][0]
+
+    def test_convert_asks_for_chapters_in_a_folder(self, per_chapter, tmp_path):
+        per_chapter._output_path = str(tmp_path / "book.mp3")
+        request = self._request(per_chapter)
+        assert request.output_mode == "per-chapter"
+        assert request.output_path == str(tmp_path / "book.mp3")
+        assert request.pick_folder is True  # next to it, when the book is read
+
+    def test_a_sample_is_still_one_file(self, per_chapter, tmp_path):
+        sample = str(tmp_path / "book_sample.mp3")
+        request = self._request(per_chapter, text_override="hei",
+                                output_path_override=sample)
+        assert (request.output_mode, request.output_path) == ("single", sample)
+
+    def test_picking_a_folder_still_plans_a_file(self, per_chapter, tmp_path):
+        with patch("src.gui_unified.filedialog.askdirectory",
+                   return_value=str(tmp_path)):
+            per_chapter._browse_output()
+        assert per_chapter._output_path == str(tmp_path / "texttospeech_1.mp3")
+
+    def test_an_engine_that_cannot_makes_one_file(self, per_chapter, tmp_path):
+        from src.tts_piper import PiperTTSEngine
+
+        _select_engine(per_chapter, "piper", PiperTTSEngine)
+        per_chapter._output_path = str(tmp_path / "book.mp3")
+        assert self._request(per_chapter).output_mode == "single"
+
+    def test_the_whole_run_from_events(self, per_chapter, tmp_path):
+        """Progress covers the book, and Listen and Open folder find the MP3s."""
+        folder = tmp_path / "book"
+        folder.mkdir()
+        app = per_chapter
+        app._output_path = str(tmp_path / "book.mp3")
+        app._chatterbox_runner = None
+        app._set_running_state()
+        app._event_queue.put(ProgressEvent(
+            kind="chunk", total_done=1, total_chunks=2, chapter_idx=1, chapter_total=2))
+        app._pump_events()
+        assert app._progress_bar.get() == pytest.approx(0.75)
+        assert app._status_label_val.cget("text") == "2/2"
+
+        for n, name in enumerate(("01_Eka.mp3", "02_Toka.mp3")):
+            (folder / name).write_bytes(b"x" * 2048)
+            app._event_queue.put(ProgressEvent(
+                kind="chapter_done", output_path=str(folder / name),
+                chapter_idx=n, chapter_total=2))
+        app._event_queue.put(ProgressEvent(kind="done", output_path=str(folder)))
+        app._pump_events()
+
+        assert app._synth_running is False
+        assert app._last_playable_path == str(folder / "01_Eka.mp3")
+        assert app._output_path == str(tmp_path / "book.mp3")
+        assert not Path(app._output_path).exists(), "no chapter is copied there"
+        with patch("src.gui_unified.sys.platform", "win32"), \
+             patch("src.gui_unified.os.startfile", create=True) as opened:
+            app._open_output_folder()
+        opened.assert_called_once_with(folder)
 
 
 class TestProgressBarVisibilityLifecycle:
@@ -598,7 +746,7 @@ class TestChatterboxFinalizePreservesNestedCache:
         src_mp3.write_bytes(b"fake mp3")
         dst_flat = tmp_path / "sample_flat.mp3"
 
-        app._chatterbox_last_mp3 = "book_stem/01_Text.mp3"
+        app._chatterbox_last_mp3 = str(src_mp3)
         app._is_sample_run = True
         app._sample_output_path = str(dst_flat)
         app._chatterbox_runner = SimpleNamespace(out_dir=str(out_root))
@@ -696,6 +844,9 @@ class TestEngineRowRepairButton:
         def get_steps(self):
             return []
 
+        def has_leftovers(self):
+            return False
+
     def test_installed_engine_shows_repair_and_uninstall(self, app):
         view = app._settings_view
         view._build_installer_row(self._FakeInstaller("fake_installed", True), 0)
@@ -732,7 +883,7 @@ class TestConvertBlockedDuringInstall:
     def test_convert_blocked_while_engine_installing(self, app, tmp_path):
         # Valid text input + the default selected engine so the install guard
         # (which sits after engine resolution) is actually reached.
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Riittävän pitkä testiteksti muunnosta varten.")

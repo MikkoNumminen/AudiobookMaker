@@ -38,7 +38,7 @@ import statistics
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
-from chunk_paths import chunk_wav_path  # noqa: E402
+from chunk_paths import narrated_chunks  # noqa: E402
 import sys
 from pathlib import Path
 
@@ -78,16 +78,14 @@ def wav_seconds(path: Path) -> float:
     return info.frames / info.samplerate
 
 
-def analyse(work: Path, texts: list[str], language: str = "fi"
-            ) -> tuple[float, list[dict]]:
+def analyse(pairs: list[tuple[str, Path]]) -> tuple[float, list[dict]]:
     """Return (median_rate, rows). Rows carry per-chunk rate + flag."""
     rows = []
-    for i, t in enumerate(texts):
-        wav = chunk_wav_path(work, i, texts, language)
+    for i, (t, wav) in enumerate(pairs):
         if not wav.exists():
             continue
         secs = wav_seconds(wav)
-        rows.append({"chunk": i, "chars": len(t), "secs": secs,
+        rows.append({"chunk": i, "chars": len(t), "secs": secs, "wav": wav,
                      "rate": secs / max(1, len(t)), "text": t})
     if not rows:
         return 0.0, []
@@ -108,13 +106,24 @@ def transcribe(wav: Path, language: str) -> str:
     return " ".join(s.text.strip() for s in segs)
 
 
+def _read_text(path: Path) -> str:
+    sys.path.insert(0, str(_repo_root()))
+    from src.tts_chunking import read_text_file
+
+    return read_text_file(path)
+
+
 def verify_one(mod, work: Path, text_file: Path, language: str,
                chunk_chars: int, do_transcribe: bool) -> bool:
-    texts = chunk_texts(mod, text_file.read_text(encoding="utf-8"),
-                        language, chunk_chars)
-    median, rows = analyse(work, texts)
-    if not rows:
-        print(f"  !! no chunk WAVs under {work / '.chunks'}")
+    pairs = narrated_chunks(
+        work,
+        lambda: chunk_texts(mod, _read_text(text_file),
+                            language, chunk_chars),
+        mod, language)
+    median, rows = analyse(pairs)
+    if len(rows) < len(pairs) or not rows:
+        print(f"  !! {len(pairs) - len(rows)} of {len(pairs)} chunk WAVs are "
+              f"missing under {work / '.chunks'}")
         return False
 
     short = [r for r in rows if r["short"]]
@@ -125,14 +134,14 @@ def verify_one(mod, work: Path, text_file: Path, language: str,
         print(f"    chunk{r['chunk']:04d} {r['rate']:.4f} s/char "
               f"(short ~{(1 - r['rate'] / median) * 100:.0f}%)")
         if do_transcribe:
-            wav = chunk_wav_path(work, r['chunk'], [x['text'] for x in rows], language)
+            wav = r["wav"]
             print(f"      TEXT : {r['text']}")
             print(f"      HEARD: {transcribe(wav, language)}")
 
     if do_transcribe and not short:
         # English hides its failures; sample the slowest few regardless.
         for r in sorted(rows, key=lambda x: x["rate"])[:2]:
-            wav = chunk_wav_path(work, r['chunk'], [x['text'] for x in rows], language)
+            wav = r["wav"]
             print(f"    spot-check chunk{r['chunk']:04d}")
             print(f"      TEXT : {r['text']}")
             print(f"      HEARD: {transcribe(wav, language)}")
@@ -149,14 +158,15 @@ def main() -> int:
     ap.add_argument("--root", help="Output root; verifies every work dir under it.")
     ap.add_argument("--texts", help="Source tree with <lang>/ subdirs, for --root.")
     ap.add_argument("--chunk-chars", type=int, default=200,
-                    help="MUST match what the conversion used, or the chunk "
-                         "boundaries will not line up.")
+                    help="Only for a narration without chunk_order.json: what "
+                         "the conversion used.")
     ap.add_argument("--transcribe", action="store_true",
                     help="Run Whisper on outliers. Needs .venv-chatterbox.")
     args = ap.parse_args()
 
     mod = _load_runner(_repo_root())
     jobs = []
+    unchecked = []  # work folders without a source text of the same name
 
     if args.work:
         if not (args.text and args.language):
@@ -171,10 +181,14 @@ def main() -> int:
                 txt = text_root / lang_dir.name / f"{work.name}.txt"
                 if txt.exists():
                     jobs.append((work, txt, lang_dir.name))
+                else:
+                    unchecked.append(work)
     else:
         ap.error("pass --work or --root")
 
-    clean = True
+    clean = not unchecked
+    for work in unchecked:
+        print(f"NOT CHECKED: {work} (no text of that name under --texts)")
     for work, txt, lang in jobs:
         print(f"{lang}/{work.name}")
         if not verify_one(mod, work, txt, lang, args.chunk_chars,

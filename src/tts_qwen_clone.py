@@ -137,13 +137,17 @@ class QwenVoiceCloneEngine(QwenEngineBase):
 
     # --- voices --------------------------------------------------------- #
     # Cloning has no fixed catalogue: the "voice" is whatever reference clip the
-    # caller supplies. So no preset voices and no default voice.
+    # caller supplies. One entry stands for it, because the app and the CLI
+    # start nothing without a voice.
 
     def list_voices(self, language: str) -> list[Voice]:
-        return []
+        if language not in self.supported_languages():
+            return []
+        return [Voice(id="reference", display_name="From the reference recording",
+                      language=language)]
 
     def default_voice(self, language: str) -> Optional[str]:
-        return None
+        return next((voice.id for voice in self.list_voices(language)), None)
 
     # --- per-mode hooks ------------------------------------------------- #
 

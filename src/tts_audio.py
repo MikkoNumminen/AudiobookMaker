@@ -9,11 +9,14 @@ when pydub built the combined PCM buffer in RAM).
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 from pydub import AudioSegment
+
+from src.file_moves import KeptPartError, discard, move_into_place, part_path
 
 
 class AudioFormatMismatch(Exception):
@@ -101,6 +104,28 @@ def _concat_escape(path: Path) -> str:
     return str(path).replace("\\", "/").replace("'", r"'\''")
 
 
+def is_playable(path: str) -> bool:
+    """True when the whole file can be decoded."""
+    try:
+        return len(_load_audio_with_retry(path)) > 0
+    except Exception:
+        return False
+
+
+def can_decode() -> bool:
+    """False when ffmpeg is missing or blocked, or the disk is full. Then a
+    file that cannot be played says nothing about the file."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="abm_probe_") as folder:
+        probe = os.path.join(folder, "probe.mp3")
+        try:
+            AudioSegment.silent(200).export(probe, format="mp3").close()
+            return len(AudioSegment.from_file(probe)) > 0
+        except Exception:
+            return False
+
+
 def combine_audio_files(
     input_paths: list[str],
     output_path: str,
@@ -128,6 +153,8 @@ def combine_audio_files(
         ValueError: If ``input_paths`` is empty.
         FileNotFoundError: If the ffmpeg executable cannot be located.
         RuntimeError: If the ffmpeg concat step exits non-zero.
+        FileInUseError: If ``output_path`` is open in another program. The
+            audio is then under the name in the error.
     """
     if not input_paths:
         raise ValueError("No audio files to combine.")
@@ -145,6 +172,7 @@ def combine_audio_files(
     import tempfile
 
     staging_dir = Path(tempfile.mkdtemp(prefix="abm_concat_"))
+    part = part_path(output_path)
     try:
         # Phase 1: trim each chunk and write to staging as WAV. We pick
         # the first chunk's stream parameters as the target for the whole
@@ -206,7 +234,9 @@ def combine_audio_files(
                 if gap_path is not None and i < len(trimmed_paths) - 1:
                     lf.write(f"file '{_concat_escape(gap_path)}'\n")
 
-        # Phase 4: stream-concat to the final MP3.
+        # Phase 4: stream-concat to the final MP3, under another name until
+        # it is complete: a failed encode must not destroy the good file that
+        # is there already, or leave half a one that looks finished.
         cmd = [
             ffmpeg_exe,
             "-y",
@@ -217,7 +247,8 @@ def combine_audio_files(
             "-i", str(list_path),
             "-c:a", "libmp3lame",
             "-b:a", "128k",
-            str(output_path),
+            "-f", "mp3",
+            str(part),
         ]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         # 3 h upper bound: ffmpeg concat is mostly file-copy speed (seconds
@@ -228,14 +259,22 @@ def combine_audio_files(
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             creationflags=creationflags,
             timeout=3 * 60 * 60,
         )
         if proc.returncode != 0:
-            stderr = proc.stderr.strip() or proc.stdout.strip() or "(no output)"
+            stderr = ((proc.stderr or "").strip()
+                      or (proc.stdout or "").strip() or "(no output)")
             raise RuntimeError(
                 f"ffmpeg concat failed (exit {proc.returncode}): {stderr}"
             )
+        move_into_place(part, output_path)
+    except KeptPartError:
+        raise  # hours of audio: the message says where it is
+    except BaseException:
+        discard(part)
+        raise
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)

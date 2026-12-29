@@ -44,7 +44,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  engines     List, install, remove, or check TTS engines\n"
             "  packs       Manage installed voice packs\n"
             "  config      Show, set, or reset persistent user config\n"
-            "  update      Check for or install a new app version\n"
+            "  update      Check for a new version and say where to get it\n"
             "  doctor      Check system requirements\n\n"
             "Exit codes:\n"
             "  0  success\n"
@@ -128,6 +128,12 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, OSError):
             pass
+
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--check-bundle"] and len(argv) == 2:
+        # The release build runs the finished exe this way (bundle_check.py).
+        from src import bundle_check
+        return bundle_check.run(argv[1])
 
     parser = _build_parser()
     args = parser.parse_args(argv)

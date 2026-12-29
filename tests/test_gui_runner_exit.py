@@ -12,6 +12,7 @@ exit branch always means the run failed.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -92,6 +93,33 @@ class TestExitStopsThePump:
                 patch.object(app, "_update_done_strip"):
             _drain(app)
         assert fail.call_count == 0
+
+
+class TestDoneNeedsTheFile:
+    def test_a_missing_audiobook_is_never_reported_as_saved(self, app, tmp_path):
+        app._chatterbox_runner = SimpleNamespace(out_dir=str(tmp_path))
+        app._chatterbox_last_mp3 = ""
+        app._output_path = str(tmp_path / "book.mp3")
+        app._event_queue.put(ProgressEvent(kind="done", total_done=4, total_chunks=4))
+        with patch.object(app, "_fail") as fail, \
+                patch.object(app, "_log_success_summary") as success:
+            _drain(app)
+        assert str(tmp_path) in fail.call_args[0][0]
+        success.assert_not_called()
+
+    def test_a_locked_target_shows_where_the_audiobook_is(self, app, tmp_path):
+        made = tmp_path / "book" / "00_full.mp3"
+        made.parent.mkdir()
+        made.write_bytes(b"mp3")
+        app._chatterbox_runner = SimpleNamespace(out_dir=str(tmp_path))
+        app._chatterbox_last_mp3 = str(made)
+        app._output_path = str(tmp_path / "book.mp3")
+        with patch("src.gui_unified.copy_into_place", side_effect=PermissionError):
+            app._finalize_chatterbox_output_if_needed()
+        assert app._current_run_target() == str(made)
+        # The next book must not be saved among the working files.
+        assert app._output_path == str(tmp_path / "book.mp3")
+        app._run_target = None
 
 
 class TestExitMessage:

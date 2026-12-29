@@ -47,12 +47,12 @@ def assign_speakers(
     segments: list[AsrSegment],
     turns: list[DiarTurn],
 ) -> list[VoiceChunk]:
-    """Attribute each ASR segment to the speaker whose diarization turn
-    overlaps the segment the most.
+    """Attribute each ASR segment to the speaker who talks for the longest
+    time in it, over all of that speaker's turns.
 
     If no turn overlaps the segment at all, the segment is dropped
-    (uncovered audio is not usable training data). Ties are broken by
-    earliest turn start.
+    (uncovered audio is not usable training data). Ties go to the speaker
+    whose turn starts first.
 
     Args:
         segments: ASR segments, in any order.
@@ -61,31 +61,25 @@ def assign_speakers(
     Returns:
         VoiceChunks sorted by start ascending. Each chunk inherits its
         timing/text/confidence from the ASR segment and its speaker label
-        from the best-overlapping diarization turn.
+        from the diarization turns.
     """
     chunks: list[VoiceChunk] = []
     for seg in segments:
-        best_overlap: float = 0.0
-        best_turn: DiarTurn | None = None
-        for turn in turns:
+        # A breath splits one speaker's talk into several turns.
+        talk: dict[str, float] = {}
+        for turn in sorted(turns, key=lambda t: t.start):
             ov = _overlap(seg.start, seg.end, turn.start, turn.end)
-            if ov <= 0.0:
-                continue
-            if ov > best_overlap or (
-                ov == best_overlap
-                and best_turn is not None
-                and turn.start < best_turn.start
-            ):
-                best_overlap = ov
-                best_turn = turn
-        if best_turn is None or best_overlap <= 0.0:
+            if ov > 0.0:
+                talk[turn.speaker] = talk.get(turn.speaker, 0.0) + ov
+        if not talk:
             continue
         chunks.append(
             VoiceChunk(
                 start=seg.start,
                 end=seg.end,
                 text=seg.text,
-                speaker=best_turn.speaker,
+                # max() keeps the first of equals.
+                speaker=max(talk, key=lambda s: round(talk[s], 6)),
                 confidence=seg.confidence,
             )
         )

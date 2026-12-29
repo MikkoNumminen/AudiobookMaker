@@ -102,10 +102,13 @@ class TestLanguagesAndVoices:
         assert "fi" not in langs
 
     def test_no_preset_voices(self) -> None:
-        assert QwenVoiceCloneEngine().list_voices("en") == []
+        # One entry for "the recording": the app needs a voice to start.
+        assert [v.id for v in QwenVoiceCloneEngine().list_voices("en")] == ["reference"]
+        assert QwenVoiceCloneEngine().list_voices("fi") == []
 
-    def test_no_default_voice(self) -> None:
-        assert QwenVoiceCloneEngine().default_voice("en") is None
+    def test_default_voice(self) -> None:
+        assert QwenVoiceCloneEngine().default_voice("en") == "reference"
+        assert QwenVoiceCloneEngine().default_voice("fi") is None
 
 
 # ---------------------------------------------------------------------------

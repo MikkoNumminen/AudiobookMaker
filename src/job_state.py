@@ -10,7 +10,8 @@ output folder, and nothing told them either of those mattered. A tester lost a
 
 So the job is written to disk when it starts, updated as it progresses, and
 cleared when it finishes. Anything left behind in a non-final state is a job
-that can be continued.
+that can be continued. Every job has a file of its own: converting the next
+book, or a second window, must not make the app forget an unfinished one.
 
 The saved state is deliberately the INPUT to a run, not a description of one:
 continuing is re-running with the same arguments and letting the runner's chunk
@@ -21,14 +22,18 @@ the entire cache, which is the failure this module exists to prevent.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+from src import process_lock
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +41,12 @@ logger = logging.getLogger(__name__)
 # here would have made it the fifth copy of that literal in src/.
 from src.app_config import CONFIG_DIR as JOB_DIR
 
+# Versions up to 3.24 had this one file for all jobs. The files of today's jobs
+# are in a folder next to it.
 JOB_FILE = JOB_DIR / "last_job.json"
+_JOBS_FOLDER = "unfinished"
+# Older ones than this many are forgotten. Their finished parts stay on disk.
+_JOBS_KEPT = 10
 
 # A job in one of these states has nothing left to do.
 _FINAL_STATES = frozenset({"done", "cancelled"})
@@ -61,8 +71,13 @@ class JobState:
     language: str = ""
     voice_pack_path: Optional[str] = None
     reference_audio: Optional[str] = None
+    # Its content: the runner's chunk cache is keyed on the recording, not on
+    # its path, so a file replaced in place starts the book over.
+    reference_sha256: str = ""
+    voice_pack_sha256: str = ""  # the same for the pack
     chunk_chars: int = 300
     engine_id: str = ""
+    text_chars: int = 0  # length of the text, 0 when it was not known
 
     # --- where it goes ---------------------------------------------------
     # Saved rather than re-derived. The runner keys its chunk cache off this
@@ -71,6 +86,9 @@ class JobState:
     out_dir: Optional[str] = None
 
     # --- lifecycle -------------------------------------------------------
+    # Tells this run's job from one started later, e.g. in the pause before
+    # an automatic retry. Empty in files written by older versions.
+    job_id: str = ""
     status: str = "running"
     auto_retries: int = 0
     total_done: int = 0
@@ -87,7 +105,7 @@ class JobState:
         if self.status in _FINAL_STATES:
             return False
         if self.input_mode == "pdf":
-            if not self.pdf_path or not Path(self.pdf_path).is_file():
+            if not self.pdf_path or not os.path.isfile(self.pdf_path):
                 return False
         elif not (self.input_text or "").strip():
             return False
@@ -104,12 +122,127 @@ class JobState:
         return max(0.0, min(1.0, self.total_done / self.total_chunks))
 
 
+def file_sha256(path: Optional[str]) -> str:
+    """Hex digest of a file, or "" when there is none or it cannot be read."""
+    if not path:
+        return ""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def folder_sha256(path: Optional[str]) -> str:
+    """Hex digest of the files in a folder, "" when it cannot be read."""
+    if not path or not os.path.isdir(path):
+        return ""
+    whole = hashlib.sha256()
+    try:
+        for file in sorted(p for p in Path(path).rglob("*") if p.is_file()):
+            whole.update(file.relative_to(path).as_posix().encode("utf-8"))
+            with open(file, "rb") as content:
+                whole.update(hashlib.file_digest(content, "sha256").digest())
+    except OSError:
+        return ""
+    return whole.hexdigest()
+
+
+def _file_of(state: JobState) -> Path:
+    if not re.fullmatch(r"[0-9A-Za-z_-]{1,64}", state.job_id):
+        return JOB_FILE
+    return JOB_FILE.parent / _JOBS_FOLDER / f"{state.job_id}.json"
+
+
+def _saved() -> list[tuple[Path, JobState]]:
+    """Every saved job with its file, the latest first."""
+    found = []
+    for path in [JOB_FILE, *(JOB_FILE.parent / _JOBS_FOLDER).glob("*.json")]:
+        try:
+            when = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        state = load(path)
+        if state is not None:
+            found.append((when, path, state))
+    found.sort(key=lambda job: job[0], reverse=True)
+    return [(path, state) for _when, path, state in found]
+
+
+def load_job(job_id: str) -> Optional[JobState]:
+    """The saved job with this id."""
+    return next((s for _p, s in _saved() if s.job_id == job_id), None)
+
+
+# The jobs this process is working on. The lock goes away with the process, so
+# a job that says "running" and has no lock is one that died.
+_held: dict[str, Any] = {}
+
+
+def _lock_name(job_id: str) -> str:
+    return f"abm_job_{job_id}"
+
+
+def hold(state: JobState) -> None:
+    """Mark *state* as being converted by this process, until release_all()."""
+    if state.job_id and state.job_id not in _held:
+        try:
+            _held[state.job_id] = process_lock.single_ml_subprocess_lock(
+                _lock_name(state.job_id)).acquire()
+        except process_lock.LockHeld:
+            logger.warning("job %s is held by another process", state.job_id)
+
+
+def release_all() -> None:
+    while _held:
+        _held.popitem()[1].release()
+
+
+def runs_elsewhere(state: JobState) -> bool:
+    """True while another window is converting this job."""
+    if not state.job_id or state.job_id in _held:
+        return False
+    if not process_lock._lock_path(_lock_name(state.job_id)).exists():
+        return False
+    try:
+        with process_lock.single_ml_subprocess_lock(_lock_name(state.job_id)):
+            return False
+    except process_lock.LockHeld:
+        return True
+
+
+def _source(state: JobState) -> tuple:
+    if state.input_mode == "pdf":
+        return "pdf", os.path.normcase(state.pdf_path or "")
+    return state.input_mode, (state.input_text or "").strip()
+
+
+def start(state: JobState) -> None:
+    """Save the job of a run that has begun, in place of an earlier try at the
+    same book or text."""
+    if not save(state):
+        hold(state)
+        return  # the earlier record is better than none
+    kept = 1
+    for path, other in _saved():
+        if other.job_id == state.job_id or runs_elsewhere(other):
+            continue
+        kept += 1
+        if _source(other) == _source(state) or kept > _JOBS_KEPT:
+            clear(path)
+    hold(state)
+
+
+def forget(state: JobState) -> None:
+    """Drop this one job: it is finished, cancelled or cannot go on."""
+    clear(_file_of(state))
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def save(state: JobState, path: Optional[Path] = None) -> None:
-    """Write the job state atomically.
+def save(state: JobState, path: Optional[Path] = None) -> bool:
+    """Write the job state atomically. False when that failed.
 
     Atomic because this is written while a conversion is running: a torn file
     from a mid-write crash would be indistinguishable from no job at all, and
@@ -117,7 +250,7 @@ def save(state: JobState, path: Optional[Path] = None) -> None:
     to save is logged and swallowed — it must never take down a running
     conversion.
     """
-    path = path or JOB_FILE
+    path = path or _file_of(state)
     state.updated_at = _now()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,16 +269,20 @@ def save(state: JobState, path: Optional[Path] = None) -> None:
             raise
     except Exception:
         logger.warning("could not save job state to %s", path, exc_info=True)
+        return False
+    return True
 
 
 def load(path: Optional[Path] = None) -> Optional[JobState]:
-    """Read the saved job, or None if there is none or it is unreadable.
+    """Read the job in *path*, or None if there is none or it is unreadable.
+    Without a path, the latest saved job.
 
     Unknown keys are ignored so a file written by a newer version does not
     crash an older one, and a truncated or hand-edited file is treated as
     absent rather than raising.
     """
-    path = path or JOB_FILE
+    if path is None:
+        return next((state for _path, state in _saved()), None)
     try:
         if not path.is_file():
             return None
@@ -180,7 +317,7 @@ def load(path: Optional[Path] = None) -> Optional[JobState]:
 
 
 def clear(path: Optional[Path] = None) -> None:
-    """Forget the saved job. Called when one finishes or is abandoned."""
+    """Delete one job file; see forget()."""
     path = path or JOB_FILE
     try:
         path.unlink()
@@ -191,8 +328,7 @@ def clear(path: Optional[Path] = None) -> None:
 
 
 def load_resumable(path: Optional[Path] = None) -> Optional[JobState]:
-    """Return the saved job only when it is worth offering to continue."""
-    state = load(path or JOB_FILE)
-    if state is None or not state.is_resumable():
-        return None
-    return state
+    """The latest job that is worth offering to continue, if any."""
+    states = [load(path)] if path else [state for _path, state in _saved()]
+    return next((s for s in states if s is not None and s.is_resumable()
+                 and not runs_elsewhere(s)), None)

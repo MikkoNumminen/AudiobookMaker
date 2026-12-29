@@ -130,7 +130,7 @@ _CHAPTER_ABBR_ALT = "|".join(
 # alternation matches "mom" as a prefix of "momentti" and leaves "entti".
 _MOM = r"(?:moment\w*|mom\.?)"
 # An "article" token, same longest-first rule for "artikla" vs "art".
-_ART = r"(?:artikl\w*|art\.?)"
+_ART = r"(?:artikl\w*|art\b\.?)"
 # A "chapter" token. Finnish has two stems for this word: `luku` in the
 # nominative and `luvu-` in the inflected forms (luvun, luvussa, luvusta).
 _CHAPTER = r"(?:luvu\w*|luku\w*)"
@@ -163,8 +163,8 @@ _SEC_DOT_MOM = rf"(?P<sec>\d+)\.(?P<mom>\d+)\s*§{_CLITIC}"
 # abbreviation alternation, which is constant after import; building them at
 # module level keeps that cost off the per-chunk path.
 
-_STATUTE_NUM_YEAR_RE = re.compile(r"\b(\d{1,4})/((?:19|20)\d{2})\b")
-_STATUTE_YEAR_NUM_RE = re.compile(r"\b((?:19|20)\d{2})/(\d{1,4})\b")
+_STATUTE_NUM_YEAR_RE = re.compile(r"\b(\d{1,4})/((?:17|18|19|20)\d{2})\b")
+_STATUTE_YEAR_NUM_RE = re.compile(r"\b((?:17|18|19|20)\d{2})/(\d{1,4})\b")
 
 # Court decision citations. Finlex prints these with a colon after the court
 # ("KKO:2010:23"); textbooks tend to use a space ("KKO 2010:23"). Both forms
@@ -218,8 +218,19 @@ _ABBR_STATUTE_RE = re.compile(
 )
 _SEC_DOT_MOM_RE = re.compile(_SEC_DOT_MOM)
 _SECTION_RE = re.compile(
-    rf"\b(?P<sec>\d+)\s*§{_CLITIC}(?:\s+(?P<mom>\d+)\s*{_MOM})?"
+    rf"\b(?P<sec>\d+(?:\s?[a-z])?)\s*§{_CLITIC}(?:\s+(?P<mom>\d+)\s*{_MOM})?"
 )
+# "5–7 §": both numbers belong to the sign.
+_SECTION_RANGE_RE = re.compile(
+    # Not the tail of a date or a time: "klo 17:45 ja 5 §".
+    rf"(?<![\w.:,])(?P<first>\d{{1,3}})\s*(?P<sep>[-–]|ja)\s*(?P<last>\d+)\s*§{_CLITIC}"
+)
+_LAW_WORD_RE = re.compile(
+    r"(?:laki|lain|kaari|kaaren|sopimus|sopimuksen|asetus|asetuksen)$",
+    re.IGNORECASE,
+)
+_LAW_BEFORE_RE = re.compile(
+    r"(?:lain|kaaren|sopimuksen|asetuksen|direktiivin)\s+$", re.IGNORECASE)
 _ARTICLE_RE = re.compile(rf"\b(?P<art>\d+)\s*{_ART}")
 _PAGE_RANGE_RE = re.compile(r"\bs\.\s*(\d+)\s*[-–]\s*(\d+)")
 _DEDUP_RE = re.compile(
@@ -275,7 +286,7 @@ def expand_legal_citations(text: str) -> str:
     if not text:
         return text
 
-    # 1. Statute numbers NNN/YYYY -> "NNN kautta YYYY" (years 1900-2099). Done
+    # 1. Statute numbers NNN/YYYY -> "NNN kautta YYYY" (years 1700-2099). Done
     #    first so the slash is gone before any number pass sees it, and before
     #    the abbreviation passes (which may sit right in front: "LsL 417/2007").
     text = _STATUTE_NUM_YEAR_RE.sub(r"\1 kautta \2", text)
@@ -379,17 +390,29 @@ def expand_legal_citations(text: str) -> str:
 
     # 14. Standalone section/article (law name already spelled out, e.g.
     #    "Lastensuojelulain 31 §"): convert the symbol after the number.
+    text = _SECTION_RANGE_RE.sub(
+        lambda m: (
+            f"pykälät {m.group('first')}"
+            f"{' ja ' if m.group('sep') == 'ja' else '-'}{m.group('last')}"
+        ),
+        text,
+    )
     text = _SECTION_RE.sub(
         lambda m: (
-            f"pykälä {m.group('sec')}"
+            f"pykälä {m.group('sec').replace(' ', '')}"
             + (f" momentti {m.group('mom')}" if m.group("mom") else "")
         ),
         text,
     )
-    text = _ARTICLE_RE.sub(
-        lambda m: f"artikla {m.group('art')}",
-        text,
-    )
+
+    def _article(m: re.Match[str]) -> str:
+        # "Sopimuksessa on 5 artiklaa" counts them.
+        if m.group(0).endswith("artiklaa") and not _LAW_BEFORE_RE.search(
+                text[max(0, m.start() - 40):m.start()]):
+            return m.group(0)
+        return f"artikla {m.group('art')}"
+
+    text = _ARTICLE_RE.sub(_article, text)
 
     # 15. Page ranges: "s. 56-77" / "s. 56–77" -> "sivut 56-77" (plural form;
     #    the existing normalizer otherwise emits singular "sivu" and the range
@@ -410,7 +433,8 @@ def expand_legal_citations(text: str) -> str:
             if ca != cb:
                 break
             common += 1
-        if common >= 6:  # same law in a different case form
+        same_law = _LAW_WORD_RE.search(a) and _LAW_WORD_RE.search(b)
+        if common >= 6 and same_law:  # in a different case form
             return f"{before} ({rest})"
         return m.group(0)
 

@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -63,78 +64,66 @@ class SystemReport:
     python311: PythonInfo = field(default_factory=PythonInfo)
 
 
+def _ask(cmd: list[str], timeout: float) -> str:
+    """What *cmd* prints, or "" when it fails in any way.
+
+    A tool can be missing, damaged, blocked by a policy or print bytes that
+    are not text. None of that may stop the app.
+    """
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return (result.stdout or "").strip() if result.returncode == 0 else ""
+
+
 def detect_gpu() -> GpuInfo:
     """Detect NVIDIA GPU via nvidia-smi, with WMI fallback.
 
-    Returns a GpuInfo with has_nvidia=False if no NVIDIA GPU found.
+    Returns a GpuInfo with has_nvidia=False if no NVIDIA GPU found, and
+    vram_mb=0 when its memory could not be read. With several cards it is
+    the one with the most memory, which is the one the engine uses.
     Never raises — detection failures return empty info.
     """
     # Try nvidia-smi first (most reliable).
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,driver_version,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            line = result.stdout.strip().split("\n")[0]
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 3:
-                return GpuInfo(
-                    has_nvidia=True,
-                    gpu_name=parts[0],
-                    driver_version=parts[1],
-                    vram_mb=int(float(parts[2])),
-                )
-    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
-        pass
-
-    # Fallback: PowerShell WMI (Windows only).
-    if sys.platform == "win32":
+    cards = []
+    for line in _ask([
+        "nvidia-smi",
+        "--query-gpu=name,driver_version,memory.total",
+        "--format=csv,noheader,nounits",
+    ], 10).splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
         try:
-            result = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "Get-CimInstance Win32_VideoController | "
-                    "Select-Object Name, DriverVersion, "
-                    "AdapterRAM | ConvertTo-Json",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                import json
+            vram_mb = int(float(parts[2]))
+        except ValueError:  # "[N/A]"
+            vram_mb = 0
+        cards.append(GpuInfo(True, parts[0], parts[1], vram_mb))
+    if cards:
+        return max(cards, key=lambda card: card.vram_mb)
 
-                data = json.loads(result.stdout)
-                if isinstance(data, dict):
-                    data = [data]
-                for gpu in data:
-                    name = gpu.get("Name", "")
-                    if "NVIDIA" in name.upper():
-                        ram_bytes = gpu.get("AdapterRAM", 0)
-                        return GpuInfo(
-                            has_nvidia=True,
-                            gpu_name=name,
-                            driver_version=gpu.get("DriverVersion", ""),
-                            vram_mb=int(ram_bytes / BYTES_PER_MB)
-                            if ram_bytes
-                            else 0,
-                        )
-        except (
-            FileNotFoundError,
-            subprocess.SubprocessError,
-            OSError,
-            ValueError,
-        ):
-            pass
+    # Fallback: PowerShell WMI (Windows only). Its AdapterRAM is a 32-bit
+    # number that says 4 GB for every larger card, so it is not used.
+    if sys.platform == "win32":
+        import json
+
+        try:
+            data = json.loads(_ask([
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_VideoController | "
+                "Select-Object Name, DriverVersion | ConvertTo-Json",
+            ], 15))
+        except ValueError:
+            data = []
+        for gpu in data if isinstance(data, list) else [data]:
+            name = gpu.get("Name") or ""
+            if "NVIDIA" in name.upper():
+                return GpuInfo(True, name, gpu.get("DriverVersion") or "")
 
     return GpuInfo()
 
@@ -149,18 +138,9 @@ def detect_compute_capabilities() -> list[tuple[int, int]]:
     """
     from src.torch_builds import parse_capability
 
-    try:
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return []
-    if result.returncode != 0:
-        return []
-    caps = [parse_capability(line) for line in result.stdout.splitlines()]
+    out = _ask(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"], 10)
+    caps = [parse_capability(line) for line in out.splitlines()]
     return [c for c in caps if c is not None]
 
 
@@ -175,12 +155,15 @@ def check_disk_space(path: str = "") -> DiskInfo:
     if not path:
         path = str(Path.home())
 
-    probe = Path(path)
+    # Absolute: the parent of a bare "book.mp3" is ".", never a drive.
+    probe = Path(path).absolute()
     while not probe.exists():
         parent = probe.parent
         if parent == probe:
             break  # Reached the drive root
         probe = parent
+    if probe.is_file():
+        probe = probe.parent  # Windows has no answer for a file
 
     try:
         usage = shutil.disk_usage(str(probe))
@@ -193,48 +176,75 @@ def check_disk_space(path: str = "") -> DiskInfo:
         return DiskInfo(path=path)
 
 
-def estimate_synthesis_size_mb(text_chars: int, engine_id: str = "edge") -> float:
-    """Estimate peak disk use (MB) for synthesizing *text_chars* of text.
+# Bytes per character of text at about 15 characters a second: what goes to
+# the output drive, and what the engine and the joining step keep in the
+# temporary folder until the MP3 is ready.
+#
+# The MP3 is 128 kbit/s (16 kB a second). Edge keeps its MP3 parts and then
+# 24 kHz WAV copies of them, Piper two sets of 22 kHz WAV. Chatterbox keeps
+# its WAV parts next to the MP3, with one MP3 per chapter, one of it all and
+# the copy in the save folder.
+_BYTES_PER_CHAR = {
+    "edge": (1070, 3600),
+    "piper": (1070, 5900),
+    "chatterbox_grandmom": (9600, 0),
+}
 
-    Accounts for:
-      - Per-chunk temp files (MP3 for Edge-TTS, WAV for Piper/Chatterbox)
-      - Final combined MP3
+# The share of that which is Chatterbox's WAV parts. An unfinished conversion
+# has some of them already.
+CHATTERBOX_PART_BYTES_PER_CHAR = 6400
 
-    Edge-TTS: ~32 kbps MP3 ≈ 4 KB per second of audio; speech at ~15 chars/s
-      → ~260 bytes per character (peak = chunks + final ≈ 2x)
-    Piper: 22 kHz mono 16-bit WAV ≈ 44 KB/s, similar speech rate
-      → ~3 KB per character (WAV temps dominate)
-    Chatterbox: 24 kHz WAV chunks during synthesis, same order as Piper
-    """
-    if text_chars <= 0:
-        return 0.0
-    # Canonicalise legacy engine ids (e.g. ``chatterbox_fi`` → ``chatterbox_grandmom``)
-    # before lookup so back-compat alias callers don't fall through to the 2000-byte
-    # default that would underestimate Chatterbox runs.
+
+def _size_per_char(engine_id: str) -> tuple[int, int]:
+    # Legacy ids (``chatterbox_fi``) mean the engine they were renamed to.
     from src.tts_base import canonical_engine_id
-    per_char_bytes = {
-        "edge": 520,            # ~2x safety for edge MP3 output
-        "piper": 6000,          # WAV temps + MP3 output
-        "chatterbox_grandmom": 8000,  # WAV temps + MP3 + book-size overhead
-    }.get(canonical_engine_id(engine_id), 2000)
-    return (text_chars * per_char_bytes) / (1024 * 1024)
+
+    return _BYTES_PER_CHAR.get(canonical_engine_id(engine_id), (1070, 5900))
+
+
+def estimate_synthesis_size_mb(text_chars: int, engine_id: str = "edge") -> float:
+    """Estimate peak disk use (MB) for synthesizing *text_chars* of text,
+    the finished MP3 and the working files together."""
+    return max(0, text_chars) * sum(_size_per_char(engine_id)) / BYTES_PER_MB
 
 
 def check_output_disk_space(
     output_path: str,
     text_chars: int,
     engine_id: str = "edge",
+    *,
+    made_share: float = 0.0,
+    longest_chapter: Optional[int] = None,
 ) -> tuple[bool, float, float]:
     """Return (has_enough, free_mb, needed_mb) for a planned synthesis.
 
-    *output_path* is the target file or directory; disk space is checked
-    on its drive. Walks up to an existing ancestor if the target doesn't
-    exist yet.
+    Looks at the drive of *output_path* (a file or directory, which need not
+    exist yet) and at the drive of the temporary folder. The numbers are
+    those of the drive that is short, otherwise of the output drive. A drive
+    whose free space cannot be read is not held against the run.
+
+    *made_share* (0..1) is how much of the speech an unfinished Chatterbox
+    conversion has on the drive already. *longest_chapter*, in characters, is
+    given for one MP3 per chapter: the working files are then one chapter's.
     """
-    needed = estimate_synthesis_size_mb(text_chars, engine_id)
-    disk = check_disk_space(output_path)
-    free_mb = disk.free_gb * 1024
-    return (free_mb >= needed, free_mb, needed)
+    per_char, temporary_per_char = _size_per_char(engine_id)
+    chars = max(0, text_chars)
+    if temporary_per_char == 0:
+        per_char -= CHATTERBOX_PART_BYTES_PER_CHAR * min(1.0, max(0.0, made_share))
+    working = chars if longest_chapter is None else min(chars, longest_chapter)
+    output = chars * per_char / BYTES_PER_MB
+    temporary = working * temporary_per_char / BYTES_PER_MB
+    temp_dir = tempfile.gettempdir()
+    drives = [(output_path, output), (temp_dir, temporary)]
+    if (os.path.splitdrive(os.path.abspath(output_path))[0].lower()
+            == os.path.splitdrive(os.path.abspath(temp_dir))[0].lower()):
+        drives = [(output_path, output + temporary)]
+    checks = []
+    for path, needed in drives:
+        disk = check_disk_space(path)
+        free_mb = disk.free_gb * 1024
+        checks.append((disk.total_gb == 0 or free_mb >= needed, free_mb, needed))
+    return next((check for check in checks if not check[0]), checks[0])
 
 
 def find_python311() -> PythonInfo:
@@ -244,19 +254,9 @@ def find_python311() -> PythonInfo:
     """
     # 1. Windows py launcher.
     if sys.platform == "win32":
-        try:
-            result = subprocess.run(
-                ["py", "-3.11", "-c", "import sys; print(sys.executable)"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                p = Path(result.stdout.strip())
-                if p.exists():
-                    return PythonInfo(found=True, path=p, version="3.11")
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
+        out = _ask(["py", "-3.11", "-c", "import sys; print(sys.executable)"], 10)
+        if out and Path(out).exists():
+            return PythonInfo(found=True, path=Path(out), version="3.11")
 
     # 2. Known per-user install path (Windows).
     if sys.platform == "win32":
@@ -280,21 +280,12 @@ def find_python311() -> PythonInfo:
         which = shutil.which(candidate)
         if not which:
             continue
-        try:
-            result = subprocess.run(
-                [
-                    which,
-                    "-c",
-                    "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode == 0 and result.stdout.strip() == "3.11":
-                return PythonInfo(found=True, path=Path(which), version="3.11")
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
+        version = _ask([
+            which, "-c",
+            "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+        ], 10)
+        if version == "3.11":
+            return PythonInfo(found=True, path=Path(which), version="3.11")
 
     return PythonInfo()
 

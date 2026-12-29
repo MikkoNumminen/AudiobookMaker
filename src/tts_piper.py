@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
+import uuid
+import sys
+import shutil
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -347,6 +351,11 @@ def _cache_dir() -> Path:
     """
     path = Path.home() / ".audiobookmaker" / "piper_voices"
     path.mkdir(parents=True, exist_ok=True)
+    # Up to 3.24.x the Install button put the voice in a subfolder where this
+    # engine never looked, and did not notice a download that was cut short.
+    old = path / "fi_FI-harri-medium"
+    if old.is_dir():
+        shutil.rmtree(old, ignore_errors=True)
     return path
 
 
@@ -366,6 +375,13 @@ def _download_file(
     Writes to a temporary file first and only moves it into place on
     success so a half-downloaded model never pollutes the cache.
     """
+    for left in destination.parent.glob("*.part"):
+        # From a download that ended together with the app.
+        try:
+            if time.time() - left.stat().st_mtime > 24 * 3600:
+                left.unlink()
+        except OSError:
+            pass
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "AudiobookMaker/1.0"})
         # Voice files are ~60 MB over HuggingFace — 60 s is long enough for
@@ -381,6 +397,7 @@ def _download_file(
             try:
                 with open(tmp_path, "wb") as out:
                     downloaded = 0
+                    told = 0.0
                     chunk_size = 1024 * 64
                     while True:
                         chunk = response.read(chunk_size)
@@ -388,8 +405,17 @@ def _download_file(
                             break
                         out.write(chunk)
                         downloaded += len(chunk)
-                        if progress_cb and total:
-                            progress_cb(downloaded, total, label)
+                        # A call is also what notices Cancel. No numbers of
+                        # its own: they would count as parts of the book.
+                        if progress_cb and total and time.monotonic() - told > 0.5:
+                            told = time.monotonic()
+                            tens = 10 * (10 * downloaded // total)
+                            progress_cb(0, 0, f"{label} {tens} %")
+                if total and downloaded != total:
+                    # A server that closes early raises nothing by itself.
+                    raise RuntimeError(
+                        f"The download of {destination.name} stopped at "
+                        f"{downloaded} of {total} bytes. Try again.")
                 os.replace(tmp_path, destination)
             finally:
                 if os.path.exists(tmp_path):
@@ -421,13 +447,13 @@ def download_voice(
         spec.build_url(spec.json_filename),
         json_dest,
         progress_cb,
-        f"Ladataan ääntä: {spec.display_name} (config)",
+        f"Downloading voice: {spec.display_name} (config)",
     )
     _download_file(
         spec.build_url(spec.onnx_filename),
         onnx_dest,
         progress_cb,
-        f"Ladataan ääntä: {spec.display_name} (malli)",
+        f"Downloading voice: {spec.display_name} (model)",
     )
 
 
@@ -444,6 +470,52 @@ def download_voice(
 # whole-session "cannot load module more than once per process". Probe once,
 # reuse the verdict.
 _PIPER_IMPORT: Optional[tuple[bool, Optional[str]]] = None
+
+
+def _short_path(folder: Path) -> str:
+    """The 8.3 name of *folder*, or its own name where Windows has none."""
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(folder), buffer, 1024)
+    return buffer.value if 0 < length < 1024 else str(folder)
+
+
+def _ascii_folder(folder: Path) -> Path:
+    """*folder* under a name espeak-ng can open.
+
+    espeak-ng opens its data with the ANSI file functions, and when that fails
+    it ends the whole process: the app vanished at the first chunk when the
+    Windows user name had an "ä" in it. Where the folder has no plain short
+    name, its files are copied to a place that does not contain the user name.
+    """
+    if sys.platform != "win32" or str(folder).isascii():
+        return folder
+    short = _short_path(folder)
+    if short.isascii():
+        return Path(short)
+    files = [p for p in folder.rglob("*") if p.is_file()]
+    mark = f"{len(files)}-{sum(p.stat().st_size for p in files)}"
+    root = Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData") / "AudiobookMaker"
+    target = root / f"{folder.name}-{mark}"
+    if not target.is_dir():
+        fresh = root / f"copy-{uuid.uuid4().hex}"
+        try:
+            shutil.copytree(folder, fresh)
+            fresh.rename(target)
+        except OSError:  # no room, no rights, or another run was first
+            shutil.rmtree(fresh, ignore_errors=True)
+    if not (str(target).isascii() and target.is_dir()):
+        raise RuntimeError(
+            "Piper cannot read its files in a folder with letters such as "
+            f"\u00e4 or \u00f6 in its name: {folder}")
+    return target
+
+
+def _espeak_data_dir() -> Path:
+    from piper.phonemize_espeak import ESPEAK_DATA_DIR
+
+    return _ascii_folder(Path(ESPEAK_DATA_DIR))
 
 
 def _probe_piper_import() -> tuple[bool, Optional[str]]:
@@ -572,14 +644,16 @@ class PiperTTSEngine(TTSEngine):
         # Ensure the voice is cached.
         if not _is_voice_cached(spec):
             if progress_cb:
-                progress_cb(0, 0, f"Ladataan ääntä: {spec.display_name}…")
+                progress_cb(0, 0, f"Downloading voice: {spec.display_name}...")
             download_voice(spec.id, progress_cb)
 
         cache = _cache_dir()
         model_path = cache / spec.onnx_filename
         config_path = cache / spec.json_filename
 
-        voice = PiperVoice.load(str(model_path), config_path=str(config_path))
+        voice = PiperVoice.load(
+            str(model_path), config_path=str(config_path),
+            espeak_data_dir=str(_espeak_data_dir()))
 
         # Normalize before chunking so Finnish years, §-citations, acronyms,
         # etc. are spoken correctly on this engine too — the same chokepoint
@@ -594,7 +668,7 @@ class PiperTTSEngine(TTSEngine):
             total = len(chunks)
             for i, chunk in enumerate(chunks):
                 if progress_cb:
-                    progress_cb(i, total, f"Syntetisoidaan pala {i + 1}/{total}…")
+                    progress_cb(i, total, f"Synthesizing chunk {i + 1}/{total}...")
                 chunk_path = os.path.join(tmp_dir, f"chunk_{i:04d}.wav")
                 import wave
 
@@ -603,8 +677,5 @@ class PiperTTSEngine(TTSEngine):
                 chunk_paths.append(chunk_path)
 
             if progress_cb:
-                progress_cb(total, total, "Yhdistetään äänitiedostot…")
+                progress_cb(total, total, "Joining the audio files...")
             combine_audio_files(chunk_paths, output_path)
-
-        if progress_cb:
-            progress_cb(total, total, "Valmis!")

@@ -296,6 +296,7 @@ class TestChatterboxInstaller:
         with patch.object(inst, "_ensure_python311", return_value=Path("/fake/py")), \
              patch.object(inst, "_create_venv", return_value=Path("/fake/venv-py")), \
              patch.object(inst, "_pip_install"), \
+             patch.object(inst, "_import_error", return_value=None), \
              patch.object(inst, "_prefetch_models"), \
              patch.object(inst, "_apply_patch"):
 
@@ -337,6 +338,7 @@ class TestChatterboxInstaller:
         with patch.object(inst, "_ensure_python311", return_value=Path("/fake/py")), \
              patch.object(inst, "_create_venv", return_value=Path("/fake/venv-py")), \
              patch.object(inst, "_pip_install"), \
+             patch.object(inst, "_import_error", return_value=None), \
              patch.object(inst, "_prefetch_models"), \
              patch.object(inst, "_apply_patch"), \
              patch.object(inst, "_smoke_test", side_effect=_smoke_sets_cancel):
@@ -544,6 +546,9 @@ class TestRunSubprocess:
         mock_proc.stdout = pipe
         mock_proc.returncode = -1
         mock_proc.wait.return_value = None
+        mock_proc.poll.return_value = None
+        mock_proc.terminate.side_effect = (
+            lambda: setattr(mock_proc.poll, "return_value", -1))
 
         with patch("src.engine_installer.subprocess.Popen", return_value=mock_proc):
             with pytest.raises(InterruptedError):
@@ -553,39 +558,32 @@ class TestRunSubprocess:
         # Pipe must be closed even when cancel raises mid-stream.
         assert pipe.closed is True
 
-    def test_wait_timeout_is_passed_through(self) -> None:
-        """_run_subprocess must call proc.wait(timeout=...) with a finite,
-        positive timeout. A missing timeout is the exact bug that froze the
-        install modal on a hung pip."""
-        mock_proc = MagicMock()
-        pipe = _FakePipe([])
-        mock_proc.stdout = pipe
-        mock_proc.returncode = 0
-        mock_proc.wait.return_value = None
+    @pytest.mark.parametrize("cancel", [False, True])
+    def test_a_silent_process_can_be_cancelled(self, cancel) -> None:
+        """pip prints nothing while it downloads, or while it hangs. The
+        cancel used to be noticed at the next line only."""
+        import sys
+        import time
 
-        with patch("src.engine_installer.subprocess.Popen", return_value=mock_proc):
-            _run_subprocess(["cmd"], timeout=42.0)
+        event = threading.Event()
+        if cancel:
+            threading.Timer(0.5, event.set).start()
+        started = time.monotonic()
+        cmd = [sys.executable, "-c", f"import time; time.sleep({60 if cancel else 1})"]
+        if cancel:
+            with pytest.raises(InterruptedError):
+                _run_subprocess(cmd, cancel_event=event)
+        else:
+            assert _run_subprocess(cmd, cancel_event=event).returncode == 0
+        assert time.monotonic() - started < 20
 
-        # The only wait() call in the happy path is the final one.
-        mock_proc.wait.assert_called_once()
-        _, kwargs = mock_proc.wait.call_args
-        assert kwargs.get("timeout") == 42.0
+    def test_other_pythons_packages_stay_out(self, monkeypatch) -> None:
+        import sys
 
-    def test_wait_timeout_propagates(self) -> None:
-        """If proc.wait() raises TimeoutExpired, the caller sees it so the
-        install dialog can surface the hang instead of spinning forever."""
-        mock_proc = MagicMock()
-        pipe = _FakePipe([])
-        mock_proc.stdout = pipe
-        mock_proc.returncode = None
-        mock_proc.wait.side_effect = subprocess.TimeoutExpired(cmd="pip", timeout=1.0)
-
-        with patch("src.engine_installer.subprocess.Popen", return_value=mock_proc):
-            with pytest.raises(subprocess.TimeoutExpired):
-                _run_subprocess(["cmd"], timeout=1.0)
-
-        # Even on timeout, the pipe must be closed.
-        assert pipe.closed is True
+        monkeypatch.setenv("PYTHONPATH", "C:/somewhere/else")
+        result = _run_subprocess(
+            [sys.executable, "-c", "import os; print(os.environ.get('PYTHONPATH'))"])
+        assert result.stdout == "None"
 
     def test_pipe_closed_when_progress_cb_raises(self) -> None:
         """If the progress callback itself raises, the finally must still
@@ -702,16 +700,14 @@ class TestPiperInstallerRemove:
         assert not target.exists()
         assert inst.remove() is False
 
-    def test_returns_true_and_deletes_dir(self, tmp_path, monkeypatch) -> None:
+    def test_deletes_only_its_own_voice(self, tmp_path, monkeypatch) -> None:
         inst = PiperInstaller()
-        target = tmp_path / "piper_voices_real"
-        target.mkdir()
-        # Drop a sentinel file so we can assert the whole subtree is gone.
-        (target / "harri.onnx").write_bytes(b"")
-        monkeypatch.setattr(inst, "_voice_dir", target, raising=True)
+        (tmp_path / "fi_FI-harri-medium.onnx").write_bytes(b"")
+        (tmp_path / "en_US-other.onnx").write_bytes(b"")
+        monkeypatch.setattr(inst, "_voice_dir", tmp_path, raising=True)
 
         assert inst.remove() is True
-        assert not target.exists()
+        assert [p.name for p in tmp_path.iterdir()] == ["en_US-other.onnx"]
 
 
 class TestChatterboxInstallerRemove:

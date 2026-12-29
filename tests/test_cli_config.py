@@ -221,3 +221,56 @@ class TestConfigReset:
         r = _cli("config", "reset", "--quiet", env=_home_env(tmp_path))
         assert r.returncode == 0
         assert r.stdout.strip() == ""
+
+
+# ---------------------------------------------------------------------------
+# Values that cannot work, and a file that cannot be read
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def config_cli(tmp_path, monkeypatch, capsys):
+    from src import app_config
+    from src.cli.__main__ import main
+
+    monkeypatch.setattr(app_config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(app_config, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr("src.cli.packs._packs_dir", lambda: tmp_path / "packs")
+
+    def run(*argv):
+        code = main(["config", *argv])
+        return code, app_config.load(), capsys.readouterr().err
+    return run
+
+
+@pytest.mark.parametrize("key, value", [
+    ("voice_id", "en-US-AriNeural"), ("voice_id", "voicepack:gone"),
+    ("language", "de"), ("reference_audio", "gone.wav"),
+    ("output_dir", "no such folder"), ("chunk_chars", "900"),
+    ("chunk_chars", "many")])
+def test_set_refuses_what_cannot_work(config_cli, key, value):
+    code, cfg, err = config_cli("set", key, value)
+    from src.app_config import UserConfig
+    assert code == 1 and err
+    assert cfg == UserConfig()
+
+
+def test_set_takes_what_works(config_cli, tmp_path, monkeypatch):
+    (tmp_path / "me.wav").write_bytes(b"x")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    code, cfg, err = config_cli("set", "reference_audio", "~/me.wav")
+    assert code == 0, err
+    assert cfg.reference_audio == str(tmp_path / "me.wav")
+    assert config_cli("set", "reference_audio", "")[1].reference_audio == ""
+    assert config_cli("set", "voice_id", "fi-FI-NooraNeural")[0] == 0
+    assert config_cli("set", "chunk_chars", "200")[1].chunk_chars == 200
+
+
+def test_reset_of_one_key_keeps_a_file_with_a_typo(config_cli, tmp_path):
+    broken = '{"speed": "+25%", "voice_id": "x",}'
+    (tmp_path / "config.json").write_text(broken, encoding="utf-8")
+    code, _, err = config_cli("reset", "speed")
+    assert code == 1 and "cannot be read" in err
+    assert (tmp_path / "config.json").read_text("utf-8") == broken
+    assert config_cli("reset")[0] == 0  # the way to start over

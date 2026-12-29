@@ -183,13 +183,6 @@ for the one-line rename that fixes it.
 `.txt` file will all work. Copy `book.epub` (or whatever book you have)
 into the `AudiobookMaker/` folder you cloned in step 1.
 
-**6. Make an output folder.** The synthesis script doesn't create it
-for you:
-
-```bash
-mkdir out
-```
-
 You're now ready to synthesize. Continue to the next section.
 
 ## Run it
@@ -200,7 +193,7 @@ Windows (PowerShell — backticks are line-continuations):
 ```powershell
 .venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py `
     --epub book.epub `
-    --out out\book.mp3 `
+    --out .local\audiobooks `
     --language en `
     --device cuda
 ```
@@ -209,7 +202,7 @@ Linux (bash — backslashes are line-continuations):
 ```bash
 .venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py \
     --epub book.epub \
-    --out out/book.mp3 \
+    --out .local/audiobooks \
     --language en \
     --device cuda
 ```
@@ -227,8 +220,12 @@ or Windows Update could otherwise send you back to zero.
 What the flags mean:
 
 - **`--epub` / `--pdf` / `--text-file`** — the input. Swap based on
-  format; the script has a dedicated parser for each.
-- **`--out`** — where the final MP3 lands.
+  format; the script has a dedicated parser for each. `--epub` needs two
+  extra libraries in the engine environment:
+  `.venv-chatterbox\Scripts\python.exe -m pip install ebooklib==0.20 beautifulsoup4==4.14.3`.
+  The app itself does not need them there, because it extracts the text first.
+- **`--out`**: the folder for the results. The script makes a folder named after
+  the book in it, with one MP3 per chapter and the whole book as `00_full.mp3`.
 - **`--language fi` or `en`** — which model pipeline to use (see
   next section).
 - **`--device cuda`** — use the GPU.
@@ -280,7 +277,7 @@ add `--chapters N,M` to synthesize only those chapters:
 .venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py `
     --epub book.epub `
     --chapters 10,11 `
-    --out out\test.mp3 `
+    --out .local\scratch `
     --language en --device cuda
 ```
 
@@ -325,34 +322,34 @@ filename. Each case shows Windows first, then Linux.
 
 **Finnish EPUB:**
 ```powershell
-.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --epub Book.epub --out out\book.mp3 --language fi --device cuda
+.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --epub Book.epub --out .local\audiobooks --language fi --device cuda
 ```
 ```bash
-.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --epub Book.epub --out out/book.mp3 --language fi --device cuda
+.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --epub Book.epub --out .local/audiobooks --language fi --device cuda
 ```
 
 **Finnish PDF:**
 ```powershell
-.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --pdf Book.pdf --out out\book.mp3 --language fi --device cuda
+.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --pdf Book.pdf --out .local\audiobooks --language fi --device cuda
 ```
 ```bash
-.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --pdf Book.pdf --out out/book.mp3 --language fi --device cuda
+.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --pdf Book.pdf --out .local/audiobooks --language fi --device cuda
 ```
 
 **English EPUB:**
 ```powershell
-.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --epub Book.epub --out out\book.mp3 --language en --device cuda
+.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --epub Book.epub --out .local\audiobooks --language en --device cuda
 ```
 ```bash
-.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --epub Book.epub --out out/book.mp3 --language en --device cuda
+.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --epub Book.epub --out .local/audiobooks --language en --device cuda
 ```
 
 **English PDF:**
 ```powershell
-.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --pdf Book.pdf --out out\book.mp3 --language en --device cuda
+.venv-chatterbox\Scripts\python.exe scripts\generate_chatterbox_audiobook.py --pdf Book.pdf --out .local\audiobooks --language en --device cuda
 ```
 ```bash
-.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --pdf Book.pdf --out out/book.mp3 --language en --device cuda
+.venv-chatterbox/bin/python scripts/generate_chatterbox_audiobook.py --pdf Book.pdf --out .local/audiobooks --language en --device cuda
 ```
 
 

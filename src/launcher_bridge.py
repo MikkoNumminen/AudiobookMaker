@@ -208,13 +208,17 @@ class ChatterboxLineParser:
     _GPU_FALLBACK_RE = re.compile(
         r"^\[setup\] gpu fallback: gpu=(.+?); capability=(\S+); torch=(\S+)$"
     )
+    # Where the run's files go. Every runner version prints it, and names its
+    # chapter files relative to it.
+    _OUT_DIR_RE = re.compile(r"^\[setup\] out=(.+)$")
+    _run_dir = ""
     _CHAPTER_START_RE = re.compile(
         r"^\[chapter (\d+)/(\d+)\] idx=(\d+) title=(.+?) chunks=(\d+)"
     )
     _CHAPTER_WROTE_RE = re.compile(
-        r"^\[chapter (\d+)/(\d+)\] wrote (\S+\.mp3) \(([\d.]+)s\)"
+        r"^\[chapter (\d+)/(\d+)\] wrote (.+\.mp3) \((-?[\d.]+)s\)"
     )
-    _FULL_WROTE_RE = re.compile(r"^\[full\] wrote (\S+\.mp3) \(([\d.]+)s\)")
+    _FULL_WROTE_RE = re.compile(r"^\[full\] wrote (.+\.mp3) \((-?[\d.]+)s\)")
     _DONE_RE = re.compile(r"^\[done\] (\d+)/(\d+) chunks")
     _ERROR_RE = re.compile(r"^\[error\]")
     # One chunk could not be synthesized and stands in as silence; the run
@@ -324,6 +328,10 @@ class ChatterboxLineParser:
         """Classify one line into a ``ProgressEvent``."""
         line = line.rstrip("\r\n")
 
+        m = self._OUT_DIR_RE.match(line)
+        if m:
+            self._run_dir = m.group(1)
+
         m = self._CHUNK_RE.match(line)
         if m:
             try:
@@ -391,14 +399,16 @@ class ChatterboxLineParser:
                 kind="chapter_done",
                 chapter_idx=int(m.group(1)),
                 chapter_total=int(m.group(2)),
-                output_path=m.group(3),
+                output_path=os.path.join(self._run_dir, m.group(3)),
                 raw_line=line,
             )
 
         m = self._FULL_WROTE_RE.match(line)
         if m:
             return ProgressEvent(
-                kind="full_done", output_path=m.group(1), raw_line=line
+                kind="full_done",
+                output_path=os.path.join(self._run_dir, m.group(1)),
+                raw_line=line,
             )
 
         m = self._DONE_RE.match(line)
@@ -503,7 +513,9 @@ class ChatterboxRunner:
         out_dir: str = "",
         extra_args: Optional[list[str]] = None,
         language: str = "fi",
+        extra_env: Optional[dict[str, str]] = None,
     ) -> None:
+        self.extra_env = extra_env or {}
         self.python_exe = python_exe
         self.script_path = script_path
         self.pdf_path = pdf_path
@@ -556,11 +568,12 @@ class ChatterboxRunner:
         env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         env["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
         env["TQDM_DISABLE"] = "1"
+        env.update(self.extra_env)
 
         creationflags = 0
         if sys.platform == "win32":
-            # CREATE_NEW_PROCESS_GROUP: so CTRL_C_EVENT can target the child
-            # without killing the launcher. See cancel() below.
+            # CREATE_NEW_PROCESS_GROUP: Ctrl+C in the command-line tool's
+            # console must reach only the tool, which then calls cancel().
             # CREATE_NO_WINDOW: hide the console window that would otherwise
             # flash when the subprocess spawns ffmpeg, ffprobe, etc.
             creationflags = (
@@ -611,8 +624,16 @@ class ChatterboxRunner:
             raise
 
     def cancel(self) -> None:
-        """Send a clean cancel signal. The runner finishes the current chunk
-        then exits with code 0 and a ``[signal]`` marker."""
+        """Stop the runner. Never raises.
+
+        Finished chunks are on disk, each moved into place when complete, so
+        stopping at any moment loses the chunk being made and nothing else.
+
+        Windows has no clean signal for this: a console-less program cannot
+        send Ctrl+C, and a child in its own process group ignores it. The
+        runner is ended there. Elsewhere it gets SIGINT, finishes its chunk
+        and exits with code 0 and a ``[signal]`` marker.
+        """
         proc = self._state.proc
         if proc is None or proc.poll() is not None:
             return
@@ -621,13 +642,11 @@ class ChatterboxRunner:
         self._state.cancel_requested.set()
         try:
             if sys.platform == "win32":
-                # CTRL_C_EVENT is the only way to raise SIGINT in the child
-                # process group on Windows.
-                proc.send_signal(signal.CTRL_C_EVENT)  # type: ignore[attr-defined]
+                proc.terminate()
             else:
                 proc.send_signal(signal.SIGINT)
-        except (OSError, ProcessLookupError):
-            pass
+        except (OSError, ValueError):
+            logger.warning("could not signal the runner", exc_info=True)
 
     def poll_event(self, timeout: float = 0.0) -> Optional[ProgressEvent]:
         """Return the next queued event or ``None`` if nothing available."""
@@ -759,6 +778,8 @@ class ChatterboxRunner:
     # Poll slice while waiting for natural completion — small enough that a
     # cancel request is honoured promptly, large enough to be free.
     _POLL_INTERVAL_S: float = 1.0
+    # Two polls this far apart mean the computer was asleep in between.
+    _ASLEEP_GAP_S: float = 30.0
 
     def _waiter_loop(self) -> None:
         proc = self._state.proc
@@ -811,7 +832,7 @@ class ChatterboxRunner:
         runner prints a line per chunk: prolonged silence is the actual signal
         that it has stopped working.
         """
-        start = time.monotonic()
+        start = previous = time.monotonic()
         while True:
             try:
                 return proc.wait(timeout=self._POLL_INTERVAL_S)
@@ -820,6 +841,14 @@ class ChatterboxRunner:
             if self._state.cancel_requested.is_set():
                 return self._escalate_shutdown(proc)
             now = time.monotonic()
+            gap = now - previous
+            previous = now
+            if gap > self._ASLEEP_GAP_S:
+                # The computer slept, and the runner with it. The clock went
+                # on, so take that time out of both limits.
+                start += gap
+                self._state.last_output_at = min(
+                    now, self._state.last_output_at + gap)
             if now - self._state.last_output_at > self._MAX_IDLE_S:
                 logger.warning(
                     "runner produced no output for %.0f s; treating as wedged",

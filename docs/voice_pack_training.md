@@ -81,8 +81,13 @@ ffmpeg -i "D:/path/to/source_audiobook.m4b" \
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_analyze.py \
   --input sample_1h.wav \
+  --language fi \
   --out analysis_1h/
 ```
+
+`--language` is the language spoken in the recording. It must be right: with
+the wrong one the transcripts do not match the audio, and no later step
+notices. Give the same language to `voice_pack_train.py`.
 
 Outputs:
 - `analysis_1h/transcripts.jsonl` — one VoiceChunk per line.
@@ -219,7 +224,8 @@ Outputs under `runs/sample_1h/`:
 - `manifest_snapshot.json` — frozen dataset spec.
 - `run_command.txt` — exact argv to reproduce the run.
 - `training.log` — per-step loss + LR + checkpoint markers.
-- `adapter/` — PEFT LoRA adapter ready to load.
+- `adapter/`: the PEFT LoRA adapter with the lowest loss, ready to load.
+- `adapter_last/`: the adapter as it was when the run ended.
 
 Expected: ~30–60 min wall time for 1 h of source audio on a 3080 Ti.
 
@@ -228,10 +234,17 @@ Expected: ~30–60 min wall time for 1 h of source audio on a 3080 Ti.
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_package.py \
   --adapter runs/sample_1h/adapter/ \
+  --name "my_narrator" \
   --tier full_lora \
+  --tier-reason "about 60 min of audio" \
+  --total-source-minutes 60 \
   --sample dataset_1h/wavs/0000.wav \
-  --out voice_packs/my_narrator/
+  --out .local/voice_packs
 ```
+
+The pack gets a folder of its own in `--out`, named after `--name`. Its
+language is the one the adapter was trained for. The voice is cloned from the
+sample clip; pass `--reference` to use a better one for that.
 
 LoRA packs record `max_chunk_chars: 120` in `meta.yaml`. A LoRA pack can
 end a long chunk in garbled sound, so the audiobook runner splits text
@@ -251,8 +264,10 @@ small dataset. Instead, package the reference clip directly:
   --reference .local/voice_runs/refs_short/SPEAKER_00.wav \
   --name "speaker_00_local" \
   --language fi \
-  --tier-reason "source under 5 min — few-shot only, no LoRA" \
-  --out .local/voice_packs/speaker_00_short/
+  --tier-reason "source under 5 min, few-shot only, no LoRA" \
+  --total-source-minutes 4 \
+  --sample .local/voice_runs/refs_short/SPEAKER_00.wav \
+  --out .local/voice_packs
 ```
 
 No `--adapter` flag — the few-shot pack carries only the reference WAV.
@@ -297,7 +312,9 @@ one-take run, so rerunning an old output folder with `--takes` renders
 everything again instead of reusing unchecked chunks.
 
 ```bash
-.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py \n  --text-file story.txt --out .local/audiobooks/story \n  --voice-pack .local/voice_packs/<pack> --takes 3
+.venv-chatterbox/Scripts/python.exe scripts/generate_chatterbox_audiobook.py \
+  --text-file story.txt --out .local/audiobooks/story \
+  --voice-pack .local/voice_packs/<pack> --takes 3
 ```
 
 ## What still needs a human

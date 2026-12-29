@@ -6,16 +6,17 @@ import hashlib
 import sys
 import json
 import logging
+import re
 import threading
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src import auto_updater
 from src.auto_updater import (
     UpdateInfo,
-    _assert_bat_safe_path,
-    _assert_ps_safe_path,
     _extract_sha256,
     check_for_update,
     clear_pending_marker,
@@ -26,6 +27,10 @@ from src.auto_updater import (
     _write_pending_marker,
     prune_old_installers,
 )
+
+
+# The tests below replace sys.executable with a fake app path.
+PYTHON = sys.executable
 
 
 class TestPruneOldInstallers:
@@ -483,6 +488,34 @@ class TestCheckForUpdateMalformedResponse:
         assert _extract_sha256(None) is None  # type: ignore[arg-type]
 
 
+class TestFailedCheckIsTellable:
+    """available=False alone cannot say "offline", so error does."""
+
+    @pytest.mark.parametrize("failure", [
+        "HTTPError", "URLError", "not json", "a list", "no tag"])
+    @patch("src.auto_updater.urlopen")
+    def test_error_is_set(self, mock_urlopen: MagicMock, failure) -> None:
+        from urllib.error import HTTPError, URLError
+        if failure == "HTTPError":
+            mock_urlopen.side_effect = HTTPError("u", 403, "rate limited", {}, None)
+        elif failure == "URLError":
+            mock_urlopen.side_effect = URLError("offline")
+        elif failure == "no tag":
+            mock_urlopen.return_value = _mock_github_response(tag=None)
+        else:
+            mock_urlopen.return_value = _mock_github_response()
+            mock_urlopen.return_value.read.return_value = (
+                b"<html>" if failure == "not json" else b"[]")
+        info = check_for_update("2.0.0")
+        assert info.available is False
+        assert info.error
+
+    @patch("src.auto_updater.urlopen")
+    def test_up_to_date_is_not_an_error(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _mock_github_response(tag="v2.0.0")
+        assert check_for_update("2.0.0").error == ""
+
+
 class TestSidecarSha256Fallback:
     """When the release body lacks a SHA-256 line, fall back to the
     `.exe.sha256` sidecar asset uploaded by the release pipeline."""
@@ -743,7 +776,7 @@ class TestDownloadUpdate:
             latest_version="3.0.0",
             download_url="https://example.com/dl.exe",
             release_notes="",
-            asset_size_bytes=1000,
+            asset_size_bytes=len(b"fake-installer-bytes"),
             sha256=sha256,
         )
 
@@ -815,6 +848,20 @@ class TestDownloadUpdate:
             # The verified file is promoted from .part — no .part left behind.
             assert not (tmp_path / (dest.name + ".part")).exists()
             dest.unlink(missing_ok=True)
+
+    @patch("src.auto_updater.urlopen")
+    def test_a_dropped_connection_is_not_reported_as_tampering(
+        self, mock_urlopen: MagicMock, tmp_path
+    ) -> None:
+        from src.auto_updater import IntegrityError
+
+        mock_urlopen.return_value = _mock_download_response(b"fake-inst")
+        update = self._make_update_info(sha256="b" * 64)
+        with patch("src.auto_updater.UPDATE_DIR", tmp_path):
+            with pytest.raises(RuntimeError, match="stopped early") as exc:
+                download_update(update)
+        assert not isinstance(exc.value, IntegrityError)
+        assert list(tmp_path.iterdir()) == []
 
     @patch("src.auto_updater.urlopen")
     def test_failure_leaves_no_exe_or_part(
@@ -1153,8 +1200,20 @@ class TestPendingMarker:
         result = tmp_path / "result.json"
         with ctx:
             assert read_update_result() is None  # missing → None
-            result.write_text("not json")
-            assert read_update_result() is None  # corrupt → None (degrade)
+            for junk in (b"not json", b"\xff\xfe\x00", b"[]", b"5"):
+                result.write_bytes(junk)
+                assert read_update_result() is None  # corrupt → None (degrade)
+
+    def test_a_corrupt_marker_never_stops_the_launch(self, tmp_path) -> None:
+        """Read on every start, so a file cut short by a power loss that
+        raised here kept the app from opening at all."""
+        from src.auto_updater import is_post_update_launch
+        ctx, marker = self._patch_marker(tmp_path)
+        with ctx:
+            for junk in (b"", b"\xff\xfe\x00", b"[]", b'"x"'):
+                marker.write_bytes(junk)
+                assert is_post_update_launch("3.0.0") is False
+                assert verify_pending_update("3.0.0") is None
 
     def test_verify_ignores_stale_marker_older_than_24h(self, tmp_path) -> None:
         import json
@@ -1217,138 +1276,6 @@ class TestPendingMarker:
 
 
 # ---------------------------------------------------------------------------
-# Batch-metacharacter guard for apply_update's relaunch .bat
-# ---------------------------------------------------------------------------
-
-
-class TestAssertBatSafePath:
-    """_assert_bat_safe_path refuses paths that would corrupt the relaunch .bat."""
-
-    def test_safe_windows_path_does_not_raise(self) -> None:
-        from pathlib import Path
-        # Representative of Path.home()/tempfile.gettempdir() output.
-        _assert_bat_safe_path(
-            Path("C:/Users/alice/Downloads/installer.exe"), "installer_path"
-        )
-
-    def test_safe_path_with_spaces_does_not_raise(self) -> None:
-        from pathlib import Path
-        # Spaces are fine — the .bat quotes every substitution.
-        _assert_bat_safe_path(
-            Path("C:/Users/Alice Smith/AppData/Local/Temp/x.exe"),
-            "installer_path",
-        )
-
-    def test_double_quote_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path('C:/evil"path/installer.exe'), "installer_path"
-            )
-
-    def test_percent_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/%USERPROFILE%/installer.exe"), "installer_path"
-            )
-
-    def test_caret_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/weird^path/installer.exe"), "installer_path"
-            )
-
-    def test_ampersand_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/a&b/installer.exe"), "installer_path"
-            )
-
-    def test_newline_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="batch-unsafe"):
-            _assert_bat_safe_path(
-                Path("C:/a\nb/installer.exe"), "installer_path"
-            )
-
-    def test_error_message_includes_label(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="installer_path"):
-            _assert_bat_safe_path(
-                Path('C:/bad"path.exe'), "installer_path"
-            )
-
-
-class TestAssertPsSafePath:
-    """_assert_ps_safe_path refuses paths that would corrupt the splash .ps1."""
-
-    def test_safe_windows_path_does_not_raise(self) -> None:
-        from pathlib import Path
-        _assert_ps_safe_path(
-            Path("C:/Program Files/AudiobookMaker/_internal/assets/icon.png"),
-            "icon_png",
-        )
-
-    def test_safe_path_with_spaces_does_not_raise(self) -> None:
-        from pathlib import Path
-        # Spaces are fine — the .ps1 wraps the path in double-quotes.
-        _assert_ps_safe_path(
-            Path("C:/Users/Alice Smith/AppData/Local/AudiobookMaker/assets/icon.png"),
-            "icon_png",
-        )
-
-    def test_double_quote_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path('C:/evil"path/icon.png'), "icon_png"
-            )
-
-    def test_backtick_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path("C:/weird`path/icon.png"), "icon_png"
-            )
-
-    def test_dollar_raises(self) -> None:
-        """`$` starts PowerShell variable interpolation — must be rejected."""
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path("C:/$env:TEMP/icon.png"), "icon_png"
-            )
-
-    def test_newline_raises(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="PowerShell-unsafe"):
-            _assert_ps_safe_path(
-                Path("C:/a\nb/icon.png"), "icon_png"
-            )
-
-    def test_error_message_includes_label(self) -> None:
-        import pytest
-        from pathlib import Path
-        with pytest.raises(ValueError, match="icon_png"):
-            _assert_ps_safe_path(
-                Path('C:/bad"path.png'), "icon_png"
-            )
-
-
-# ---------------------------------------------------------------------------
 # apply_update: orphan-file cleanup when Popen fails
 # ---------------------------------------------------------------------------
 
@@ -1373,12 +1300,9 @@ class TestApplyUpdatePopenCleanup:
         # Route %TEMP% to tmp_path so the scripts are easy to find.
         monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
 
-        # Installer path must live under tmp_path so _assert_bat_safe_path
-        # accepts it and we can inspect the tmp dir cleanly.
         fake_installer = tmp_path / "installer.exe"
         fake_installer.write_bytes(b"fake")
 
-        # Icon path must exist and pass _assert_ps_safe_path.
         icon_dir = tmp_path / "app" / "_internal" / "assets"
         icon_dir.mkdir(parents=True)
         (icon_dir / "icon.png").write_bytes(b"\x89PNG")
@@ -1472,6 +1396,12 @@ class TestApplyUpdateClosesOrphans:
             "taskkill must run before the silent install"
         )
 
+    def test_splash_never_locks_the_picture_the_installer_replaces(self) -> None:
+        source = Path(auto_updater.__file__).read_text(encoding="utf-8")
+        script = source[source.index("splash_ps1.write_text("):source.index("$form.ShowDialog()")]
+        code = "\n".join(l for l in script.splitlines() if not l.strip().startswith("#"))
+        assert "FromStream" in code and "FromFile" not in code
+
     def test_relaunch_bat_records_installer_exit_code(self, tmp_path, monkeypatch):
         from unittest.mock import patch
         from src import auto_updater
@@ -1509,19 +1439,28 @@ class TestApplyUpdateClosesOrphans:
         assert 'set "EXITCODE=%ERRORLEVEL%"' in bat, bat
         assert '>"%RESULT%" echo {"exit_code": %EXITCODE%}' in bat, bat
         assert bat.index("EXITCODE") < bat.index('start "" "%APPEXE%"')
+        # If that write fails, the file still says "running", and an app
+        # started without --installed would close at once.
+        assert 'start "" "%APPEXE%" --installed' in bat, bat
 
 
 @pytest.mark.skipif(
     sys.platform != "win32", reason="runs the relaunch .bat through cmd.exe"
 )
-class TestRelaunchBatNonAsciiInstallDir:
+class TestRelaunchBatInstallDirNames:
     """Field report: an app installed under "Äänikirjat" relaunched from a
     new "├ä├ñnikirjat" folder after an auto-update. The .bat carried the path
     as UTF-8 and cmd.exe decoded it in the OEM codepage, so the silent install
     went to the garbled folder. This runs the generated .bat's own variable
-    setup in a real cmd.exe and checks the path still resolves."""
+    setup in a real cmd.exe and checks the path still resolves.
 
-    def test_install_dir_reaches_cmd_intact(self, tmp_path, monkeypatch):
+    An install folder with a batch or PowerShell special character used to be
+    refused outright, so such an app could never update."""
+
+    @pytest.mark.parametrize("folder", [
+        "Äänikirjat", "Books & Audio", "100% ^books^", "%TEMP%", "$home `x` (1)!",
+    ])
+    def test_install_dir_reaches_cmd_intact(self, tmp_path, monkeypatch, folder):
         import subprocess
         from unittest.mock import patch
         from src import auto_updater
@@ -1530,7 +1469,7 @@ class TestRelaunchBatNonAsciiInstallDir:
         monkeypatch.setattr("src.auto_updater.UPDATE_RESULT", tmp_path / "result.json")
         fake_installer = tmp_path / "installer.exe"
         fake_installer.write_bytes(b"fake")
-        app_dir = tmp_path / "Äänikirjat" / "AudiobookMaker"
+        app_dir = tmp_path / folder / "AudiobookMaker"
         (app_dir / "_internal" / "assets").mkdir(parents=True)
         (app_dir / "_internal" / "assets" / "icon.png").write_bytes(b"\x89PNG")
         app_exe = app_dir / "AudiobookMaker.exe"
@@ -1560,6 +1499,9 @@ class TestRelaunchBatNonAsciiInstallDir:
         # Keep the script's variable setup (everything before the first blank
         # line), then check the variables the installer and relaunch use.
         setup = bat.split("\r\n\r\n")[0]
+        # The real installer call, with an "installer" that notes its /DIR.
+        install_line = next(ln for ln in bat.split("\r\n") if "/VERYSILENT" in ln)
+        args_seen = tmp_path / "args.txt"
         probe = tmp_path / "probe.bat"
         found = tmp_path / "found.txt"
         probe.write_bytes(
@@ -1567,6 +1509,13 @@ class TestRelaunchBatNonAsciiInstallDir:
                 setup + "\r\n"
                 f'if exist "%APPDIR%\\AudiobookMaker.exe" if exist "%APPEXE%" '
                 f'echo ok>"{found}"\r\n'
+                + install_line.replace(
+                    '"%INSTALLER%"',
+                    f'"{PYTHON}" -I -c "import sys;'
+                    f"open(r'{args_seen}','w',encoding='utf-8')"
+                    f'.write(sys.argv[-1])"',
+                )
+                + "\r\n"
             ).encode("ascii")
         )
         # CREATE_NO_WINDOW like the real launch: a fresh console starts in the
@@ -1578,7 +1527,12 @@ class TestRelaunchBatNonAsciiInstallDir:
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        assert found.exists(), "cmd.exe could not resolve the non-ASCII install dir"
+        assert found.exists(), f"cmd.exe could not resolve {folder!r}"
+        assert args_seen.read_text(encoding="utf-8") == f"/DIR={app_dir}"
+        assert popen_kwargs["env"]["ABM_ICON"] == str(
+            app_dir / "_internal" / "assets" / "icon.png"
+        )
+        assert folder not in (tmp_path / "audiobookmaker_splash.ps1").read_text("ascii")
 
 
 class TestInstallConsistency:
@@ -1647,3 +1601,104 @@ class TestInstallConsistency:
         text = Path("src/auto_updater.py").read_text(encoding="utf-8")
         m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', text)
         assert m is not None and m.group(1) == APP_VERSION
+
+
+class TestAnUpdateThatIsNotFinished:
+    """The .exe is the first file the installer replaces, so the new version
+    number alone says nothing about the rest."""
+
+    @pytest.fixture(autouse=True)
+    def _state(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(auto_updater, "UPDATE_RESULT", tmp_path / "result.json")
+        monkeypatch.setattr(auto_updater, "PENDING_MARKER", tmp_path / "pending.json")
+        monkeypatch.setattr(
+            auto_updater, "_LEGACY_PENDING_MARKER", tmp_path / "legacy.json")
+        # As the relaunch script writes it.
+        auto_updater.UPDATE_RESULT.write_text('{"running": true}', encoding="utf-8")
+        auto_updater.PENDING_MARKER.write_text(json.dumps(
+            {"expected_version": "3.0.0", "installer_path": "s.exe",
+             "started_at": __import__("time").time()}), encoding="utf-8")
+
+    def test_one_that_was_cut_off_counts_as_failed(self) -> None:
+        assert verify_pending_update("3.0.0") is not None
+
+    def test_the_app_stays_out_of_a_running_installers_way(self, monkeypatch) -> None:
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
+        assert auto_updater.update_is_being_installed() is True
+        # An installer the user started by hand: nothing would reopen the app.
+        auto_updater.clear_update_result()
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
+        assert auto_updater.update_is_being_installed() is False
+
+
+    def test_the_seconds_before_the_installer_has_started(self, monkeypatch) -> None:
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: False)
+        written = auto_updater.UPDATE_RESULT.stat().st_mtime
+        for later, busy in ((1, True), (119, True), (121, False), (-60, False)):
+            monkeypatch.setattr(auto_updater.time, "time", lambda: written + later)
+            assert auto_updater.update_is_being_installed() is busy, later
+        monkeypatch.setattr(auto_updater.time, "time", lambda: written + 1)
+        auto_updater.UPDATE_RESULT.write_text('{"exit_code": 0}', encoding="utf-8")
+        assert auto_updater.update_is_being_installed() is False
+
+    def _as_installed(self, monkeypatch, tmp_path, stamp: str | None) -> None:
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+        if stamp is not None:
+            (tmp_path / "build_stamp.txt").write_text(stamp, encoding="utf-8")
+
+    @pytest.mark.parametrize("stamp", ["3.24.4", None])
+    def test_an_update_that_an_older_version_started(
+        self, monkeypatch, tmp_path, stamp,
+    ) -> None:
+        """Its script writes no record until the installer has finished."""
+        auto_updater.UPDATE_RESULT.unlink()
+        monkeypatch.setattr(auto_updater, "installer_is_running", lambda: True)
+        monkeypatch.setattr(auto_updater, "APP_VERSION", "3.99.0")
+        self._as_installed(monkeypatch, tmp_path, stamp)
+        assert auto_updater.update_is_being_installed() is True
+        self._as_installed(monkeypatch, tmp_path, "3.99.0")  # copied last
+        assert auto_updater.update_is_being_installed() is False
+
+    @pytest.mark.parametrize("record", ['{"running": true}', '{"exit_code": 5}'])
+    def test_a_version_installed_by_hand_afterwards_is_fine(
+        self, monkeypatch, tmp_path, record,
+    ) -> None:
+        auto_updater.UPDATE_RESULT.write_text(record, encoding="utf-8")
+        self._as_installed(monkeypatch, tmp_path, "2.9.0")  # half finished
+        assert verify_pending_update("3.0.0") is not None
+        self._as_installed(monkeypatch, tmp_path, "3.0.0")
+        assert verify_pending_update("3.0.0") is None
+        assert not auto_updater.PENDING_MARKER.exists()
+
+
+class TestInstallerFileOrder:
+    def test_stamp_comes_last_and_the_splash_picture_is_never_replaced(self) -> None:
+        iss = (Path(__file__).parent.parent / "installer" / "setup.iss").read_text(encoding="utf-8")
+        files = iss[iss.index("\n[Files]"):iss.index("\n[Icons]")]
+        code = re.sub(r"\\\n\s*", "", "\n".join(
+            l for l in files.splitlines() if not l.startswith(";")))
+        entries = re.findall(r'^Source: "([^"]+)"(.*)$', code, re.M)
+        assert "icon.png" in entries[0][1] and "build_stamp.txt" in entries[0][1]
+        by_name = {src.rsplit("\\", 1)[1]: rest for src, rest in entries}
+        assert "onlyifdoesntexist" in by_name["icon.png"]
+        assert entries[-1][0].endswith("build_stamp.txt")
+
+    def test_what_an_unattended_update_needs(self) -> None:
+        folder = Path(__file__).parent.parent / "installer"
+        iss = (folder / "setup.iss").read_text(encoding="utf-8")
+        assert re.search(r"^CloseApplications=force$", iss, re.M)
+        assert re.search(r"^RedirectionGuard=no$", iss, re.M)
+        assert "__pycache__" in iss[iss.index("\n[UninstallDelete]"):]
+        # Both starts happen while the installer's own mutex still exists.
+        assert 'Parameters: "--installed"' in iss
+        assert "'--installed'" in (folder / "keep_install_dir.iss").read_text(
+            encoding="utf-8")
+
+    def test_the_app_and_the_installer_agree_on_the_mutex(self) -> None:
+        from src import process_lock
+        iss = (Path(__file__).parent.parent / "installer" / "setup.iss").read_text(encoding="utf-8")
+        name = re.search(r"^SetupMutex=(\S+)$", iss, re.M).group(1)
+        with patch.object(process_lock, "_mutex_exists", return_value=True) as seen:
+            assert process_lock.installer_is_running()
+        seen.assert_called_once_with(name)

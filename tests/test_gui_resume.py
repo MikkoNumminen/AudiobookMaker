@@ -45,9 +45,12 @@ def app(_shared_app, clean_registry, tmp_path, monkeypatch):
     _shared_app._is_sample_run = False
     _shared_app._job_state = None
     _shared_app._pending_auto_retries = 0
+    _shared_app._resuming = False
+    _shared_app._ref_audio_var.set("")
     _shared_app._chatterbox_runner = None
     _shared_app._resume_cache_valid = False
     _shared_app._resume_cache = None
+    job_state.release_all()
     while not _shared_app._event_queue.empty():
         _shared_app._event_queue.get_nowait()
     return _shared_app
@@ -178,9 +181,91 @@ class TestContinueRestoresTheJob:
         app._synth_running = False
 
 
+class TestContinueKeepsTheReferenceVoice:
+    """The runner's cache is keyed on the recording, so continuing with
+    another one starts over and deletes the finished parts."""
+
+    def _continue(self, app):
+        self.used = []
+        with patch.object(app, "_on_convert_click", side_effect=lambda:
+                          self.used.append(app._ref_audio_var.get())) as convert, \
+                patch.object(app, "_save_changed_choices"), \
+                patch("src.gui_unified.messagebox.showerror") as err:
+            app._on_continue_click()
+        return convert.call_count, err
+
+    def _job_with_reference(self, tmp_path, **overrides):
+        ref = tmp_path / "ref.wav"
+        ref.write_bytes(b"voice")
+        _saved_job(tmp_path, reference_audio=str(ref), **{
+            "reference_sha256": job_state.file_sha256(str(ref)), **overrides})
+        return ref
+
+    def test_the_saved_reference_is_put_back(self, app, tmp_path):
+        ref = self._job_with_reference(tmp_path)
+        app._ref_audio_var.set("another.wav")
+        assert self._continue(app)[0] == 1
+        assert self.used == [str(ref)]
+        # The next book gets the recording the user has chosen for it.
+        assert app._ref_audio_var.get() == "another.wav"
+
+    def test_a_reference_added_later_is_removed(self, app, tmp_path):
+        _saved_job(tmp_path)
+        app._ref_audio_var.set("another.wav")
+        assert self._continue(app)[0] == 1
+        assert self.used == [""]
+
+    @pytest.mark.parametrize("damage", [
+        lambda ref: ref.unlink(), lambda ref: ref.write_bytes(b"other voice")])
+    def test_a_missing_or_replaced_file_blocks_the_resume(self, app, tmp_path, damage):
+        ref = self._job_with_reference(tmp_path)
+        damage(ref)
+        started, err = self._continue(app)
+        assert started == 0
+        assert str(ref) in err.call_args.args[1]
+        assert job_state.load() is not None, "putting the file back must still work"
+
+    def test_a_job_from_an_older_version_still_continues(self, app, tmp_path):
+        self._job_with_reference(tmp_path, reference_sha256="")
+        assert self._continue(app)[0] == 1
+
+    def test_another_engine_blocks_the_resume(self, app, tmp_path):
+        _saved_job(tmp_path, engine_id="some_other_engine")
+        started, err = self._continue(app)
+        assert (started, err.call_count) == (0, 1)
+
+
 class TestAutoRetry:
+    @pytest.mark.parametrize("meanwhile", ["converting", "updating", "finished"])
+    def test_dropped_when_something_else_was_started(self, app, tmp_path, meanwhile):
+        app._job_state = _saved_job(tmp_path, job_id="first")
+        with patch.object(app, "after") as after:
+            app._auto_retry_or_offer_continue()
+        retry = after.call_args.args[1]
+        if meanwhile == "converting":
+            app._synth_running = True
+        elif meanwhile == "updating":
+            app._updating = object()
+        else:
+            job_state.forget(app._job_state)
+        try:
+            with patch.object(app, "_start_chatterbox_subprocess") as run:
+                retry()
+        finally:
+            app._synth_running, app._updating = False, None
+        run.assert_not_called()
+
+    def test_a_new_conversion_gets_its_own_retry(self, app):
+        """Only a Continue inherits the spent budget."""
+        app._pending_auto_retries = 1
+        app._record_job_start()
+        assert job_state.load().auto_retries == 0
+        app._pending_auto_retries, app._resuming = 1, True
+        app._record_job_start()
+        assert job_state.load().auto_retries == 1
+
     def test_first_failure_retries_by_itself(self, app, tmp_path):
-        _saved_job(tmp_path, auto_retries=0)
+        app._job_state = _saved_job(tmp_path, auto_retries=0)
         with patch.object(app, "after") as after:
             retried = app._auto_retry_or_offer_continue()
         assert retried is True
@@ -188,24 +273,48 @@ class TestAutoRetry:
 
     def test_second_failure_stops_and_asks(self, app, tmp_path):
         """A deterministic crash must not burn attempt after attempt."""
-        _saved_job(tmp_path, auto_retries=1)
-        app._pending_auto_retries = 1
+        app._job_state = _saved_job(tmp_path, auto_retries=1)
         with patch.object(app, "after") as after:
             retried = app._auto_retry_or_offer_continue()
         assert retried is False
         assert after.call_count == 0
 
     def test_the_retry_is_recorded_so_the_budget_is_not_reset(self, app, tmp_path):
-        _saved_job(tmp_path, auto_retries=0)
+        app._job_state = _saved_job(tmp_path, auto_retries=0, job_id="j")
         with patch.object(app, "after"):
             app._auto_retry_or_offer_continue()
-        assert job_state.load().auto_retries == 1
+        # Not spent by the pause before it, only by a retry that starts.
+        assert job_state.load().auto_retries == 0
+        with patch.object(app, "_why_no_retry", return_value=""), \
+                patch.object(app, "_start_chatterbox_subprocess") as run, \
+                patch.object(app, "after"):
+            app._auto_retry("j")
+        app._set_idle_state()
+        assert run.call_args.kwargs["job"].auto_retries == 1
+
+    def test_a_crashed_sample_never_starts_the_saved_book(self, app, tmp_path):
+        # A sample records no job; the one on disk is an earlier book's.
+        for retries in (0, 1):
+            _saved_job(tmp_path, auto_retries=retries)
+            app._job_state = object()
+            app._set_running_state()
+            with patch.object(app, "after") as after:
+                assert app._auto_retry_or_offer_continue() is False
+            after.assert_not_called()
+            app._set_idle_state()
+
+    def test_a_finished_sample_keeps_the_failed_books_continue(self, app, tmp_path):
+        app._job_state = _saved_job(tmp_path)
+        app._set_running_state()
+        app._record_job_finished()
+        app._set_idle_state()
+        assert job_state.load() is not None
 
     def test_no_saved_job_means_no_retry(self, app):
         assert app._auto_retry_or_offer_continue() is False
 
     def test_exit_event_triggers_the_retry_path(self, app, tmp_path):
-        _saved_job(tmp_path, auto_retries=0)
+        app._job_state = _saved_job(tmp_path, auto_retries=0)
         app._synth_running = True
         app._event_queue.put(ProgressEvent(kind="exit", returncode=1))
         with patch.object(app, "after") as after, patch.object(app, "_fail") as fail:
@@ -215,7 +324,7 @@ class TestAutoRetry:
         assert after.call_count >= 1
 
     def test_exit_after_the_budget_reports_the_failure(self, app, tmp_path):
-        _saved_job(tmp_path, auto_retries=1)
+        app._job_state = _saved_job(tmp_path, auto_retries=1)
         app._pending_auto_retries = 1
         app._synth_running = True
         app._event_queue.put(ProgressEvent(kind="exit", returncode=1))
@@ -255,7 +364,7 @@ class TestReviewRegressions:
         _synth_running is set, and nothing cleared it on the exit path. The
         original tests missed this by patching `after` and never running the
         callback, so the app was left permanently wedged."""
-        _saved_job(tmp_path, auto_retries=0)
+        app._job_state = _saved_job(tmp_path, auto_retries=0)
         app._synth_running = True
         with patch.object(app, "after"):
             app._auto_retry_or_offer_continue()
@@ -263,15 +372,18 @@ class TestReviewRegressions:
 
     def test_the_scheduled_retry_actually_starts_a_run(self, app, tmp_path):
         """Run the scheduled callback for real instead of asserting it exists."""
-        _saved_job(tmp_path, auto_retries=0)
+        app._job_state = _saved_job(tmp_path, auto_retries=0, job_id="j")
         app._synth_running = True
         scheduled = []
         with patch.object(app, "after", side_effect=lambda ms, fn: scheduled.append(fn)):
             app._auto_retry_or_offer_continue()
         assert scheduled, "no retry was scheduled"
-        with patch.object(app, "_on_convert_click") as convert:
+        with patch.object(app, "_why_no_retry", return_value=""), \
+                patch.object(app, "after"), \
+                patch.object(app, "_start_chatterbox_subprocess") as run:
             scheduled[0]()
-        assert convert.call_count == 1
+        app._set_idle_state()
+        assert run.call_count == 1
 
     def test_cancel_is_not_treated_as_a_crash(self, app, tmp_path):
         """Cancel also exits without a completion line, so it reaches the same
@@ -331,22 +443,22 @@ class TestReviewRegressions:
         assert "tallennettu teksti" in app._text_widget.get("1.0", "end")
         assert app._text_has_placeholder is False
 
-    def test_a_changed_chunk_size_blocks_the_resume(self, app, tmp_path):
-        """The cache key is the chunk INDEX, so re-chunking at a different size
-        reuses every old WAV for different words, silently."""
-        _saved_job(tmp_path, chunk_chars=300)
-        var = getattr(app, "_chunk_chars_var", None)
-        if var is None:
-            pytest.skip("no chunk-size control on this build")
-        var.set(200)
+    def test_the_part_length_comes_from_the_unfinished_job(self, app, tmp_path):
+        """The parts were cut with it. The box shows another number after a
+        restart of an older version, or when the user has changed it."""
+        _saved_job(tmp_path, chunk_chars=200)
+        app._chunk_chars_var.set(300)
         try:
-            with patch.object(app, "_on_convert_click") as convert, \
+            used = []
+            with patch.object(app, "_on_convert_click", side_effect=lambda:
+                              used.append(app._chunk_chars())), \
+                    patch.object(app, "_save_changed_choices"), \
                     patch("src.gui_unified.messagebox.showerror") as err:
                 app._on_continue_click()
-            assert convert.call_count == 0
-            assert err.call_count == 1
+            assert used == [200] and err.call_count == 0
+            assert app._chunk_chars() == 300
         finally:
-            var.set(300)
+            app._chunk_chars_var.set(300)
 
     def test_the_hint_never_shows_a_raw_string_key(self, app, tmp_path):
         """`text_tab` is not a key; _s() falls back to returning the key."""

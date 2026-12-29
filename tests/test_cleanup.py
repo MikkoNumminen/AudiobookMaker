@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import struct
 import subprocess
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src import cleanup
 from src.cleanup import (
     OldInstall,
     OrphanShortcut,
@@ -21,6 +23,12 @@ from src.cleanup import (
     remove_old_install,
     remove_orphan_shortcut,
 )
+
+
+@pytest.fixture
+def _every_copy_is_ours(monkeypatch):
+    """For tests about folders, not about who installed them."""
+    monkeypatch.setattr(cleanup, "_installed_by_this_account", lambda d: True)
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +64,7 @@ class TestIsAudiobookInstall:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("_every_copy_is_ours")
 class TestFindOldInstalls:
     def _make_install(self, root: Path, name: str = "Install") -> Path:
         d = root / name
@@ -76,24 +85,6 @@ class TestFindOldInstalls:
         paths = {r.path for r in results}
         assert stale.resolve() in paths
         assert running.resolve() not in paths
-
-    def test_finds_uninstaller(self, tmp_path: Path) -> None:
-        stale = self._make_install(tmp_path, "Stale")
-        (stale / "unins000.exe").write_bytes(b"fake")
-
-        with patch("src.cleanup._candidate_install_dirs", autospec=True,
-                   return_value=[stale]):
-            results = find_old_installs(current_exe=tmp_path / "OtherApp" / "x.exe")
-
-        assert len(results) == 1
-        assert results[0].has_uninstaller is True
-
-    def test_no_uninstaller(self, tmp_path: Path) -> None:
-        stale = self._make_install(tmp_path, "Stale")
-        with patch("src.cleanup._candidate_install_dirs", autospec=True,
-                   return_value=[stale]):
-            results = find_old_installs(current_exe=tmp_path / "OtherApp" / "x.exe")
-        assert results[0].has_uninstaller is False
 
     def test_reports_size(self, tmp_path: Path) -> None:
         stale = self._make_install(tmp_path, "Stale")
@@ -116,6 +107,51 @@ class TestFindOldInstalls:
                    return_value=[stale, stale]):
             results = find_old_installs(current_exe=tmp_path / "x.exe")
         assert len(results) == 1
+
+
+@pytest.mark.usefixtures("_every_copy_is_ours")
+class TestTheRecordedInstallIsNotOld:
+    """Every copy shares one Inno AppId, and the installer records the copy it
+    installed last. Starting a leftover old copy must not delete that one."""
+
+    def _make_install(self, root: Path, name: str) -> Path:
+        d = root / name
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        return d
+
+    def test_the_recorded_copy_is_left_out(self, tmp_path: Path) -> None:
+        running = self._make_install(tmp_path, "LeftoverOldCopy")
+        newest = self._make_install(tmp_path, "Newest")
+        third = self._make_install(tmp_path, "Third")
+        with patch("src.cleanup._candidate_install_dirs", autospec=True,
+                   return_value=[running, newest, third]), \
+             patch("src.cleanup._recorded_install_dir", autospec=True,
+                   return_value=newest.resolve()):
+            found = find_old_installs(current_exe=running / "AudiobookMaker.exe")
+        assert [f.path for f in found] == [third.resolve()]
+
+    def test_the_key_matches_the_installer(self) -> None:
+        setup = (Path(__file__).resolve().parent.parent / "installer" / "setup.iss")
+        app_id = re.search(r"^AppId=\{(\{[0-9A-F-]+\})",
+                           setup.read_text(encoding="utf-8"), re.M).group(1)
+        assert cleanup._UNINSTALL_KEY.endswith(f"\\Uninstall\\{app_id}_is1")
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
+    def test_reads_the_folder_from_the_registry(self, tmp_path, monkeypatch) -> None:
+        import winreg
+
+        key = r"Software\AudiobookMakerTests\recorded_install"
+        monkeypatch.setattr(cleanup, "_UNINSTALL_KEY", key)
+        assert cleanup._recorded_install_dir() is None
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
+                winreg.SetValueEx(handle, "Inno Setup: App Path", 0,
+                                  winreg.REG_SZ, str(tmp_path))
+            assert cleanup._recorded_install_dir() == tmp_path.resolve()
+        finally:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\AudiobookMakerTests")
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +245,22 @@ class TestFindOrphanShortcuts:
 
         # Should not crash; corrupt files are silently skipped
         assert results == []
+
+    @pytest.mark.parametrize("target", [
+        "{tmp}",                       # the install folder itself
+        "{tmp}/AudiobookMaker guide.pdf",
+        "Q:/AudiobookMaker/AudiobookMaker.exe",  # an unplugged drive
+    ])
+    def test_only_a_missing_app_makes_a_shortcut_broken(
+        self, tmp_path: Path, target: str
+    ) -> None:
+        if target.startswith("Q:") and os.path.exists("Q:/"):
+            pytest.skip("this machine has a Q: drive")
+        (tmp_path / "AudiobookMaker.lnk").write_bytes(
+            _build_minimal_lnk(target.format(tmp=tmp_path)))
+        with patch("src.cleanup._candidate_shortcut_dirs", autospec=True,
+                   return_value=[tmp_path]):
+            assert find_orphan_shortcuts() == []
 
     def test_ignores_non_audiobook_shortcuts(self, tmp_path: Path) -> None:
         shortcut_dir = tmp_path / "shortcuts"
@@ -345,7 +397,7 @@ class TestShortcutToGarbledFolder:
 
 
 class TestRemoveOldInstall:
-    def test_rmtree_when_no_uninstaller(self, tmp_path: Path) -> None:
+    def test_a_folder_with_only_program_files_goes(self, tmp_path: Path) -> None:
         d = tmp_path / "Stale"
         d.mkdir()
         (d / "AudiobookMaker.exe").write_bytes(b"x")
@@ -354,7 +406,7 @@ class TestRemoveOldInstall:
 
         install = OldInstall(
             path=d, exe_path=d / "AudiobookMaker.exe",
-            has_uninstaller=False, size_mb=1.0,
+            size_mb=1.0,
         )
         ok, _msg = remove_old_install(install)
         assert ok is True
@@ -364,12 +416,42 @@ class TestRemoveOldInstall:
         d = tmp_path / "Gone"
         install = OldInstall(
             path=d, exe_path=d / "AudiobookMaker.exe",
-            has_uninstaller=False, size_mb=0.0,
+            size_mb=0.0,
         )
         # Should not raise; rmtree on missing path is fine
         ok, _msg = remove_old_install(install)
         # Removing a non-existent dir is "successful" (idempotent)
         assert ok is True
+
+    def test_the_old_uninstaller_is_never_run(self, tmp_path: Path) -> None:
+        """It would delete the registry key and shortcut of the copy in use."""
+        d = tmp_path / "Stale"
+        (d / "_internal").mkdir(parents=True)
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "unins000.exe").write_bytes(b"x")
+        install = OldInstall(
+            path=d, exe_path=d / "AudiobookMaker.exe", size_mb=1.0,
+        )
+        with patch("subprocess.Popen", side_effect=AssertionError("ran something")):
+            ok, _msg = remove_old_install(install)
+        assert ok is True
+        assert not d.exists()
+
+    def test_a_copy_whose_exe_is_locked_is_left_whole(self, tmp_path: Path) -> None:
+        """A running or protected copy must not end up half deleted."""
+        d = tmp_path / "Running"
+        (d / "_internal").mkdir(parents=True)
+        (d / "_internal" / "x.bin").write_bytes(b"x")
+        (d / "AudiobookMaker.exe").write_bytes(b"x")
+        (d / "book.mp3").write_bytes(b"m")
+        install = OldInstall(
+            path=d, exe_path=d / "AudiobookMaker.exe", size_mb=1.0,
+        )
+        with patch.object(Path, "unlink", side_effect=PermissionError("in use")):
+            ok, msg = remove_old_install(install)
+        assert ok is False and "in use" in msg
+        assert (d / "_internal" / "x.bin").is_file()
+        assert (d / "book.mp3").is_file()
 
 
 class TestRemoveOrphanShortcut:
@@ -388,146 +470,79 @@ class TestRemoveOrphanShortcut:
         assert ok is False
 
 
-class TestMp3Rescue:
-    """User MP3s in an old install must survive cleanup."""
-
-    def _make_install(self, path: Path) -> OldInstall:
-        path.mkdir(parents=True, exist_ok=True)
-        (path / "AudiobookMaker.exe").write_bytes(b"fake")
-        (path / "_internal").mkdir(exist_ok=True)
-        return OldInstall(
-            path=path, exe_path=path / "AudiobookMaker.exe",
-            has_uninstaller=False, size_mb=0.1,
-        )
-
-    def test_rescues_root_level_mp3(self, tmp_path: Path) -> None:
-        old = tmp_path / "old_install"
-        inst = self._make_install(old)
-        (old / "book.mp3").write_bytes(b"audio-data")
-
-        rescue = tmp_path / "rescue"
-        ok, msg = remove_old_install(inst, rescue_to=rescue)
-        assert ok is True
-        assert (rescue / "book.mp3").is_file()
-        assert not old.exists()
-        assert "rescued 1 MP3" in msg
-
-    def test_rescues_legacy_audiobooks_subdir(self, tmp_path: Path) -> None:
-        old = tmp_path / "old_install"
-        inst = self._make_install(old)
-        (old / "audiobooks").mkdir()
-        (old / "audiobooks" / "texttospeech_1.mp3").write_bytes(b"a")
-        (old / "audiobooks" / "texttospeech_2.mp3").write_bytes(b"b")
-
-        rescue = tmp_path / "rescue"
-        ok, msg = remove_old_install(inst, rescue_to=rescue)
-        assert ok is True
-        assert (rescue / "texttospeech_1.mp3").is_file()
-        assert (rescue / "texttospeech_2.mp3").is_file()
-        assert "rescued 2 MP3" in msg
-
-    def test_handles_name_clash(self, tmp_path: Path) -> None:
-        # Rescue dir already has a file with the same name — don't overwrite.
-        old = tmp_path / "v3_install"
-        inst = self._make_install(old)
-        (old / "book.mp3").write_bytes(b"from-old")
-
-        rescue = tmp_path / "rescue"
-        rescue.mkdir()
-        (rescue / "book.mp3").write_bytes(b"pre-existing")
-
-        ok, _msg = remove_old_install(inst, rescue_to=rescue)
-        assert ok is True
-        assert (rescue / "book.mp3").read_bytes() == b"pre-existing"
-        # The rescued file should be namespaced by the install dir name.
-        assert (rescue / "v3_install__book.mp3").read_bytes() == b"from-old"
-
-    def test_no_mp3s_no_rescue_note(self, tmp_path: Path) -> None:
-        old = tmp_path / "empty_install"
-        inst = self._make_install(old)
-        rescue = tmp_path / "rescue"
-        ok, msg = remove_old_install(inst, rescue_to=rescue)
-        assert ok is True
-        assert "rescued" not in msg
-        # Rescue dir should not have been created if nothing was rescued.
-        assert not rescue.exists()
-
-
-class TestRemoveOldInstallKeepsConversionWork:
-    """A frozen install's default output folder is the install folder, so an old
-    install can hold half-finished books' chunk caches. Removing it must not
-    take those with it."""
-
-    def _install_with_work(self, tmp_path: Path) -> OldInstall:
-        d = tmp_path / "Stale"
-        (d / "_internal").mkdir(parents=True)
-        (d / "AudiobookMaker.exe").write_bytes(b"x")
-        (d / "_internal" / "x.bin").write_bytes(b"x")
-        (d / "book_0a1b2c3d4e5f" / ".chunks").mkdir(parents=True)
-        (d / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").write_bytes(b"w")
-        (d / "notes.txt").write_text("mine", encoding="utf-8")
-        return OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+class TestTheUsersFilesStay:
+    """The install folder is the default output folder, and cleanup never asks."""
 
     def test_only_program_files_go(self, tmp_path: Path) -> None:
-        inst = self._install_with_work(tmp_path)
-
-        ok, msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
-
-        assert ok and "conversion files kept" in msg
-        assert not (inst.path / "AudiobookMaker.exe").exists()
-        assert not (inst.path / "_internal").exists()
-        assert (inst.path / "book_0a1b2c3d4e5f" / ".chunks" / "chunk_k.wav").is_file()
-        assert (inst.path / "notes.txt").is_file()
-
-    def test_work_in_a_nested_output_folder_is_found(self, tmp_path: Path) -> None:
         d = tmp_path / "Stale"
-        (d / "_internal").mkdir(parents=True)
-        (d / "AudiobookMaker.exe").write_bytes(b"x")
-        (d / "Books" / "Report" / ".chunks").mkdir(parents=True)
-        (d / "Books" / "Report" / "01_Text.mp3").write_bytes(b"m")
-        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+        for name in ("AudiobookMaker.exe", "ffmpeg.exe", "unins000.exe",
+                     "unins000.dat", "_internal/lib.bin"):
+            (d / name).parent.mkdir(parents=True, exist_ok=True)
+            (d / name).write_bytes(b"ours")
+        theirs = ["book.mp3", "novel.epub", "notes.txt", "Docs/thesis.docx",
+                  "audiobooks/A/00_full.mp3", "audiobooks/B/00_full.mp3",
+                  "book_0a1b/.chunks/chunk_k.wav"]
+        for name in theirs:
+            (d / name).parent.mkdir(parents=True, exist_ok=True)
+            (d / name).write_text(name, encoding="utf-8")
 
-        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+        ok, msg = remove_old_install(OldInstall(
+            path=d, exe_path=d / "AudiobookMaker.exe", size_mb=1.0))
 
-        assert ok and (d / "Books" / "Report" / "01_Text.mp3").is_file()
-        assert not (d / "AudiobookMaker.exe").exists()
+        assert ok and "other files kept" in msg
+        left = {p.relative_to(d).as_posix(): p.read_text(encoding="utf-8")
+                for p in d.rglob("*") if p.is_file()}
+        assert left == {name: name for name in theirs}
 
-    def test_a_folder_that_cannot_be_searched_is_kept(self, tmp_path: Path,
-                                                      monkeypatch) -> None:
-        d = tmp_path / "Stale"
-        (d / "_internal").mkdir(parents=True)
-        (d / "AudiobookMaker.exe").write_bytes(b"x")
-        (d / "private").mkdir()
-        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
-        import src.cleanup as cleanup_mod
 
-        real_walk = os.walk
+@pytest.mark.skipif(sys.platform != "win32", reason="reads the Windows file owner")
+class TestOnlyThisAccountsInstallsAreRemoved:
+    def _copy(self, tmp_path: Path, uninstaller: bool = True) -> Path:
+        (tmp_path / "_internal").mkdir()
+        (tmp_path / "AudiobookMaker.exe").write_bytes(b"x")
+        if uninstaller:
+            (tmp_path / "unins000.exe").write_bytes(b"x")
+            self._log(tmp_path, tmp_path)
+        return tmp_path
 
-        def walk(top, *args, onerror=None, **kwargs):
-            if Path(top) != d or kwargs:  # shutil uses os.walk too
-                yield from real_walk(top, *args, onerror=onerror, **kwargs)
-                return
-            yield str(top), ["_internal", "private"], ["AudiobookMaker.exe"]
-            onerror(PermissionError("denied"))
+    @staticmethod
+    def _log(folder: Path, installed_to: Path, lead: bytes = b"log") -> None:
+        (folder / "unins000.dat").write_bytes(
+            lead + f"{installed_to}\\AudiobookMaker.exe".upper().encode("utf-16-le"))
 
-        monkeypatch.setattr(cleanup_mod.os, "walk", walk)
-        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+    def test_a_backup_that_has_the_uninstaller_too_is_left_alone(
+        self, tmp_path: Path,
+    ) -> None:
+        """Copying the folder copies its uninstaller and the log beside it."""
+        folder = self._copy(tmp_path)
+        subprocess.run(["icacls", str(folder / "unins000.exe"), "/setowner",
+                        os.environ["USERNAME"]], check=True, capture_output=True)
+        for lead in (b"log", b"even"):
+            self._log(folder, folder, lead)
+            assert self._found(folder)
+        self._log(folder, tmp_path.with_name("AudiobookMaker"))
+        assert self._found(folder) == []
 
-        assert ok and (d / "private").is_dir()
+    def _found(self, folder: Path) -> list[OldInstall]:
+        with patch("src.cleanup._candidate_install_dirs", return_value=[folder]):
+            return find_old_installs(current_exe=folder.parent / "x" / "x.exe")
 
-    def test_a_folder_without_work_is_still_removed(self, tmp_path: Path) -> None:
-        d = tmp_path / "Stale"
-        (d / "_internal").mkdir(parents=True)
-        (d / "AudiobookMaker.exe").write_bytes(b"x")
-        inst = OldInstall(path=d, exe_path=d / "AudiobookMaker.exe",
-                          has_uninstaller=False, size_mb=1.0)
+    def test_a_copy_this_account_installed_is_found(self, tmp_path: Path) -> None:
+        folder = self._copy(tmp_path)
+        # An elevated run (CI) creates files owned by the Administrators group.
+        subprocess.run(["icacls", str(folder / "unins000.exe"), "/setowner",
+                        os.environ["USERNAME"]], check=True, capture_output=True)
+        assert [i.path for i in self._found(folder)] == [folder.resolve()]
 
-        ok, _msg = remove_old_install(inst, rescue_to=tmp_path / "rescued")
+    def test_a_copy_without_an_uninstaller_is_left_alone(self, tmp_path: Path) -> None:
+        """A backup made by hand, or the unpacked command-line build."""
+        assert self._found(self._copy(tmp_path, uninstaller=False)) == []
 
-        assert ok and not d.exists()
+    def test_a_file_someone_else_owns_is_not_ours(self) -> None:
+        with patch.object(Path, "is_file", return_value=True), \
+             patch.object(Path, "__truediv__",
+                          lambda self, name: Path(r"C:\Windows\System32\kernel32.dll")):
+            assert cleanup._installed_by_this_account(Path("C:/x")) is False
 
 
 class TestDamagedUnicodeShortcutIsNotAVerdict:
@@ -550,27 +565,3 @@ class TestDamagedUnicodeShortcutIsNotAVerdict:
         def mutate(data, li):
             del data[-4:]  # drop both terminators at the end of LinkInfo
         assert _read_shortcut_target(self._lnk(tmp_path, mutate)) is None
-
-
-@pytest.mark.parametrize("make_work", [
-    pytest.param(lambda d: (d / "Books" / "Report" / ".chunks").mkdir(parents=True),
-                 id="cache-only"),
-    pytest.param(lambda d: (d / "Books" / "Report" / ".CHUNKS").mkdir(parents=True),
-                 id="cache-mixed-case"),
-    pytest.param(lambda d: ((d / "Books" / "Report").mkdir(parents=True),
-                            (d / "Books" / "Report" / ".PROGRESS.JSON").write_text("{}")),
-                 id="progress-only-mixed-case"),
-    *[pytest.param(lambda d, e=ext: ((d / "Books").mkdir(),
-                                     (d / "Books" / f"01_Text{e}").write_bytes(b"a")),
-                   id=f"audio{ext}")
-      for ext in (".mp3", ".WAV", ".m4b", ".m4a")],
-])
-def test_each_kind_of_nested_work_keeps_the_folder(tmp_path: Path, make_work) -> None:
-    from src.cleanup import _holds_conversion_work
-
-    d = tmp_path / "Stale"
-    (d / "_internal").mkdir(parents=True)
-    (d / "_internal" / "lib.wav").write_bytes(b"bundled, not the user's")
-    assert not _holds_conversion_work(d)
-    make_work(d)
-    assert _holds_conversion_work(d)

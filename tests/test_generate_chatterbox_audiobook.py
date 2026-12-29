@@ -839,7 +839,9 @@ class TestMainEngineLoadFailure:
                 sys.modules, {"torch": MagicMock(), "torchaudio": MagicMock()}
             ), patch.object(
                 gca, "parse_args",
-                return_value=SimpleNamespace(dry_run=False, selftest=False),
+                return_value=SimpleNamespace(
+                    dry_run=False, selftest=False, chunk_chars=300,
+                    voice_pack=None, ref_audio=None, language="fi"),
             ):
                 code = gca.main()
         finally:

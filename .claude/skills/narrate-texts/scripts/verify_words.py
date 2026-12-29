@@ -37,7 +37,7 @@ import glob
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
-from chunk_paths import chunk_wav_path, chunk_wavs  # noqa: E402
+from chunk_paths import chunk_wavs, narrated_chunks  # noqa: E402
 import importlib.util
 import io
 import re
@@ -115,22 +115,29 @@ def main() -> int:
     args = ap.parse_args()
 
     mod = _load_runner(args.repo)
-    raw = open(args.text, encoding="utf-8").read()
+    sys.path.insert(0, args.repo)
+    from src.tts_chunking import read_text_file
 
-    if args.chunk_chars:
-        chunks = _chunk_at(mod, raw, args.language, args.chunk_chars)
-    else:
-        chunks, size = _detect(mod, raw, args.language, args.work)
-        if chunks is None:
-            print(f"!! {size} WAVs match no known chunk size — skipping")
-            return 2
+    raw = read_text_file(args.text)
+
+    def make_texts():
+        if args.chunk_chars:
+            return _chunk_at(mod, raw, args.language, args.chunk_chars)
+        return _detect(mod, raw, args.language, args.work)[0] or []
+
+    chunks = narrated_chunks(args.work, make_texts, mod, args.language)
+    gone = [wav.name for _text, wav in chunks if not wav.exists()]
+    if gone or not chunks:
+        print(f"!! {len(gone)} of {len(chunks)} chunk WAVs cannot be found; "
+              f"nothing was checked")
+        return 2
 
     from faster_whisper import WhisperModel
     model = WhisperModel("large-v3", device="cuda", compute_type="float16")
 
     findings = 0
-    for i, text in enumerate(chunks):
-        wav = str(chunk_wav_path(args.work, i, chunks, args.language))
+    for i, (text, path) in enumerate(chunks):
+        wav = str(path)
         # vad_filter MUST stay off. With it on, the transcriber silently
         # discards short or quiet chunks and returns nothing, which reads
         # here as a total loss — two perfectly good title chunks were

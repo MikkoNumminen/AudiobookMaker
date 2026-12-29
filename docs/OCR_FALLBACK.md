@@ -9,22 +9,24 @@
 
 Scanned PDFs used to dead-end the Convert path. PyMuPDF would extract zero
 text, the parser would raise `EmptyPDFError`, and the user got "the file
-may be scanned — try OCR first" with no path forward. Now, when any page
-of a PDF returns empty text, the parser automatically runs
-[ocrmypdf](https://ocrmypdf.readthedocs.io/) over the whole document
+may be scanned — try OCR first" with no path forward. Now, when a page
+of a PDF shows an image but has no text, the parser automatically runs
+[ocrmypdf](https://ocrmypdf.readthedocs.io/) on those pages
 (which itself wraps Tesseract + Ghostscript), re-opens the resulting
 text-bearing PDF, re-extracts, and feeds the text into the rest of the
 synthesis pipeline. The OCR'd PDF is cached on disk keyed by source-file
-SHA-256, so a second run over the same input skips Tesseract entirely.
-Text-bearing PDFs are unaffected — the trigger only fires when PyMuPDF
-gives up on at least one page.
+SHA-256 and the language, so a second run over the same input skips
+Tesseract entirely. Text-bearing PDFs are unaffected, and so are blank
+pages. Pages that stay unreadable are listed in `ParsedBook.unread_pages`,
+and the log names them, so a missing page is never silent.
 
 ## 2. When it fires
 
-The trigger contract is per-page-empty, document-wide-OCR. Inside
+The trigger contract is per page. Inside
 [_extract_pages](../src/pdf_parser.py#L282) every page is asked for text;
-pages that return an empty string after `.strip()` are counted but not
-added to `pages_text`. If that counter is non-zero,
+a page that returns an empty string after `.strip()` but contains an image
+(or enough vector shapes to be outlined text) goes on a list. If the list is
+not empty, or the whole document has no text,
 [parse_pdf](../src/pdf_parser.py#L378) calls
 [_run_ocr_fallback](../src/pdf_parser.py#L324) on the original file.
 
@@ -75,7 +77,9 @@ flowchart TD
 | PATH + TESSDATA_PREFIX export | [ocr_path.py](../src/ocr_path.py#L123) | `setup_ocr_path` |
 | Bundled-binary search order | [ocr_path.py](../src/ocr_path.py#L29) | `_candidate_dirs` |
 | TTS-lang -> Tesseract-lang map | [ocr_path.py](../src/ocr_path.py#L103) | `tesseract_lang_for` |
-| Convert path (GUI) caller | [gui_unified.py](../src/gui_unified.py#L1433) | `_get_input_text` |
+| Convert with Chatterbox: scans are read before the runner starts | [synthesis_orchestrator.py](../src/synthesis_orchestrator.py) | `needs_ocr`, `build_chatterbox_runner` |
+| The other engines | [synthesis_orchestrator.py](../src/synthesis_orchestrator.py) | `run_inprocess_synthesis` |
+| Check of the built program | [bundle_check.py](../src/bundle_check.py) | `run` |
 | Dispatcher signature | [synthesis_orchestrator.py](../src/synthesis_orchestrator.py#L45) | `parse_book` |
 | PATH setup at boot | [main.py](../src/main.py#L39) | `main` |
 | Bundle wiring | [audiobookmaker.spec](../audiobookmaker.spec#L241) | `_OCR_SRC` block |
@@ -87,7 +91,8 @@ OCR is slow (Tesseract runs on every image-only page; ~25 s for a 32-page
 document on a developer laptop). Caching turns the second run over the
 same source into a near-instant operation.
 
-The cache key is `sha256(source_pdf_bytes)`. Same bytes -> same key, so
+The cache key is `sha256(source_pdf_bytes)` plus the OCR language, because
+Finnish read as English loses its letters. Same bytes -> same key, so
 a renamed copy of the same PDF hits the cache. Any byte change (re-export
 from the source app, a page added, annotations stamped on) misses and
 re-OCRs. Filename and mtime are deliberately not part of the key.
@@ -95,17 +100,19 @@ re-OCRs. Filename and mtime are deliberately not part of the key.
 Two storage modes:
 
 - **`ocr_cache_dir` passed in:** the OCR'd PDF lives at
-  `<cache_dir>/<sha256>.pdf` and survives across sessions. The directory
+  `<cache_dir>/<sha256>_<language>.pdf` and survives across sessions. The directory
   is created on demand. No GUI surface today plumbs a cache directory
   in — the parameter exists so a future "Settings -> OCR cache" knob can
   add one without a parser change.
 - **`ocr_cache_dir` omitted (today's default):** the OCR'd PDF lands in
-  the OS temp dir as `audiobookmaker_ocr_<first16hex>.pdf`. Same-session
+  the OS temp dir as `audiobookmaker_ocr_<first16hex>_<language>.pdf`. Same-session
   de-dupe works; survival across reboots is at the OS's discretion (most
   Windows installs sweep temp dirs occasionally).
 
-There is no eviction logic. Deleting the cache file or the cache
-directory simply forces the next run to re-OCR — safe at any time.
+The app deletes results in the temp dir that are older than 14 days when
+it starts. A cache directory that was passed in is never cleaned. Deleting
+the cache file or the cache directory simply forces the next run to re-OCR,
+which is safe at any time.
 
 ## 6. Failure modes and graceful degradation
 
@@ -120,7 +127,8 @@ message. The app never crashes because OCR was missing or broken.
 | `ocrmypdf.ocr()` crashes mid-run (corrupt PDF, missing `tessdata/configs/`, image preprocessing fails) | Exception caught at [pdf_parser.py:368](../src/pdf_parser.py#L368); partial output file deleted; warning logged | `EmptyPDFError` on the original input; cache stays clean so a retry is honest |
 
 The exception handler at the bottom of `_run_ocr_fallback` deletes the
-partial OCR PDF on failure. Without that, a crashed run would leave a
+partial OCR PDF on failure, and the file gets its final name only when it
+is complete. Without that, a crashed run would leave a
 zero-byte or truncated PDF at the cache path, and the next attempt would
 treat that broken file as a cache hit and skip OCR forever.
 
@@ -130,8 +138,10 @@ The frozen `.exe` and the dev tree expect Tesseract + Ghostscript in
 different places. [_candidate_dirs](../src/ocr_path.py#L29) encodes the
 search order:
 
-1. `sys._MEIPASS` when running from a PyInstaller one-folder build
-   (binaries copied to the package root next to `ffmpeg.exe`)
+1. `sys._MEIPASS/ocr` when running from a PyInstaller one-folder build.
+   The folder must stay separate from the rest of the app: pygame ships
+   other versions of `libpng16-16.dll`, `zlib1.dll` and `freetype.dll`
+   under the same names, and `tesseract.exe` does not start next to them
 2. `Path(sys.executable).parent` — the install root, same place
    `ffmpeg.exe` lands
 3. `<repo>/dist/ocr/` — the dev-mode staging dir, populated either by CI
@@ -178,6 +188,14 @@ to "no OCR available" mode. CI populates the dir on `push` events
 (tagged releases); pull-request builds skip the step intentionally to
 keep PR builds fast.
 
+After the build, the workflow runs both programs once with
+`--check-bundle <file>` ([bundle_check.py](../src/bundle_check.py)). It
+loads Piper, and it reads a page that is only a picture, in English and in
+Finnish. The release stops if either fails. Without this check OCR was
+broken in every installed app up to 3.24.4, for three separate reasons:
+modules that ocrmypdf imports were excluded, Tesseract's DLLs were replaced
+by pygame's, and ocrmypdf's plugins were packed twice.
+
 The `tessdata/configs/` subdirectory is non-obvious but load-bearing.
 Without it, ocrmypdf reaches 100% then crashes trying to parse empty
 `.hocr` output. The PR #26 smoke test caught this against a 32-page
@@ -202,8 +220,8 @@ touching the parser API.
 
 ## 10. Performance characteristics
 
-- **Text-bearing PDF:** zero overhead. The `empty_pages` counter stays
-  at zero, no fallback called.
+- **Text-bearing PDF:** zero overhead. No page is listed as
+  scanned, no fallback called.
 - **Cold OCR run, 32-page scanned PDF on a dev laptop:** ~25 seconds
   (PR #26 smoke test). Most of that is Tesseract; ocrmypdf's overhead
   on top is small.
@@ -241,30 +259,30 @@ Tesseract; CPU-core count helps but doesn't change the order of
 magnitude.
 
 Disk-side: ocrmypdf writes intermediate PNGs into the OS temp dir.
-Rough order of magnitude: ~1-2 MB per scanned page, so a 1000-page
-source can land 1-2 GB of scratch in TEMP before the OCR'd output is
-finalised. If `TEMP` is on a small partition, set `TMPDIR` to a
+Rough order of magnitude: up to 30 MB per scanned page, so a 1000-page
+source can take tens of GB in TEMP before the OCR'd output is finalised.
+Closing the app during OCR deletes these pictures; any that Tesseract still
+has open go at a start of the app two days later or more. If `TEMP` is on a small partition, set `TMPDIR` to a
 roomier location BEFORE invoking `parse_pdf`. Cache files in
 `.local/ocr/cache/<sha256>.pdf` add another source-PDF's worth of
 disk (~the same size as the input).
 
 ### What the user sees during a long OCR
 
-The Convert button does not advertise OCR progress today. The status
-strip says "Parsing..." for the full duration of `parse_book`, which
-covers the OCR pass. ocrmypdf writes its own progress bar to stderr
-that the GUI's log panel surfaces, so a long run isn't *silent* — but
-the top-level progress widget stays generic. A future enhancement
-could surface an "OCR'ing scanned pages..." sub-state, but only the
-Convert path runs this — the sticky-strip estimate at file-pick time
-uses the same `parse_book` call but on a worker thread, so the UI
-stays responsive even when OCR is slow.
+The log and the status line say that scanned pages are being read and that
+it can take several minutes. The work runs on a thread, so the window stays
+alive and Cancel works. With Chatterbox the text is read before the engine
+starts; the engine's own Python has no OCR.
+
+Choosing a file, the time estimate and the disk check never start OCR. They
+use `parse_book(..., ocr=False)`.
 
 ### Cancellation and resume on long runs
 
 ocrmypdf is a synchronous Python call inside `_run_ocr_fallback`. If
-the user kills the process, the partial output PDF is deleted by the
-`except` branch ([pdf_parser.py:368](../src/pdf_parser.py#L368)). No
+the user presses Cancel, the app is free at once and the pass finishes in
+the background, so its result is cached. If the process is killed, only a
+`.part.pdf` file is left behind, which is never reused. No
 per-page checkpointing — restart re-OCRs from page 1. For multi-hour
 sources, split OCR into its own dedicated step so a synth-time crash
 doesn't cost the OCR pass: run OCR explicitly first (e.g. via
@@ -278,17 +296,8 @@ text directly.
 These are intentional Phase 1 omissions. They are listed here so future
 sessions don't try to "fix" them again without context.
 
-- **Preview / estimate / Listen paths skip OCR.** The auto-estimate
-  worker at [gui_unified.py:1718](../src/gui_unified.py#L1718), the
-  Listen sample-extract path at
-  [gui_unified.py:2628](../src/gui_unified.py#L2628), and the disk-space
-  estimate at [gui_unified.py:2747](../src/gui_unified.py#L2747) all
-  call `parse_book(path)` without `ocr_language=`. They will hit
-  `EmptyPDFError` on a scanned PDF and the worker swallows the error
-  silently. Threading OCR through these paths means a multi-second
-  block on file-pick — not the right trade for an estimate. The Convert
-  path is the one place where the user has already committed to waiting,
-  so it's the one place that runs OCR.
+- **The time estimate and the disk check skip OCR.** They pass `ocr=False`,
+  so a fully scanned PDF has no estimate until Convert has read it.
 - **No OCR-confidence filtering.** Tesseract emits confidence scores
   per word; we currently use every word it emits. If real-world OCR
   garbage starts producing false chapter headings (the

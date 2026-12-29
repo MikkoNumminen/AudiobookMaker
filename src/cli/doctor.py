@@ -16,11 +16,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from typing import Any
 
-from src.cli._common import EXIT_MISSING_DEP, EXIT_OK, add_output_mode_flags
+from src.cli._common import (
+    EXIT_MISSING_DEP,
+    EXIT_OK,
+    add_output_mode_flags,
+    missing_module_hint,
+)
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -101,9 +107,11 @@ def run(args: argparse.Namespace) -> int:
     # 3. Disk space (output drive)
     # ------------------------------------------------------------------
     try:
+        from src.app_config import load
         from src.synthesis_orchestrator import default_output_dir
         from src.system_checks import check_disk_space
-        out_dir = default_output_dir()
+        chosen = load().output_dir  # Save to in the app
+        out_dir = chosen if os.path.isdir(chosen) else default_output_dir()
         disk = check_disk_space(str(out_dir))
         disk_ok = disk.free_gb >= 1.0
         disk_detail = f"{disk.free_gb:.1f} GB free of {disk.total_gb:.1f} GB on {disk.path}"
@@ -144,7 +152,8 @@ def run(args: argparse.Namespace) -> int:
             "name": "engine_registry",
             "status": "error",
             "required": True,
-            "detail": f"Could not load engine registry: {exc}",
+            "detail": f"Could not load engine registry: {exc}"
+                      f"{missing_module_hint(exc)}",
         })
         any_required_missing = True
 

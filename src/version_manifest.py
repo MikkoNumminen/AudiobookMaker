@@ -253,6 +253,8 @@ def probe_venv(
     raises — every failure mode is folded into the returned VenvHealth.
     """
     pinned = pinned_versions(path)
+    if not pinned:
+        return VenvHealth(probe_failed=f"no version list at {path}")
     code = build_probe_code(_raw_requirement_names(path), deep=deep)
     try:
         proc = subprocess.run(

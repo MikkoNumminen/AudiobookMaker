@@ -74,7 +74,7 @@ _EXAMPLES: dict[tuple[str, ...], str] = {
     ("config", "reset"): 'audiobookmaker-cli config reset engine_id',
     ("config", "path"): 'audiobookmaker-cli config path',
     ("update", "check"): 'audiobookmaker-cli update check',
-    ("update", "apply"): 'audiobookmaker-cli update apply --yes',
+    ("update", "apply"): 'audiobookmaker-cli update apply',
     ("doctor",): 'audiobookmaker-cli doctor',
     ("report-bug",): 'audiobookmaker-cli report-bug --print',
 }

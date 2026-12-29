@@ -8,9 +8,9 @@ stays thin.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
-import secrets
 import sys
 from pathlib import Path
 from typing import Optional
@@ -87,7 +87,7 @@ SPEED_KEYWORD_TO_RATE: dict[str, str] = {
 # Matches edge-tts's documented rate parameter shape. Anything else is
 # treated as malformed and the call site falls back to "+0%".
 import re as _re
-_RATE_PATTERN = _re.compile(r"^[+-]?\d+%$")
+_RATE_PATTERN = _re.compile(r"^[+-]?\d+%$")  # the sign is added when missing
 
 
 def sanitize_rate(raw: Optional[str], *, default: str = "+0%") -> str:
@@ -107,7 +107,7 @@ def sanitize_rate(raw: Optional[str], *, default: str = "+0%") -> str:
     if raw is None or raw == "":
         return default
     if _RATE_PATTERN.match(raw):
-        return raw
+        return raw if raw[0] in "+-" else f"+{raw}"  # edge-tts wants the sign
     return default
 
 
@@ -129,6 +129,163 @@ def resolve_str(
     if config_value:
         return config_value
     return default
+
+
+def default_language() -> str:
+    """The language when none was chosen: the app's own first-run default."""
+    from src.app_config import _default_language_from_locale
+    return _default_language_from_locale()
+
+
+def saved_voice(engine: object, voice_id: object, language: str) -> Optional[str]:
+    """The app's saved voice, if *engine* has it in *language*.
+
+    The app saves a voice on every run. It belongs to one engine and one
+    language: reading an English book with it after ``--language en`` gave a
+    Finnish voice, and another engine refused it.
+    """
+    if not isinstance(voice_id, str) or not voice_id:
+        return None
+    if voice_id.startswith(VOICE_PACK_PREFIX):
+        if not getattr(engine, "uses_subprocess", False):
+            return None
+        made_for = _pack_language(voice_id.removeprefix(VOICE_PACK_PREFIX))
+        # The app, too, lists a pack only for its own language. One that is
+        # gone is returned, so that the caller can say so.
+        return voice_id if made_for in ("", language) else None
+    try:
+        known = {voice.id for voice in engine.list_voices(language)}  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    return voice_id if voice_id in known else None
+
+
+VOICE_PACK_PREFIX = "voicepack:"
+
+
+def _pack_language(name: str) -> str:
+    """The language of an installed voice pack, "" when it has none or the
+    pack cannot be read."""
+    from src.cli.packs import _resolve_pack_dir
+    from src.voice_pack import load_pack
+
+    folder = _resolve_pack_dir(name)
+    if folder is None or not folder.is_dir():
+        return ""
+    try:
+        return normalize_language(load_pack(folder).meta.language or "")
+    except Exception:
+        return ""
+
+
+def is_voice_of(engine: object, voice_id: str) -> bool:
+    """Does *engine* have the voice in any language?"""
+    try:
+        languages = {"fi", "en"} | set(engine.supported_languages())  # type: ignore[attr-defined]
+        return any(voice.id == voice_id for language in languages
+                   for voice in engine.list_voices(language))  # type: ignore[attr-defined]
+    except Exception:
+        return True  # no way to tell
+
+
+def missing_module_hint(exc: BaseException) -> str:
+    """How to get a Python package that is missing, "" for other errors."""
+    if isinstance(exc, ModuleNotFoundError) and not getattr(sys, "frozen", False):
+        return ("\nInstall the packages the app needs with "
+                "'pip install -r requirements.txt'.")
+    return ""
+
+
+def normalize_language(raw: str) -> str:
+    """"EN" and "en-US" are both "en"."""
+    return raw.strip().lower().replace("_", "-").split("-")[0]
+
+
+def language_problem(engine: object, language: str) -> str:
+    """Say that *engine* cannot read *language*, or return ""."""
+    try:
+        if language in engine.supported_languages():  # type: ignore[attr-defined]
+            return ""
+        voices = engine.list_voices(language)  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+    if voices == []:
+        return (f"engine '{getattr(engine, 'id', '')}' has no voice for the "
+                f"language '{language}'. Use a code such as fi or en.")
+    return ""
+
+
+def resolve_voice_pack(
+    raw: str, *, installed: bool = False,
+) -> tuple[Optional[str], str]:
+    """Return ``(pack folder, "")``, or ``(None, message)`` when unusable.
+
+    *raw* is a folder, or the name that ``packs list`` shows. An installed
+    pack comes first: the current folder may hold the recordings it was made
+    from under the same name. With *installed*, only such a pack will do.
+    """
+    from src.cli.packs import _resolve_pack_dir
+    from src.voice_pack import load_pack
+
+    known = None if "/" in raw or "\\" in raw else _resolve_pack_dir(raw)
+    if known is not None and known.is_dir():
+        folder = known
+    else:
+        folder = Path(raw).expanduser()
+        if not installed and folder.is_file():
+            return None, (
+                f"{raw} is a file. Install it first with 'packs import', then "
+                "use its name.")
+        if installed or not folder.is_dir():
+            return None, (
+                f"voice pack not found: {raw}. "
+                "'packs list' shows the installed ones.")
+    try:
+        load_pack(folder)
+    except Exception as exc:
+        return None, f"voice pack {raw} cannot be used: {exc}"
+    return str(folder), ""
+
+
+# Letters typed in a Nordic or Western European console, outside ASCII.
+_CONSOLE_LETTERS = frozenset("äöåÄÖÅéÉüÜ")
+
+
+def decode_piped_text(data: bytes) -> str:
+    """Decode text from a pipe: UTF-8, the console's own code page, or cp1252.
+
+    Typed text comes in the console's code page. ``type book.txt`` passes the
+    bytes of the file through, and an ANSI file is cp1252. The console's page
+    is right when it gives nothing but ordinary letters.
+    """
+    for bom, encoding in ((b"\xef\xbb\xbf", "utf-8-sig"),
+                          (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            return data.decode(encoding, errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            page = ctypes.windll.kernel32.GetConsoleCP()
+            typed = data.decode(f"cp{page}")
+            if all(c.isascii() or c in _CONSOLE_LETTERS for c in typed):
+                return typed
+        except (LookupError, UnicodeDecodeError, AttributeError, OSError):
+            pass
+    return data.decode("cp1252", errors="replace")
+
+
+def warn_about_lost_letters(text: str) -> None:
+    """Windows PowerShell pipes every ä and ö as a question mark."""
+    words = _re.sub(r"\S*(?:://|www\.)\S*", "", text)
+    if "\ufffd" in text or _re.search(
+            r"[a-zåäö]\?[a-zåäö]|(?:^|\s)\?[a-zåäö]", words):
+        print("Warning: some letters were probably lost on the way in. In "
+              "PowerShell, pass the file's path instead of piping it.",
+              file=sys.stderr)
 
 
 def normalize_output_mode(raw: str) -> str:
@@ -306,6 +463,7 @@ def print_event(event: ProgressEvent, *, json_mode: bool, quiet: bool) -> None:
             "eta_s": event.eta_s,
             "rtf": event.rtf,
             "returncode": event.returncode,
+            "text": event.text,
         }
         print(json.dumps(obj), flush=True)
         return
@@ -315,6 +473,13 @@ def print_event(event: ProgressEvent, *, json_mode: bool, quiet: bool) -> None:
             print(event.output_path, flush=True)
         elif event.kind == "error":
             print(f"Error: {event.raw_line}", file=sys.stderr, flush=True)
+        elif event.kind == "chunk_skipped" or (
+                event.kind == "log" and "[warn]" in (event.raw_line or "")):
+            # Missing speech is no progress message.
+            print(event.raw_line, file=sys.stderr, flush=True)
+        elif event.kind == "exit" and event.returncode not in (0, None):
+            print(f"Process exited with code {event.returncode}",
+                  file=sys.stderr, flush=True)
         elif event.kind == "setup_cached":
             # Resuming from cache — emit to stderr so script users know
             # the fast progress is a cache hit, not a first run.
@@ -417,14 +582,19 @@ def materialize_stdin_to_tempfile(
     except OSError as exc:
         return None, EXIT_INTERNAL, f"cannot create scratch directory: {exc}"
 
-    hex_suffix = secrets.token_hex(4)
-    tmp_name = f"stdin_{hex_suffix}.{fmt}"
-    tmp_path = str(scratch_dir / tmp_name)
-
     try:
         data = sys.stdin.buffer.read()
     except Exception as exc:
         return None, EXIT_BAD_INPUT, f"reading from stdin: {exc}"
+    if fmt == "txt":
+        text = decode_piped_text(data)
+        warn_about_lost_letters(text)
+        data = text.encode("utf-8")
+
+    # Named after the content: the output file and the chunk cache take their
+    # name from it, so the same text can go on after an interrupted run.
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    tmp_path = str(scratch_dir / f"stdin_{digest}.{fmt}")
 
     try:
         with open(tmp_path, "wb") as fh:

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
 
 from src.auto_updater import UpdateInfo, download_update, apply_update
 from src.launcher_bridge import ProgressEvent
+from src.process_lock import any_process_busy
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +20,9 @@ if TYPE_CHECKING:
 
         _update_queue: "queue.Queue[UpdateInfo]"
         _pending_update: Optional[UpdateInfo]
-        _event_queue: "queue.Queue[ProgressEvent]"
+        _update_events: "queue.Queue[ProgressEvent]"
+        _updating: Optional[UpdateInfo]
+        _synth_running: bool
 
         # Widgets (typed as Any to avoid heavy stub deps)
         _update_label: Any
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
 
         def _s(self, key: str) -> str: ...
         def after(self, ms: int, func: Optional[Callable[..., Any]] = ...) -> str: ...
+        def _engine_install_in_progress(self) -> bool: ...
 
     _Base = _UpdateHost
 else:
@@ -49,7 +53,12 @@ class UpdateMixin(_Base):
     Expects the host class to provide:
     - self._update_queue: queue.Queue[UpdateInfo]
     - self._pending_update: Optional[UpdateInfo]
-    - self._event_queue: queue.Queue[ProgressEvent]
+    - self._update_events: queue.Queue[ProgressEvent]. The download's own
+      queue: a conversion drains _event_queue, and with one queue for both,
+      each pump swallowed the other's events and either could hang.
+    - self._updating: Optional[UpdateInfo], the release being downloaded or
+      installed, None otherwise. Convert refuses to start while it is set.
+    - self._synth_running, self._engine_install_in_progress()
     - self._update_label, self._update_btn, self._update_banner (CTk widgets)
     - self._progress_bar (CTk widget)
     - self._s(key) -> str  (i18n helper)
@@ -63,9 +72,20 @@ class UpdateMixin(_Base):
     _update_progress_determinate: bool = False
 
     def _on_update_click(self) -> None:
-        """User clicked the update button — download and install."""
-        if self._pending_update is None:
+        """User clicked the update button — download and install.
+
+        Refused while a conversion or an engine install runs: installing ends
+        every AudiobookMaker process, and with it hours of work the user never
+        agreed to stop.
+        """
+        if self._pending_update is None or self._updating is not None:
             return
+        if self._work_an_update_would_kill():
+            return
+        # The periodic check may replace _pending_update during the download.
+        # What is downloaded, verified and expected after the restart must all
+        # be the same release.
+        self._updating = self._pending_update
 
         self._update_btn.configure(
             state="disabled",
@@ -77,10 +97,20 @@ class UpdateMixin(_Base):
         self._begin_update_progress()
 
         threading.Thread(
-            target=self._download_update_worker, daemon=True,
-            name="update-download",
+            target=self._download_update_worker, args=(self._updating,),
+            daemon=True, name="update-download",
         ).start()
         self.after(self.POLL_INTERVAL_MS, self._pump_update_download)
+
+    def _work_an_update_would_kill(self) -> bool:
+        """True, after telling the user, while a conversion or an engine install
+        runs here, in another window or in the command-line tool."""
+        if not (self._synth_running or self._engine_install_in_progress()
+                or any_process_busy()):
+            return False
+        from tkinter import messagebox
+        messagebox.showinfo(self._s("update_busy_title"), self._s("update_busy"))
+        return True
 
     # ------------------------------------------------------------------
     # Banner-local progress indicator
@@ -130,13 +160,12 @@ class UpdateMixin(_Base):
         self._update_progress.grid_remove()
         self._update_progress_determinate = False
 
-    def _download_update_worker(self) -> None:
+    def _download_update_worker(self, update: UpdateInfo) -> None:
         """Background thread: download the installer."""
-        assert self._pending_update is not None
         try:
             def progress_cb(done: int, total: int) -> None:
                 if total > 0:
-                    self._event_queue.put(
+                    self._update_events.put(
                         ProgressEvent(
                             kind="chunk",
                             total_done=done,
@@ -145,8 +174,8 @@ class UpdateMixin(_Base):
                         )
                     )
 
-            installer_path = download_update(self._pending_update, progress_cb)
-            self._event_queue.put(
+            installer_path = download_update(update, progress_cb)
+            self._update_events.put(
                 ProgressEvent(
                     kind="update_done",
                     raw_line=str(installer_path),
@@ -157,7 +186,7 @@ class UpdateMixin(_Base):
             # network blip) in the diagnostic log so a failed update is in the
             # file the user sends, not just the transient error dialog.
             logger.exception("Update download/verify failed")
-            self._event_queue.put(
+            self._update_events.put(
                 ProgressEvent(kind="update_failed", raw_line=str(exc))
             )
 
@@ -175,7 +204,7 @@ class UpdateMixin(_Base):
 
         while True:
             try:
-                ev = self._event_queue.get_nowait()
+                ev = self._update_events.get_nowait()
             except queue.Empty:
                 break
 
@@ -188,22 +217,14 @@ class UpdateMixin(_Base):
                 failure = ev.raw_line
 
         if failure is not None:
+            self._updating = None
             self._end_update_progress()
             self._update_btn.configure(
                 state="normal",
                 text=self._s("update_now"),
             )
-            # Clear the pending-update handle so the banner doesn't keep
-            # pointing at a release whose installer we couldn't fetch (bad
-            # SHA, 404, network blip). The next scheduled update check will
-            # re-populate if the release is still fine — this just prevents
-            # a stale "update available" handle from silently re-triggering
-            # a broken download.
-            self._pending_update = None
-            # Hide the banner too: with no pending handle the button is now a
-            # no-op, so leaving the banner up presents a dead "Update now". The
-            # periodic check re-shows it if the failure was transient.
-            self._update_banner.grid_remove()
+            # The offer and its banner stay: "Update now" tries again, and the
+            # GitHub link is the way out when the download keeps failing.
             from tkinter import messagebox
             messagebox.showerror(
                 self._s("error"),
@@ -211,14 +232,18 @@ class UpdateMixin(_Base):
             )
             return
 
+        # Another window may have started a conversion during the download.
+        if done_path is not None and self._work_an_update_would_kill():
+            self._updating = None
+            self._end_update_progress()
+            self._update_btn.configure(state="normal", text=self._s("update_now"))
+            return
+
         if done_path is not None:
             self._update_progress.set(1.0)
             self._update_btn.configure(text=self._s("update_installing"))
             installer_path = Path(done_path)
-            expected = (
-                self._pending_update.latest_version
-                if self._pending_update else ""
-            )
+            expected = self._updating.latest_version if self._updating else ""
             self.after(
                 200,
                 lambda: self._apply_update_and_recover(installer_path, expected),
@@ -240,10 +265,13 @@ class UpdateMixin(_Base):
         Re-enable the button and surface the error so the user can retry,
         mirroring the download-failure path above.
         """
+        # This process ends in there, without closing the window first.
+        self._save_changed_choices()
         try:
             apply_update(installer_path, expected)
         except Exception as exc:  # noqa: BLE001 — any hand-off failure must show
             logger.exception("apply_update failed to launch the installer")
+            self._updating = None
             self._update_btn.configure(state="normal", text=self._s("update_now"))
             self._end_update_progress()
             self._progress_bar.set(0)

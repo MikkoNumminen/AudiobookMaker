@@ -569,3 +569,28 @@ class TestPacksExport:
         rc, out, err = _run(target_root, "list", "--quiet")
         assert rc == 0
         assert "rt_voice" in out
+
+
+def test_no_pack_is_replaced_during_a_conversion(tmp_path):
+    source = _make_fake_pack(tmp_path / "src", "voice")
+    packs = tmp_path / "packs"
+    assert _run(packs, "import", str(source))[0] == 0
+    with mock.patch("src.cli.packs.any_process_busy", return_value=True):
+        rc, _, err = _run(packs, "import", str(source), "--replace")
+    assert rc == 4 and "conversion" in err
+    with mock.patch("src.cli.packs.any_process_busy", return_value=False):
+        assert _run(packs, "import", str(source), "--replace")[0] == 0
+
+
+@pytest.mark.parametrize("out, made", [
+    ("there", "there/voice.abvpack.zip"), ("new/", "new/voice.abvpack.zip"),
+    ("mine", "mine.abvpack.zip"), ("mine.zip", "mine.zip")])
+def test_export_into_a_folder(tmp_path, out, made):
+    packs = tmp_path / "packs"
+    _make_fake_pack(packs, "voice")
+    (tmp_path / "there").mkdir()
+    rc, stdout, err = _run(
+        packs, "export", "voice", "--quiet", "--out", f"{tmp_path}/{out}")
+    assert rc == 0, err
+    assert Path(stdout.strip()) == tmp_path / made
+    assert (tmp_path / made).is_file()

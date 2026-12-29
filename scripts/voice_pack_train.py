@@ -35,8 +35,11 @@ Quality-tier policy (see :func:`apply_tier_policy`):
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
+import subprocess
 import sys
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -147,8 +150,14 @@ class TrainConfig:
         return data
 
 
-def apply_tier_policy(config: TrainConfig, total_seconds: float) -> TrainConfig:
+def apply_tier_policy(
+    config: TrainConfig,
+    total_seconds: float,
+    chosen: Collection[str] = (),
+) -> TrainConfig:
     """Return a new :class:`TrainConfig` with tier-appropriate defaults.
+
+    Fields named in ``chosen`` were set by the operator and are left alone.
 
     The policy is:
 
@@ -170,17 +179,20 @@ def apply_tier_policy(config: TrainConfig, total_seconds: float) -> TrainConfig:
     kwargs["out_dir"] = config.out_dir
 
     if tier == "full_lora":
-        if kwargs["lora_rank"] == 16:
+        if kwargs["lora_rank"] == 16 and "lora_rank" not in chosen:
             kwargs["lora_rank"] = 32
         kwargs["reduced_mode"] = False
         return TrainConfig(**kwargs)
 
     if tier == "reduced_lora":
-        kwargs["lora_rank"] = 8
-        kwargs["lora_alpha"] = 16
-        kwargs["lora_dropout"] = 0.1
-        kwargs["epochs"] = 2
-        kwargs["early_stopping_patience"] = 2
+        policy = {
+            "lora_rank": 8,
+            "lora_alpha": 16,
+            "lora_dropout": 0.1,
+            "epochs": 2,
+            "early_stopping_patience": 2,
+        }
+        kwargs.update((k, v) for k, v in policy.items() if k not in chosen)
         kwargs["reduced_mode"] = True
         return TrainConfig(**kwargs)
 
@@ -189,6 +201,17 @@ def apply_tier_policy(config: TrainConfig, total_seconds: float) -> TrainConfig:
         f"Tier {tier} does not support LoRA training. "
         "Use few-shot ref-clip extraction instead."
     )
+
+
+def next_token_pairs(logits, tokens):
+    """Pair each position's scores with the token they are meant to predict.
+
+    *logits* is ``(batch, length, vocabulary)`` and *tokens* ``(batch,
+    length)``. When speech is generated, the scores at the newest token choose
+    the one after it, so position p is scored against token p + 1. Scoring it
+    against token p would teach the voice to repeat its input.
+    """
+    return logits[:, :-1], tokens[:, 1:]
 
 
 def load_manifest(manifest_path: str | Path) -> DatasetManifest:
@@ -213,7 +236,9 @@ def load_manifest(manifest_path: str | Path) -> DatasetManifest:
     ]
     return DatasetManifest(
         speaker=data["speaker"],
-        root_dir=Path(data["root_dir"]),
+        # Not data["root_dir"]: the folder may have been moved or copied, and
+        # another speaker's dataset may be in its old place.
+        root_dir=path.parent,
         clips=clips,
         total_seconds=float(data.get("total_seconds", 0.0)),
         emotion_counts=dict(data.get("emotion_counts", {})),
@@ -323,7 +348,20 @@ def _reconstruct_run_command(config: TrainConfig) -> str:
             "--early-stopping-patience",
             str(config.early_stopping_patience),
         ]
-    return " ".join(parts) + "\n"
+    return subprocess.list2cmdline(parts) + "\n"
+
+
+def _save_adapter(model: Any, folder: Path, config: TrainConfig) -> None:
+    """Save the adapter, and next to it what it was trained on.
+
+    The config.json of the run folder is written before the training starts,
+    also by a dry run and by a start that comes to nothing, so it may describe
+    another run than the one that made the adapter. voice_pack_package.py
+    reads this one first.
+    """
+    model.save_pretrained(str(folder))
+    (folder / "config.json").write_text(
+        json.dumps(config.to_dict(), indent=2, default=str), encoding="utf-8")
 
 
 def _run_training(config: TrainConfig, manifest: DatasetManifest) -> None:
@@ -412,27 +450,13 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
     from chatterbox.models.t3.modules.cond_enc import T3Cond  # type: ignore[import-not-found]
     from chatterbox.mtl_tts import ChatterboxMultilingualTTS  # type: ignore[import-not-found]
 
-    # --- Patch chatterbox T3.loss shape bug ----------------------------
+    # --- Replace chatterbox's T3.loss -----------------------------------
     # The upstream `T3.loss` passes logits shaped [B, L, V] straight to
-    # `F.cross_entropy`, which expects `[B, V, L]` (or flattened). That
-    # raises "Expected target size [B, V], got [B, L]" at step 0. Fix:
-    # transpose logits to put the class dim second. No behaviour change
-    # beyond making the loss actually compute.
-    #
-    # Guarded by a source sniff so that if chatterbox ships a real fix
-    # upstream, our patch becomes a no-op instead of silently shadowing
-    # a corrected implementation. Markers we look for: any `.transpose(`
-    # / `.permute(` on the logits, which is how a proper fix would read.
-    import inspect  # type: ignore[import-not-found]
+    # `F.cross_entropy`, which expects `[B, V, L]`, so it raises at step 0.
+    # It also scores each position against its own input token; see
+    # `next_token_pairs`. An upstream fix of the first would not say anything
+    # about the second, so this always uses our own.
     import torch.nn.functional as F  # type: ignore[import-not-found]
-
-    try:
-        _t3_loss_src = inspect.getsource(T3.loss)
-    except (OSError, TypeError):
-        _t3_loss_src = ""
-    _already_fixed_upstream = (
-        ".transpose(" in _t3_loss_src or ".permute(" in _t3_loss_src
-    )
 
     def _fixed_t3_loss(
         self: T3,
@@ -470,26 +494,16 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
 
         # transpose [B, L, V] -> [B, V, L] so cross_entropy picks the
         # right class dim; masked labels stay [B, L].
+        text_scores, text_next = next_token_pairs(out.text_logits, masked_text)
+        speech_scores, speech_next = next_token_pairs(
+            out.speech_logits, masked_speech)
         loss_text = F.cross_entropy(
-            out.text_logits.transpose(1, 2),
-            masked_text,
-            ignore_index=IGNORE_ID,
-        )
+            text_scores.transpose(1, 2), text_next, ignore_index=IGNORE_ID)
         loss_speech = F.cross_entropy(
-            out.speech_logits.transpose(1, 2),
-            masked_speech,
-            ignore_index=IGNORE_ID,
-        )
+            speech_scores.transpose(1, 2), speech_next, ignore_index=IGNORE_ID)
         return loss_text, loss_speech
 
-    if _already_fixed_upstream:
-        print(
-            "[voice_pack_train] detected fixed T3.loss upstream — "
-            "skipping local monkey-patch.",
-            flush=True,
-        )
-    else:
-        T3.loss = _fixed_t3_loss  # type: ignore[assignment]
+    T3.loss = _fixed_t3_loss  # type: ignore[assignment]
 
     # --- Determinism (best-effort; torch non-determinism on GPU is real) -
     torch.manual_seed(config.seed)
@@ -668,8 +682,9 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
         weight_decay=config.weight_decay,
     )
     batches_per_epoch = max(1, len(loader))
-    steps_per_epoch = max(
-        1, batches_per_epoch // max(1, config.grad_accum_steps)
+    # The last, smaller group of an epoch is a step of its own.
+    steps_per_epoch = math.ceil(
+        batches_per_epoch / max(1, config.grad_accum_steps)
     )
     total_steps = config.max_steps or (steps_per_epoch * config.epochs)
     warmup_steps = max(1, int(total_steps * config.warmup_ratio))
@@ -706,6 +721,7 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
     log_path = config.out_dir / "training.log"
 
     best_loss = float("inf")
+    recent_losses: list[float] = []  # since the last evaluation
     no_improve_evals = 0
     global_step = 0
     start_wall = time.time()
@@ -730,13 +746,14 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
         engine.t3.train()
         should_stop = False
 
-        for epoch in range(config.epochs):
+        # --max-steps alone decides the length when it is set.
+        for epoch in itertools.count() if config.max_steps else range(config.epochs):
             if should_stop:
                 break
             optimizer.zero_grad(set_to_none=True)
             micro_step_in_accum = 0
 
-            for batch in loader:
+            for batch_no, batch in enumerate(loader, start=1):
                 # Move tensors to device; reconstruct T3Cond on device.
                 text_tokens = batch["text_tokens"].to(device)
                 text_token_lens = batch["text_token_lens"].to(device)
@@ -771,7 +788,8 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
                     loss.backward()
 
                 micro_step_in_accum += 1
-                if micro_step_in_accum < config.grad_accum_steps:
+                if (micro_step_in_accum < config.grad_accum_steps
+                        and batch_no < batches_per_epoch):
                     continue
 
                 # Optimizer step
@@ -788,6 +806,7 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
                 reported_loss = float(
                     loss.item() * config.grad_accum_steps
                 )
+                recent_losses.append(reported_loss)
                 lr_now = scheduler.get_last_lr()[0]
                 logf.write(
                     f"step={global_step} epoch={epoch} "
@@ -799,13 +818,14 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
                 logf.flush()
 
                 # Checkpoint cadence: save on improvement (best-so-far).
-                # config.save_every_n_steps is used only for the
-                # improvement eval cadence below.
                 if global_step % max(1, effective_eval_cadence) == 0:
-                    if reported_loss < best_loss:
-                        best_loss = reported_loss
+                    # The mean, because one batch can be easy by chance.
+                    mean_loss = sum(recent_losses) / len(recent_losses)
+                    recent_losses.clear()
+                    if mean_loss < best_loss:
+                        best_loss = mean_loss
                         no_improve_evals = 0
-                        engine.t3.tfmr.save_pretrained(str(adapter_dir))
+                        _save_adapter(engine.t3.tfmr, adapter_dir, config)
                         logf.write(
                             f"# checkpoint step={global_step} "
                             f"best_loss={best_loss:.4f}\n"
@@ -829,9 +849,11 @@ def _run_training_impl(config: TrainConfig, manifest: DatasetManifest) -> None:
                     should_stop = True
                     break
 
-        # Always save the final state — if the best-so-far didn't update
-        # in the final eval window we still want a usable adapter on disk.
-        engine.t3.tfmr.save_pretrained(str(adapter_dir))
+        # adapter/ keeps the best state. The final one goes there only when a
+        # run was too short to be evaluated at all.
+        final_dir = (adapter_dir if best_loss == float("inf")
+                     else config.out_dir / "adapter_last")
+        _save_adapter(engine.t3.tfmr, final_dir, config)
         wall = time.time() - start_wall
         logf.write(
             f"# done steps={global_step} "
@@ -877,20 +899,25 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-model",
+        choices=["chatterbox-multilingual"],
         default="chatterbox-multilingual",
-        help="Base TTS checkpoint identifier (default: chatterbox-multilingual).",
+        help="Base TTS checkpoint. There is only one; --language decides which "
+             "weights go on top of it.",
     )
     parser.add_argument(
-        "--lora-rank", type=int, default=16, help="LoRA rank r (default: 16)."
+        "--lora-rank", type=int, default=None,
+        help="LoRA rank r (default: 32, or 8 below 30 minutes of audio)."
     )
     parser.add_argument(
-        "--lora-alpha", type=int, default=32, help="LoRA alpha (default: 32)."
+        "--lora-alpha", type=int, default=None,
+        help="LoRA alpha (default: 32, or 16 below 30 minutes of audio)."
     )
     parser.add_argument(
         "--lora-dropout",
         type=float,
-        default=0.05,
-        help="LoRA dropout probability (default: 0.05).",
+        default=None,
+        help="LoRA dropout probability (default: 0.05, or 0.1 below 30 "
+             "minutes of audio).",
     )
     parser.add_argument(
         "--lr",
@@ -913,13 +940,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Gradient accumulation steps (default: 4).",
     )
     parser.add_argument(
-        "--epochs", type=int, default=3, help="Number of epochs (default: 3)."
+        "--epochs", type=int, default=None,
+        help="Number of epochs (default: 3, or 2 below 30 minutes of audio)."
     )
     parser.add_argument(
         "--max-steps",
         type=int,
         default=None,
-        help="Hard cap on optimizer steps; overrides --epochs when set.",
+        help="Number of optimizer steps; overrides --epochs when set.",
     )
     parser.add_argument(
         "--warmup-ratio",
@@ -942,8 +970,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--early-stopping-patience",
         type=int,
-        default=3,
-        help="Eval rounds without improvement before stopping (default: 3).",
+        default=None,
+        help="Eval rounds without improvement before stopping (default: 3, or "
+             "2 below 30 minutes of audio).",
     )
     parser.add_argument(
         "--seed", type=int, default=42, help="Random seed (default: 42)."
@@ -952,7 +981,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--save-every-n-steps",
         type=int,
         default=500,
-        help="Checkpoint cadence in optimizer steps (default: 500).",
+        help="Has no effect; kept for recorded commands. The adapter is saved "
+             "whenever an evaluation improves on the best one.",
     )
     parser.add_argument(
         "--eval-every-n-steps",
@@ -977,24 +1007,31 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Options whose default depends on how much audio there is.
+_TIER_OPTIONS = ("lora_rank", "lora_alpha", "lora_dropout", "epochs",
+                 "early_stopping_patience")
+
+
+def _chosen_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The tier-dependent options the operator typed."""
+    return {name: getattr(args, name) for name in _TIER_OPTIONS
+            if getattr(args, name) is not None}
+
+
 def _config_from_args(args: argparse.Namespace) -> TrainConfig:
     return TrainConfig(
         manifest_path=args.manifest,
         out_dir=args.out,
         language=args.language,
         base_model=args.base_model,
-        lora_rank=args.lora_rank,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
+        **_chosen_options(args),
         learning_rate=args.learning_rate,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
-        epochs=args.epochs,
         max_steps=args.max_steps,
         warmup_ratio=args.warmup_ratio,
         weight_decay=args.weight_decay,
         mixed_precision=args.mixed_precision,
-        early_stopping_patience=args.early_stopping_patience,
         seed=args.seed,
         save_every_n_steps=args.save_every_n_steps,
         eval_every_n_steps=args.eval_every_n_steps,
@@ -1019,7 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
         tier = classify_quality_tier(manifest.total_seconds)
 
         try:
-            config = apply_tier_policy(config, manifest.total_seconds)
+            config = apply_tier_policy(config, manifest.total_seconds,
+                                       chosen=_chosen_options(args))
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

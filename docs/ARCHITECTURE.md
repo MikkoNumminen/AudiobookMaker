@@ -185,9 +185,9 @@ Three action buttons sit next to the dropdowns:
   a sentence boundary) of the input to `<book>_sample.mp3` next to the
   planned full-run target. For Chatterbox the sample is renamed out
   of the runner's nested folder by `_finalize_chatterbox_output_if_needed`.
-- **Preview** — plays the most recent finished MP3 from the session via
-  the OS player. Falls back to a quick text-only synthesis when no MP3
-  exists yet.
+- **Preview** plays the most recent finished MP3 from the session. It is greyed
+  out until there is one. **Test voice**, next to the Voice menu, speaks a
+  short sentence.
 
 Engine-bar callbacks (`_on_language_changed`, `_on_engine_changed`)
 are wired AFTER `_apply_loaded_config()` runs, so loading saved
@@ -272,10 +272,11 @@ shape — each leaf's `--help` documents its own JSON shape.
 
 ### Confirmation prompts and destructive flags
 
-`packs remove`, `engines remove`, `update apply` all share two rules:
+`packs remove` and `engines remove` share two rules:
 
-1. `--yes` is the only flag that bypasses the interactive prompt; cosmetic
-   flags (`--quiet`) must not change destructive behaviour.
+1. `--yes` bypasses the interactive prompt, and so does `--json`, which is for
+   scripts that nobody answers for. Cosmetic flags (`--quiet`) must not change
+   destructive behaviour.
 2. Prompt text routes to **stderr**, not stdout, so a user piping the
    output (`packs remove SLUG | jq`) doesn't see the prompt leak into
    the consumer.
@@ -382,7 +383,7 @@ sequenceDiagram
         App->>App: offer visible-installer fallback
       end
     else SHA-256 missing entirely
-      App->>App: show "Lataa selaimella" only — block silent install
+      App->>App: no banner, an update that cannot be verified is not offered
     end
 ```
 
@@ -398,6 +399,10 @@ sequenceDiagram
   SHA-256 into the release notes, and post-publish-verifies that a hash
   is recoverable. Auto-update is treated as P0 — see `docs/CONVENTIONS.md`
   for the mandatory release guarantees.
+
+The steps between "start Setup.exe" and "launch, check marker", the files they
+use and the rules for changing them are in
+[`STATE_AND_RECOVERY.md`](STATE_AND_RECOVERY.md).
 
 Version numbering: `APP_VERSION` in `src/auto_updater.py` is the source
 of truth. CI rewrites it from the git tag at build time, so dev-mode
@@ -439,12 +444,13 @@ flowchart LR
 `D:\koodaamista\AudiobookMakerApp`) and orphan Start-Menu / desktop /
 taskbar shortcuts. For each old install:
 
-1. Rescues any user MP3s (root or legacy `audiobooks/` subfolder) into
-   the current install's output dir
-2. Runs `unins000.exe /VERYSILENT` if available
-3. Falls back to `shutil.rmtree`
+1. Deletes the `.exe`. If that fails, nothing else is touched.
+2. Deletes the known program files and the `_internal` folder.
+3. Leaves everything else where it is, finished audiobooks too. The folder
+   goes only when it is empty.
 
-Users never lose audiobooks to cleanup.
+It never runs the uninstaller of an old copy. That one shares its registry
+entry and shortcuts with the current install and would remove those too.
 
 ## File layout reference
 
@@ -464,7 +470,7 @@ src/
   synthesis_orchestrator.py  # input → output routing (parse + dispatch)
   engine_registry.py         # single import point for in-tree engines
   auto_updater.py            # GitHub polling, download, apply_update()
-  cleanup.py                 # old-install detection + MP3 rescue
+  cleanup.py                 # old-install + broken-shortcut removal
   single_instance.py         # mutex against multiple app copies
   launcher_bridge.py         # ChatterboxRunner + ProgressEvent
   engine_installer.py        # in-app Chatterbox installer

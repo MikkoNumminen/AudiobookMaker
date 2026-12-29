@@ -44,6 +44,7 @@ class EdgeTTSEngine(TTSEngine):
     requires_gpu = False
     requires_internet = True
     supports_voice_cloning = False
+    supports_speed = True
     supports_per_chapter = True
 
     # --------------------------------------------------------------------- #
@@ -96,11 +97,7 @@ class EdgeTTSEngine(TTSEngine):
 
     def default_voice(self, language: str) -> Optional[str]:
         lang_voices = _EDGE_VOICES.get(language)
-        if not lang_voices:
-            # Fall back to Finnish default if the requested language
-            # has no configured voices.
-            return _EDGE_VOICES.get("fi", {}).get("default")
-        return lang_voices.get("default")
+        return lang_voices.get("default") if lang_voices else None
 
     # --------------------------------------------------------------------- #
     # Synthesis

@@ -59,7 +59,7 @@ def main() -> int:
     p.add_argument(
         "--target",
         type=Path,
-        default=Path.home() / ".audiobookmaker" / "piper_voices" / VOICE_ID,
+        default=Path.home() / ".audiobookmaker" / "piper_voices",
         help="Directory to place the .onnx and .onnx.json files into.",
     )
     args = p.parse_args()

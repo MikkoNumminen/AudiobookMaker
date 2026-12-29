@@ -490,11 +490,17 @@ class TestKieliVoiceInteraction:
 
 
 class TestUpdateBrowserFallback:
-    """Banner's 'Open in browser' button always works, even when the in-app
+    """Banner's 'View on GitHub' button always works, even when the in-app
     update flow is broken (v3.3.1-style shadowing bug, file lock, etc.)."""
 
     def test_button_exists(self, app):
         assert hasattr(app, "_update_browser_btn")
+
+    def test_the_label_says_where_the_link_goes(self, app):
+        from src.gui_unified import _STRINGS
+        assert "GitHub" in app._update_browser_btn.cget("text")
+        for strings in _STRINGS.values():
+            assert "GitHub" in strings["update_view_on_github"]
 
     def test_click_opens_latest_when_no_pending_update(self, app):
         import webbrowser
@@ -533,7 +539,7 @@ class TestConvertValidation:
         """PDF mode with no file selected should mention PDF in the error."""
         app._pdf_path = None
         # Switch to PDF tab (the Finnish internal tab name).
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app.update_idletasks()
 
         app._on_convert_click()
@@ -547,7 +553,7 @@ class TestConvertValidation:
     def test_convert_empty_text_shows_text_error(self, mock_error, app):
         """Text mode with empty text should show a 'no text' error."""
         # Switch to Text tab.
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
 
         # Clear text widget and mark placeholder as removed.
@@ -565,7 +571,7 @@ class TestConvertValidation:
     @patch("tkinter.messagebox.showerror")
     def test_convert_placeholder_text_shows_text_error(self, mock_error, app):
         """Text mode where placeholder is still shown should count as empty."""
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
 
         # Ensure the placeholder flag is set (simulating user never typed).
@@ -593,7 +599,7 @@ class TestConvertValidation:
         app.update_idletasks()
 
         # Set up valid text input so we get past text validation.
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Test text for synthesis")
@@ -623,7 +629,7 @@ class TestListenValidation:
     @patch("tkinter.messagebox.showerror")
     def test_listen_empty_text_shows_error(self, mock_error, app):
         """Listen with empty text should show an error."""
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
 
         app._text_widget.delete("1.0", tk.END)
@@ -637,7 +643,7 @@ class TestListenValidation:
     @patch("tkinter.messagebox.showerror")
     def test_listen_pdf_mode_no_file_shows_error(self, mock_error, app):
         """Listen in PDF mode with no file should mention PDF."""
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app._pdf_path = None
         app.update_idletasks()
 
@@ -663,7 +669,7 @@ class TestListenValidation:
         app.update_idletasks()
 
         # Set up valid text so we pass text validation.
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_widget.insert("1.0", "Test text for listening preview")
@@ -696,7 +702,7 @@ class TestSampleButton:
     def test_sample_pdf_mode_no_file_shows_error(self, mock_error, app):
         """PDF mode with no file selected should mention the book file."""
         app._pdf_path = None
-        app._input_nb.set("Kirja")
+        app._show_tab("pdf")
         app.update_idletasks()
 
         app._on_sample_click()
@@ -707,7 +713,7 @@ class TestSampleButton:
 
     @patch("tkinter.messagebox.showerror")
     def test_sample_empty_text_shows_error(self, mock_error, app):
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         app._text_widget.delete("1.0", tk.END)
         app._text_has_placeholder = False
@@ -718,10 +724,10 @@ class TestSampleButton:
         mock_error.assert_called_once()
 
     def test_sample_routes_to_inprocess_with_overrides(self, app, tmp_path):
-        """A valid text input must call _start_inprocess_engine with the
+        """A valid text input must call _run_inprocess with the
         truncated text and a sibling _sample output path."""
         from src.tts_base import EngineStatus, Voice
-        app._input_nb.set("Teksti")
+        app._show_tab("text")
         app.update_idletasks()
         # Long text with a sentence boundary safely past the 100-char
         # cutoff floor so extract_sample_text trims at it cleanly.
@@ -746,6 +752,7 @@ class TestSampleButton:
         class _FakeEngine:
             display_name = "Fake"
             uses_subprocess = False
+            supports_voice_cloning = False
 
             def check_status(self):  # noqa: D401
                 return EngineStatus(available=True)
@@ -754,16 +761,14 @@ class TestSampleButton:
              patch.object(app, "_current_engine", return_value=_FakeEngine()), \
              patch.object(app, "_current_voice", return_value=fake_voice), \
              patch.object(app, "_save_current_config"), \
-             patch.object(app, "_start_inprocess_engine") as mock_start:
+             patch.object(app, "_run_inprocess") as mock_start:
             app._on_sample_click()
 
         mock_start.assert_called_once()
-        kwargs = mock_start.call_args.kwargs
-        assert "text_override" in kwargs
-        assert "output_path_override" in kwargs
-        assert len(kwargs["text_override"]) <= 500
-        assert kwargs["text_override"].endswith(".")
-        assert kwargs["output_path_override"].endswith("kirja_sample.mp3")
+        request = mock_start.call_args.args[0]
+        assert len(request.input_text) <= 500
+        assert request.input_text.endswith(".")
+        assert request.output_path.endswith("kirja_sample.mp3")
         assert app._is_sample_run is True
 
 

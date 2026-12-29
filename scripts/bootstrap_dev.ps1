@@ -44,8 +44,9 @@ function Find-BootstrapPython {
     return $null
 }
 
-$BootstrapPy = Find-BootstrapPython
-if ($null -eq $BootstrapPy) {
+# @(): PowerShell hands back a list of one as the bare string.
+$BootstrapPy = @(Find-BootstrapPython)
+if (-not $BootstrapPy[0]) {
     Write-Error ("No Python interpreter found on PATH (looked for 'py' launcher and 'python'). " +
                  "Install Python 3.11+ and re-run: powershell -File scripts\bootstrap_dev.ps1")
     exit 1

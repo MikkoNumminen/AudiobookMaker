@@ -90,6 +90,11 @@ def parse_args() -> argparse.Namespace:
         help="Sentence to synthesize. Default: a Finnish gemination probe.",
     )
     p.add_argument(
+        "--text-file",
+        default=None,
+        help="UTF-8 file with the text to synthesize, instead of --text.",
+    )
+    p.add_argument(
         "--pdf",
         default=None,
         help="Optional PDF — first ~200 chars of first page will be used "
@@ -462,7 +467,22 @@ def pick_text(args: argparse.Namespace) -> list[str]:
 
 def main() -> int:
     args = parse_args()
+    if args.text_file:
+        args.text = Path(args.text_file).read_text(encoding="utf-8")
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from src.process_lock import LockHeld, single_ml_subprocess_lock
+
+    # Only one heavy model run at a time fits on the GPU.
+    try:
+        with single_ml_subprocess_lock():
+            return _synthesize(args)
+    except LockHeld as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def _synthesize(args: argparse.Namespace) -> int:
     print(f"Device: {args.device}")
     print("Importing torch + chatterbox (first import is slow)…")
     t0 = time.time()

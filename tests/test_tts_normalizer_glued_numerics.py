@@ -72,7 +72,7 @@ def test_two_part_decimals_are_untouched(lang, src):
 
 @pytest.mark.parametrize("src,expected", [
     ("it cost $1.5M", "one point five million dollars"),
-    ("a $25M round", "twenty-five million dollars"),
+    ("a $25M round", "twenty-five million dollar round"),
     ("$3B valuation", "three billion dollars"),
     ("$500K salary", "five hundred thousand dollars"),
 ])

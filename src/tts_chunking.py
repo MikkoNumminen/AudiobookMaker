@@ -8,6 +8,7 @@ requests. Pure text in / list-of-strings out — no synthesis dependencies.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 
 # Clause-boundary punctuation. When a single sentence is too long to fit in a
@@ -39,6 +40,29 @@ _ABBREVIATIONS = {
     "vol", "pp", "p", "ch", "fig", "ed", "al",
 }
 
+
+
+def read_text_file(path: str | Path) -> str:
+    """Text of a .txt file, whatever encoding Windows saved it in.
+
+    UTF-8 and UTF-16 with a byte order mark, UTF-8 without one, and otherwise
+    Windows ANSI. A few damaged bytes do not make a UTF-8 file ANSI: only the
+    damaged letters are lost. Line ends become "\\n", as in text mode: the
+    rules for paragraphs and headings, and the names of cached chunks, depend
+    on it.
+    """
+    data = Path(path).read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("utf-8-sig", errors="replace")
+            damaged = text.count("\ufffd")
+            if sum(1 for c in text if c > "\x7f") - damaged <= damaged:
+                text = data.decode("cp1252", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def split_text_into_chunks(
@@ -148,11 +172,7 @@ def _merge_short_chunks(
 # src/tts_normalizer.py writes the same idea as `(?=\r?\n[ \t]*\r?\n)`, and
 # the comment above it warns about exactly this input.
 #
-# COVERAGE, so the next reader is not misled: not every format arrives here
-# with blank lines intact. The EPUB parser flattens a chapter into one
-# space-joined string, and the DOCX no-heading-styles path joins paragraphs
-# with single newlines that the shared cleaner then turns into spaces. Those
-# inputs have no blocks to find and get no heading pauses.
+# Every parser keeps blank lines between paragraphs and around headings.
 _BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n\s*")
 
 # Closing wrappers that can sit AFTER a sentence terminator. Mirrors
@@ -252,6 +272,16 @@ def _split_sentences(text: str) -> list[str]:
     return _split_sentences_in_block(text)
 
 
+_OPENERS = frozenset("\"'«»„“”‘’([")
+
+
+def _after_wrap(text: str, i: int) -> int:
+    """Index after the closing quotes and brackets that start at *i*."""
+    while i < len(text) and text[i] in _TRAILING_WRAP:
+        i += 1
+    return i
+
+
 def _split_sentences_in_block(text: str) -> list[str]:
     """Punctuation-based sentence split within one blank-line-delimited block."""
     if not text:
@@ -270,9 +300,12 @@ def _split_sentences_in_block(text: str) -> list[str]:
             # Consume repeated punctuation (e.g. "?!").
             while i + 1 < n and text[i + 1] in {"!", "?", "…", "."}:
                 i += 1
-            if i + 1 >= n or text[i + 1].isspace():
-                sentences.append(text[start : i + 1])
-                i += 1
+            end = _after_wrap(text, i + 1)
+            # '"Really?" he asked.' is one sentence.
+            goes_on = end > i + 1 and text[end:].lstrip()[:1].islower()
+            if (end >= n or text[end].isspace()) and not goes_on:
+                sentences.append(text[start:end])
+                i = end
                 # Skip whitespace
                 while i < n and text[i].isspace():
                     i += 1
@@ -311,9 +344,9 @@ def _split_sentences_in_block(text: str) -> list[str]:
             # Lookahead: is this really the end of a sentence?
             # A real sentence end is "."  followed by whitespace and then
             # an uppercase letter or a digit, or end of text.
-            j = i + 1
+            j = _after_wrap(text, i + 1)
             if j >= n:
-                sentences.append(text[start : i + 1])
+                sentences.append(text[start:j])
                 start = n
                 i = n
                 break
@@ -326,13 +359,16 @@ def _split_sentences_in_block(text: str) -> list[str]:
             while k < n and text[k].isspace():
                 k += 1
             if k >= n:
-                sentences.append(text[start : i + 1])
+                sentences.append(text[start:j])
                 start = n
                 i = n
                 break
             # Accept if next char starts a new sentence-like token.
-            if text[k].isupper() or text[k].isdigit() or text[k] in {'"', "'", "«", "("}:
-                sentences.append(text[start : i + 1])
+            opening = text[k].isupper() or text[k].isdigit() or text[k] in _OPENERS
+            if not opening and text[k] in "-–—":  # "– Tule sisään."
+                opening = text[k + 1:k + 4].strip()[:1].isupper()
+            if opening:
+                sentences.append(text[start:j])
                 i = k
                 start = k
                 continue
@@ -392,6 +428,7 @@ def _word_split(text: str, max_chars: int) -> list[str]:
     token was emitted as one chunk that violated the "each chunk at most
     max_chars" contract — a downstream TTS engine could then choke on it.
     """
+    max_chars = max(1, max_chars)  # below 1 the hard split never ends
     words = text.split()
     chunks: list[str] = []
     current = ""

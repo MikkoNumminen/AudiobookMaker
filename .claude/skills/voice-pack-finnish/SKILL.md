@@ -335,12 +335,13 @@ Package the ref clip directly. No training, no dataset export.
 
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_package.py \
-  --out .local/voice_packs/speaker_00_few_shot \
+  --out .local/voice_packs \
   --name "speaker_00_local" \
   --language fi \
   --tier few_shot \
   --tier-reason "source under ~10 min per speaker — few-shot only" \
   --total-source-minutes <N> \
+  --sample .local/voice_runs/refs/SPEAKER_00.wav \
   --reference .local/voice_runs/refs/SPEAKER_00.wav
 ```
 
@@ -398,14 +399,15 @@ Background the launch and monitor stdout/stderr separately — do not
 use `tee` + `2>&1` on PowerShell (it eats native crashes silently).
 
 For cross-gender targets, push harder: `--lora-rank 32 --lora-alpha 32
---epochs 15 --early-stopping-patience 5`. Loss should drop below ~1.0
-on a fully converged run; > 4.0 means under-fit.
+--epochs 15 --early-stopping-patience 5`. The loss should level off, not
+reach a fixed number: values from runs before the loss fix (F-028) were
+on another scale. Judge the voice by transcript and by ear.
 
 ### 7b. Package — but DO NOT install
 
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_package.py \
-  --out .local/voice_packs/speaker_00_lora \
+  --out .local/voice_packs \
   --name "speaker_00_local" \
   --language fi \
   --tier reduced_lora \
@@ -417,7 +419,8 @@ on a fully converged run; > 4.0 means under-fit.
 
 Required flags (per `voice_pack_package.py --help`):
 
-- `--out` — pack root directory (in `.local/`).
+- `--out` — the folder that holds the packs (in `.local/`). The pack gets
+  a folder of its own in it, named after `--name`.
 - `--name` — display name. Generic per-speaker label, never the target's
   real name.
 - `--tier` — `full_lora` / `reduced_lora` / `few_shot`. Match the tier
@@ -487,7 +490,7 @@ Then synthesize. The command depends on which branch you took in Step 5.
   --text-file .local/voice_runs/test_text.txt \
   --out .local/voice_runs/synth_speaker_00 \
   --ref-audio .local/voice_runs/refs/SPEAKER_00.wav \
-  --voice-pack .local/voice_packs/speaker_00_lora \
+  --voice-pack .local/voice_packs/speaker_00_local \
   --language fi --device cuda --takes 3
 ```
 
@@ -509,7 +512,7 @@ and writes `report.json` with what was heard in every take:
 ```bash
 .venv-chatterbox/Scripts/python.exe scripts/voice_pack_say.py \
   --text-file .local/voice_runs/test_text.txt \
-  --voice-pack .local/voice_packs/speaker_00_lora \
+  --voice-pack .local/voice_packs/speaker_00_local \
   --out .local/voice_runs/say_speaker_00 --takes 3
 ```
 

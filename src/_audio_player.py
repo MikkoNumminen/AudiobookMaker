@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Optional, Union
+
+# pygame greets on stdout when it is first imported, in the middle of the CLI's
+# --json output.
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +28,7 @@ class AudioPlayer:
         self._lock = threading.Lock()
         self._initialised = False
         self._atexit_registered = False
+        self._loaded: Optional[Path] = None  # the file pygame has open
 
     def _ensure_init(self) -> None:
         if self._initialised:
@@ -47,7 +53,13 @@ class AudioPlayer:
             except pygame.error as exc:
                 logger.debug("mixer.stop failed before play: %s", exc)
             pygame.mixer.music.load(str(path))
+            self._loaded = Path(path)
             pygame.mixer.music.play()
+
+    def release(self, path: Union[str, Path]) -> None:
+        """Let go of *path*, which is about to be written, if we have it open."""
+        if self._loaded is not None and Path(path) == self._loaded:
+            self.stop()
 
     def stop(self) -> None:
         """Halt playback. Idempotent — safe to call when nothing is playing."""
@@ -58,6 +70,10 @@ class AudioPlayer:
         with self._lock:
             try:
                 pygame.mixer.music.stop()
+                # pygame keeps the file open until this, and Windows then
+                # refuses to replace, move or delete it.
+                pygame.mixer.music.unload()
+                self._loaded = None
             except pygame.error as exc:
                 logger.debug("mixer.stop failed: %s", exc)
 
@@ -67,10 +83,15 @@ class AudioPlayer:
             return False
         import pygame
 
-        try:
-            return bool(pygame.mixer.music.get_busy())
-        except pygame.error:
-            return False
+        with self._lock:  # not between another thread's load() and play()
+            try:
+                playing = bool(pygame.mixer.music.get_busy())
+                if not playing and self._loaded is not None:
+                    pygame.mixer.music.unload()  # the clip ended by itself
+                    self._loaded = None
+                return playing
+            except pygame.error:
+                return False
 
     def _shutdown(self) -> None:
         """atexit hook: stop playback and tear down the mixer."""

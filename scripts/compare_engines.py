@@ -58,6 +58,7 @@ through whatever engines report available — including GPU engines
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -236,17 +237,24 @@ def _synthesize_subprocess(
     )
     runner = sub_plan.runner
     error_line: Optional[str] = None
+    produced: Optional[str] = None
     try:
         runner.start()
         while not runner.finished:
             event = runner.poll_event(timeout=0.1)
             if event is not None and event.kind == "error":
                 error_line = event.raw_line or "engine reported an error"
+            elif event is not None and event.kind in ("chapter_done", "full_done"):
+                # The full book comes last; a short text has only a chapter.
+                produced = event.output_path or produced
         runner.join()
     finally:
         sub_plan.cleanup()
     if error_line is not None:
         raise RuntimeError(error_line)
+    if not produced or not Path(produced).is_file():
+        raise RuntimeError("the engine finished without an MP3")
+    shutil.copyfile(produced, plan.output_path)
 
 
 def synthesize_plan(

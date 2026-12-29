@@ -189,3 +189,20 @@ def test_main_json_output_is_valid(fake, tmp_path, capsys):
     assert data["url"] == URL
     assert data["already_present"] is False
     assert data["conflicting_url"] is None
+
+
+def test_a_file_put_there_by_hand_is_a_conflict(fake, tmp_path):
+    (tmp_path / "mine.m4a").write_bytes(b"another recording")
+    res = vpf.fetch(URL, out_dir=tmp_path, name="mine")
+    assert res.conflicting_url
+    assert not (tmp_path / "SOURCES.md").exists()
+
+
+def test_a_deleted_files_name_still_belongs_to_its_address(fake, tmp_path, capsys):
+    vpf.fetch(URL, tmp_path, name="speaker").path.unlink()
+    fake["info"]["webpage_url"] = "https://example.com/other"
+    with pytest.raises(vpf.FetchError, match="another address"):
+        vpf.fetch("https://example.com/other", tmp_path, name="speaker")
+    assert len(fake["download_calls"]) == 1
+    fake["info"]["webpage_url"] = URL
+    assert vpf.fetch(URL, tmp_path, name="speaker").path.is_file()

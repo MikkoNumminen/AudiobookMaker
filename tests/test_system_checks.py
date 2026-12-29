@@ -100,7 +100,6 @@ class TestDetectGpu:
         wmi_json = json.dumps({
             "Name": "NVIDIA GeForce GTX 1660",
             "DriverVersion": "31.0.15.5000",
-            "AdapterRAM": 6442450944,
         })
         smi_fail = FileNotFoundError("nvidia-smi")
         wmi_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=wmi_json)
@@ -121,7 +120,9 @@ class TestDetectGpu:
 
         assert info.has_nvidia is True
         assert "1660" in info.gpu_name
-        assert info.vram_mb == 6144  # 6 GB
+        # Windows says 4 GB for every card larger than that: not a number to
+        # refuse an install on.
+        assert info.vram_mb == 0
 
 
 # ---------------------------------------------------------------------------

@@ -395,7 +395,8 @@ class TestRomanNumeralExpansion:
         pytest.param("tsaari Nikolai II", "toinen", "II", id="nikolai_ii"),
         pytest.param("luku IV käsittelee", "neljäs", "IV", id="luku_iv"),
         pytest.param("XIX vuosisata", "yhdeksästoista", "XIX", id="xix_vuosisata"),
-        pytest.param("XX luvulla", "kahdeskymmenes", "XX", id="xx_luvulla"),
+        pytest.param(
+            "XX luvulla", "kahdennellakymmenennellä", "XX", id="xx_luvulla"),
         pytest.param("pykälä XII", "kahdestoista", "XII", id="pykala_xii"),
     ])
     def test_regnal_and_chapter_expansion(self, text, expected_substr, roman):
@@ -464,7 +465,7 @@ class TestRomanNumeralExpansion:
 
     def test_roman_at_sentence_start(self) -> None:
         result = normalize_finnish_text("IX vuosisadalla")
-        assert "yhdeksäs" in result
+        assert "yhdeksännellä vuosisadalla" in result
         assert "IX" not in result
 
     def test_multiple_romans_in_one_sentence(self) -> None:

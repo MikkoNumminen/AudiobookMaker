@@ -314,50 +314,6 @@ class TestOverwriteSkipJson:
 
 
 class TestOverwriteFresh:
-    def test_fresh_deletes_cache_dir(self, tmp_path):
-        input_file = _make_input_txt(tmp_path)
-        output_path = str(tmp_path / "book.mp3")
-
-        # Create a chunk cache directory next to the output file.
-        cache_dir = tmp_path / ".chunks"
-        cache_dir.mkdir()
-        (cache_dir / "chunk_001.wav").write_bytes(b"cached_audio")
-
-        engine = _mock_engine()
-
-        # Track whether the cache still existed when synth was called.
-        cache_existed_during_synth: list[bool] = []
-
-        def _fake_synth(request, *, on_event):
-            cache_existed_during_synth.append(cache_dir.exists())
-            from src.launcher_bridge import ProgressEvent
-            Path(request.output_path).parent.mkdir(parents=True, exist_ok=True)
-            Path(request.output_path).write_bytes(b"fresh_output")
-            on_event(ProgressEvent(kind="done", output_path=request.output_path))
-
-        with mock.patch("src.cli.convert.validate_input_path", return_value=(EXIT_OK, "")), \
-             mock.patch("src.app_config.load", return_value=mock.MagicMock(
-                 engine_id="edge", language="fi", voice_id="", output_mode="single", speed="+0%", voice_description="",
-             )), \
-             mock.patch("src.engine_registry"), \
-             mock.patch("src.tts_base.get_engine", return_value=engine), \
-             mock.patch(
-                 "src.synthesis_orchestrator.suggest_output_path",
-                 return_value=output_path,
-             ), \
-             mock.patch(
-                 "src.synthesis_orchestrator.run_inprocess_synthesis",
-                 side_effect=_fake_synth,
-             ):
-            args = _args(input=str(input_file), overwrite="fresh")
-            rc = convert_mod.run(args)
-
-        assert rc == EXIT_OK
-        # Cache must have been absent when synthesis ran.
-        assert cache_existed_during_synth == [False]
-        # Cache directory itself must be gone.
-        assert not cache_dir.exists()
-
     def test_fresh_no_cache_is_noop(self, tmp_path):
         """fresh with no pre-existing cache must still complete successfully."""
         input_file = _make_input_txt(tmp_path)

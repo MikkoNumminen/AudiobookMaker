@@ -214,7 +214,7 @@ _unused_path_needles = (
     'onnxruntime/transformers/', 'onnxruntime/quantization/',
     'onnxruntime/tools/', 'onnxruntime/backend/', 'onnxruntime/datasets/',
 )
-_pil_unused_binaries = ('pil/_avif.', 'pil/_webp.', 'pil/_imagingcms.')
+_pil_unused_binaries = ('pil/_avif.', 'pil/_webp.')
 
 a.datas = [d for d in a.datas if not _drop_path(d, *_unused_path_needles)]
 a.pure = [p for p in a.pure if not _drop_path(p, *_unused_path_needles)]

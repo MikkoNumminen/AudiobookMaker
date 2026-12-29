@@ -1064,7 +1064,7 @@ def test_locate_word_prefers_the_exact_word_over_a_near_carrier_word():
 def test_locate_word_breaks_fuzzy_ties_toward_the_slot():
     spans = [("Kuula,", 0.0, 0.3), ("kuula", 0.3, 0.6)]
     # Neither is exact; the one where the template put the word wins.
-    assert bwb.locate_word(spans, "kuule", slot=1) == 1
+    assert bwb.locate_word(spans, "kuulat", slot=1) == 1
 
 
 def test_carrier_slot_counts_the_words_before_the_slot():
@@ -1090,3 +1090,30 @@ def test_cut_span_never_snaps_into_a_neighbour(monkeypatch):
     (start_at, back, _), (end_at, _, forward) = calls
     assert start_at - back >= 0.495 - 1e-9
     assert end_at + forward <= 0.81 + 1e-9
+
+
+@pytest.mark.parametrize("word, heard", [
+    ("word", "Work."), ("love", "Live"), ("talo", "Tilo"), ("sade", "Sate"),
+])
+def test_a_different_real_word_is_not_a_match(word, heard):
+    assert not bwb.transcript_matches(word, heard)
+
+
+def test_an_earlier_clip_survives_a_roll_that_fails(tmp_path, monkeypatch):
+    pytest.importorskip("soundfile")
+    target = tmp_path / "yksi_basic.wav"
+    target.write_bytes(b"the verified clip")
+    monkeypatch.setattr(bwb, "transcribe", lambda *a: "kaksi")
+    takes = [{"take": 0, "samples": _tone(24000, 0.4), "in_band": True,
+              "duration_s": 0.4}]
+    assert bwb.choose_take(takes, target, "yksi", "fi", 24000, object()) is None
+    assert target.read_bytes() == b"the verified clip"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_the_contact_sheet_does_without_a_clip_that_is_gone(tmp_path, capsys):
+    pytest.importorskip("pydub")
+    sheet = tmp_path / "sheet.mp3"
+    assert bwb.build_contact_sheet(sheet, [("sleepy", tmp_path / "x.wav")]) is False
+    assert "sleepy" in capsys.readouterr().out
+    assert not sheet.exists()

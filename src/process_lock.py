@@ -137,6 +137,9 @@ class _MlSubprocessLock:
         # Record our PID in the file purely for the diagnostic message.
         try:
             os.ftruncate(fd, 0)
+            # Taking the lock left the file position at _WIN_LOCK_OFFSET. A
+            # PID written there is one nobody finds, in a file of 1 GiB.
+            os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, str(os.getpid()).encode("ascii"))
         except OSError:
             pass
@@ -180,3 +183,110 @@ class _MlSubprocessLock:
 def single_ml_subprocess_lock(name: str = DEFAULT_LOCK_NAME) -> _MlSubprocessLock:
     """A context-manager lock enforcing one heavy ML subprocess at a time."""
     return _MlSubprocessLock(name)
+
+
+# ---------------------------------------------------------------------------
+# "This process is doing something an update must not interrupt"
+# ---------------------------------------------------------------------------
+#
+# Installing an update closes every AudiobookMaker process, the command-line
+# tool included. A named mutex exists while any process has it open and goes
+# away with the last one, also after a crash, so its existence is the answer
+# and nobody ever has to own it or clean it up.
+
+_BUSY_MUTEX = "AudiobookMaker_Busy"
+
+
+class BusyMark:
+    """Context manager held for the length of a conversion or engine install.
+
+    It also keeps Windows from going to sleep by itself, which would stop an
+    overnight conversion after the first idle half hour. The screen may still
+    turn off, and the user can still put the computer to sleep.
+    """
+
+    def __init__(self) -> None:
+        self._handle: Optional[int] = None
+        self._awake: Optional[int] = None
+
+    def hold(self) -> None:
+        if self._handle is None and os.name == "nt":
+            self._handle = _kernel32().CreateMutexW(None, False, _BUSY_MUTEX)
+            self._awake = _request_awake()
+
+    def release(self) -> None:
+        if self._awake:
+            _kernel32().CloseHandle(self._awake)  # also ends the request
+        self._awake = None
+        if self._handle:
+            _kernel32().CloseHandle(self._handle)
+        self._handle = None
+
+    def __enter__(self) -> "BusyMark":
+        self.hold()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
+def any_process_busy() -> bool:
+    """True while some AudiobookMaker process, this one included, holds a mark."""
+    return _mutex_exists(_BUSY_MUTEX)
+
+
+def installer_is_running() -> bool:
+    """True while our installer runs (SetupMutex in installer/setup.iss)."""
+    return _mutex_exists("AudiobookMaker_Setup")
+
+
+def _mutex_exists(name: str) -> bool:
+    if os.name != "nt":
+        return False
+    SYNCHRONIZE = 0x00100000
+    handle = _kernel32().OpenMutexW(SYNCHRONIZE, False, name)
+    if not handle:
+        return False
+    _kernel32().CloseHandle(handle)
+    return True
+
+
+def _request_awake() -> Optional[int]:
+    """Ask Windows to stay awake until the returned handle is closed."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _ReasonContext(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("Flags", wintypes.DWORD),
+                    ("SimpleReasonString", wintypes.LPWSTR),
+                    # The union's other member is larger than the string.
+                    ("_reserved", ctypes.c_void_p * 3)]
+
+    POWER_REQUEST_CONTEXT_SIMPLE_STRING = 1
+    POWER_REQUEST_SYSTEM_REQUIRED = 1
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    dll = _kernel32()
+    reason = _ReasonContext(
+        0, POWER_REQUEST_CONTEXT_SIMPLE_STRING, "AudiobookMaker is working")
+    handle = dll.PowerCreateRequest(ctypes.byref(reason))
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        return None
+    dll.PowerSetRequest(handle, POWER_REQUEST_SYSTEM_REQUIRED)
+    return handle
+
+
+def _kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    dll = ctypes.WinDLL("kernel32")
+    dll.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    dll.CreateMutexW.restype = wintypes.HANDLE
+    dll.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    dll.OpenMutexW.restype = wintypes.HANDLE
+    dll.CloseHandle.argtypes = [wintypes.HANDLE]
+    dll.PowerCreateRequest.argtypes = [ctypes.c_void_p]
+    dll.PowerCreateRequest.restype = wintypes.HANDLE
+    dll.PowerSetRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    dll.PowerSetRequest.restype = wintypes.BOOL
+    return dll
