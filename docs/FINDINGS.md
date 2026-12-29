@@ -60,6 +60,16 @@ Status values: `open`, `fixed`, `dropped`.
 | F-027 | open | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
 | F-028 | open | voice packs | Adapters trained with the old loss should be trained again |
 | F-029 | open | OCR | After Cancel, another scanned book waits for the abandoned reading |
+| F-030 | open | command line | ffmpeg reads the standard input of a shell loop as key presses |
+| F-031 | open | command line | Smaller command line faults: late checks, silent defaults, exit codes |
+| F-032 | open | GUI | Smaller window faults around updates, Continue and the engine page |
+| F-033 | open | engines | Engine states that the app does not notice, and `[[...]]` in Piper |
+| F-034 | open | runner | Trimming silence can cut soft sounds |
+| F-035 | open | text recognition | Scans that are refused or skipped without the real reason |
+| F-036 | open | parsers | Page layouts that are still read in the wrong order or not split |
+| F-037 | open | normalizer (en) | English forms that are still read wrong |
+| F-038 | open | normalizer (fi) | Finnish forms that are still read wrong |
+| F-039 | open | developer tools | Voice pack and narration tools: weak checks |
 
 ## Entries
 
@@ -492,3 +502,228 @@ Status values: `open`, `fixed`, `dropped`.
 - **Fix idea:** run text recognition in a process of its own that Cancel can
   end. The installed app has no Python to start for that, so it would need a
   hidden start option of its own program.
+
+### F-030: ffmpeg reads the standard input of a shell loop as key presses
+
+- **Status:** open, small fix, worth doing first.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - `combine_audio_files` starts ffmpeg without a `stdin`, so in `ls *.txt |
+    while read f; do audiobookmaker-cli convert ...` ffmpeg reads the rest of
+    the list. A `q` in a file name ends the MP3 early with exit code 0, and
+    the next names are damaged. A `for` loop is not affected.
+  - The start of the runner in `src/launcher_bridge.py`, the final join in the
+    runner and the pydub decode in `src/tts_audio.py` have the same gap.
+- **Fix idea:** `stdin=subprocess.DEVNULL` in the three calls and
+  `parameters=["-nostdin"]` for the decode. Tested in a private copy.
+
+### F-031: Smaller command line faults
+
+- **Status:** open, low to medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - `convert` finds out that a folder cannot be written to, or that ffmpeg is
+    missing, only after all the speech is made. `--dry-run` says that such
+    runs are fine.
+  - An English voice named with `--voice` and no `--language` reads the text
+    with the rules of the app's language.
+  - An unreadable `config.json` is replaced by defaults without a word, except
+    in `config set`.
+  - `config set speed` accepts `+10%`, which no part of the app can hold, and
+    refuses `-10%`, because it looks like an option.
+  - `engines check piper` succeeds before the voice is downloaded, so the
+    documented `check || install` never installs it. `engines install` without
+    a network ends with 2 instead of 4.
+  - `packs export --out name.v2` writes a file without `.zip`, which `packs
+    import` refuses.
+  - `docs/CLI.md` shows doubled percent signs in the help of `--speed`, and
+    the cheat sheet offers three options for `preview` that it does not have.
+- **Fix idea:** each is a few lines. The folder check belongs after the
+  `--overwrite skip` test, and the language of a voice should be taken only
+  for Finnish and English.
+
+### F-032: Smaller window faults
+
+- **Status:** open, low to medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - Text typed in the Text tab is lost when an update closes the window.
+    Nothing asks or warns.
+  - Opening "What's new" pushes the tabs and Convert out of a low window, and
+    long notes cannot be scrolled.
+  - After an automatic retry is refused, the status strip still shows a finish
+    time.
+  - A continued run that fails before its first new part forgets how much was
+    done.
+  - After the PC has slept during a run, the time left is wrong for the rest
+    of it.
+  - When an engine install ends while the main page is shown, the page still
+    says that the engine is missing or being installed.
+  - The install progress bar is full after the first step when Python has to
+    be installed too.
+  - One log line is Finnish in the English window when the visible installer
+    starts.
+- **Fix idea:** keep the text of the Text tab in a file next to `config.json`
+  before the update starts. Writing it must never stop the update, and the
+  file has to go when the update fails.
+
+### F-033: Engine states that the app does not notice, and `[[...]]` in Piper
+
+- **Status:** open, medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - Cancel in the first seconds of Repair marks a working engine as
+    unfinished, although nothing was changed yet.
+  - When the base Python of the engine is uninstalled, the engine is still
+    shown as ready and every run ends with code 103.
+  - An engine folder that is a junction to another drive stops the engine page
+    from opening.
+  - Closing the app during a run leaves the temporary text files of that run
+    on the disk.
+  - Piper takes text in double square brackets for phonemes, so the words come
+    out garbled.
+- **Fix idea:** write the marker right before the first step that changes
+  packages, look for the `home` of `pyvenv.cfg`, and reduce repeated brackets
+  to one before Piper gets the text.
+
+### F-034: Trimming silence can cut soft sounds
+
+- **Status:** open, medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - `_cap_internal_silences` drops up to about 120 ms before the end of a long
+    pause, which can be the first soft consonant of the next word.
+  - All three silence caps compare with a fixed -40 dBFS before the level is
+    evened out. A voice that speaks at about -33 dBFS loses the edges of its
+    words. This one was measured on made-up audio only.
+  - Parts that an earlier run accepted after all its tries are made again when
+    one word of a Word, EPUB or scanned document changes, because the list of
+    accepted parts is not carried over.
+- **Fix idea:** keep half of the pause at each end, use `max(-60, min(-40,
+  level - 20))` as the limit, and read the list of the earlier folder too.
+  Listen to the result before a release.
+
+### F-035: Scans that are refused or skipped without the real reason
+
+- **Status:** open, medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - A scan with a digital signature is refused as a file without text.
+  - Recognition fails when the temporary folder has letters that the code page
+    of the PC lacks and no short name.
+  - A long scanned book needs several GB of temporary space. Nothing checks
+    it, and a full drive is reported as a file without text.
+  - A scanned page with three or more lines of stamped text counts as a text
+    page and is not recognised. Nothing says so.
+- **Fix idea:** `invalidate_digital_signatures` is safe, because only a
+  private copy is changed. Reading the pages in small groups would solve the
+  space. The folder names need Tesseract to start in its own folder.
+
+### F-036: Page layouts that are still read in the wrong order or not split
+
+- **Status:** open, low to medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - PDF chapters: a heading that is only a number, a number word or a Roman
+    numeral, and "Chapter 2." with a title of more than four words, start no
+    chapter. Every line in capitals does.
+  - PDF order: a title drawn after the text of its page, a figure at the top
+    of a page and footnotes marked `(1)`, `[1]` or `¹` are read in the middle
+    of a sentence.
+  - PDF text: accents stored as signs of their own (old TeX fonts) split the
+    words, text drawn twice is read twice, a first letter behind a quotation
+    mark is split off, and list items without a full stop run together.
+  - PDF page edges: headers that change every few pages are partly read, and
+    the numbers of a table at the edge of a page are dropped.
+  - Word: a drop cap splits the first word, footnotes are left out, and a
+    first line in the Title style turns off the search for typed chapter
+    headings.
+  - EPUB: several chapters in one file make one MP3, a first letter that is a
+    picture is lost, the contents page of an EPUB 2 book is read aloud, and
+    titles with soft hyphens or percent-encoded file names are not clean.
+  - Text files: a heading right above its paragraph gets no pause, and a line
+    that ends in the hyphen of a compound joins the two halves.
+- **Fix idea:** no common cause. Test every rule on real books in both
+  directions, because most of these rules can also remove or split text that
+  is right today.
+
+### F-037: English forms that are still read wrong
+
+- **Status:** open, low to medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - Capitals: words outside the list (`COULD`, `WHO`) and Roman numerals after
+    a name (`Mark VI`, `chapters II and IV`) are spelled.
+  - Numbers: `the over-65s` and `747s` become seconds, `In March 20% of the
+    staff` an ordinal, `At 5.30 the train` a decimal, and years as headings or
+    behind a name quantities.
+  - Money: a scale shared by two amounts is said once, and `AU$500`, `$1.5 bn`
+    and `$50/night` are half read.
+  - Dashes and signs: `555-0142` and `Figure 3-2` are read as ranges, a list
+    item `-2 eggs` as minus, and `4" x 6"`, `x^2` and `5*` lose a word.
+  - Rare forms: `the 2d of May`, a unit such as `5 h` at the end of a
+    sentence, and the full stop after `U.S.` when an uncommon word follows.
+- **Fix idea:** add a rule only together with the sentences it must leave
+  alone (`tests/test_english_traps.py`). Narrower rules have gone wrong here
+  more often than missing ones.
+
+### F-038: Finnish forms that are still read wrong
+
+- **Status:** open, low to medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - Case: a number agrees only with listed nouns (`5 talon`), a decimal never
+    does (`2,5 prosentin`), and in `5 ja 7 vuoden` only the last number does.
+  - Ordinals: `5. Suomen mestari`, `5. TOUKOKUUTA` and `I ja II maailmansota`
+    keep a plain number or the letter.
+  - Times and dates: `10:30` without `klo` is a ratio, and `2024-05-12` a
+    number and a range.
+  - Abbreviations: `mrd` without a full stop, `vko`, `pv` and `krt` stay as
+    letters, `5 milj. euroon` keeps the partitive, and `Tri` at the start of a
+    sentence is not read out.
+  - Joins: `tammi-` at a line end before `ja` is glued to it, a number split
+    over two lines is two numbers, `1:50 000` loses its colon, and endings
+    after a decimal or a scale stay loose (`3,5:llä`).
+- **Fix idea:** the noun lists in `data/` cover most of the first point.
+  `tests/test_finnish_traps.py` has the sentences that must stay as they are.
+
+### F-039: Voice pack and narration tools: weak checks
+
+- **Status:** open, low to medium.
+- **Found:** 2026-12-29, in the third review of the whole code base. All of it
+  is older than branch `fix/open-findings`, and every point was confirmed by
+  a second check unless it says otherwise.
+- **What:**
+  - `load_pack` lets an impossible date in `meta.yaml` through as an error of
+    another kind, and then no pack at all is listed. Fix it together with the
+    import, which could otherwise replace such a pack.
+  - `build_word_bank.py` accepts a missing last letter for every word, so a
+    different word can pass as verified.
+  - `verify_words.py` calls a part clean when its last words are missing, and
+    stops on a text file in the ANSI code page. `verify_narration.py
+    --transcribe` stops when its output is piped.
+  - The narration batch and the word bank end when one of their finished files
+    is open in a player.
+  - Some developer scripts load large models without the lock for heavy runs,
+    and the narration skill describes a label and a cache rule that no longer
+    exist.
+- **Fix idea:** small separate changes. In the word bank only `yksi`, `kaksi`,
+  `viisi` and `kuusi` need the short form.
