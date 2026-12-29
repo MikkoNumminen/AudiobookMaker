@@ -217,7 +217,10 @@ def _fi_abbrev_re() -> re.Pattern[str]:
 _FI_BEFORE_NUMBER = frozenset({"n.", "v."})
 # "jaa" is also a word: the era needs a year or a century before it.
 _FI_ERAS = frozenset({"eaa.", "jaa."})
-_FI_ERA_BEFORE_RE = re.compile(r"(?:\d|\blu[kv]u\w*|\bvuosisa\w+)\s*$")
+_FI_ERA_BEFORE_RE = re.compile(
+    r"(?:\d|\blu[kv]u\w*|\bvuosisa\w+|\bvuosituha\w+|kau(?:della|den|tta)"
+    r"|\bvuotta)(?:\s+(?:lopu\w*|alu\w*|alku\w*|loppu\w*|puoliväli\w*"
+    r"|puolel\w*|aikana|välillä|tienoi\w*|vaihtee\w*))?\s*$")
 # These often end a sentence, whose full stop has to stay.
 _FI_SENTENCE_ENDERS = frozenset({
     "yms.", "tms.", "jne.", "ym.", "ekr.", "jkr.", "eaa.", "jaa.", "kpl.",
@@ -269,7 +272,9 @@ def _expand_abbreviations(text: str) -> str:
         if key in _FI_BEFORE_NUMBER and not re.match(r"\s*\d", after) and not (
                 m.group(1) == "n." and re.match(r"\s+[a-zäö]", after)):
             return m.group(1)  # but "n. tunnin" is "noin tunnin"
-        if key in _FI_ERAS and not _FI_ERA_BEFORE_RE.search(before):
+        # "eaa." is no other word, but "EAA." may be a name.
+        if key in _FI_ERAS and m.group(1) != "eaa." and not (
+                _FI_ERA_BEFORE_RE.search(text[max(0, m.start() - 48):m.start()])):
             return m.group(1)
         ends = bool(_FI_SENTENCE_END_RE.match(after))
         if m.group(1) == "MM." and ends:
@@ -348,7 +353,9 @@ def _expand_abbreviations(text: str) -> str:
 #
 # Finnish writes the time with a full stop ("klo 14.30"); the prefix keeps
 # decimals out.
-_FI_ONE_TIME = r"\d{1,2}(?::\d{2}(?::\d{2})?|\.\d{2})(?![\d:]|\.\d)"
+# A colon may follow ("klo 9.30: Aamiainen"), but not more of the number.
+_FI_TIME_END = r"(?!\d|[:.]\d)"
+_FI_ONE_TIME = r"\d{1,2}(?::\d{2}(?::\d{2})?|\.\d{2})" + _FI_TIME_END
 
 # A clock time, its prefix, and any further times joined to it.
 #
@@ -375,7 +382,7 @@ _FI_TIME_RE = re.compile(
     r"\s+(?P<times>(?:\d{1,2}\s*[-–]\s*)?"
     rf"{_FI_ONE_TIME}(?:\s*(?:[-–]|ja|tai|,(?!\s*\d{{1,2}}\.(?:0?[1-9]|1[0-2])\.))"
     rf"\s*{_FI_ONE_TIME})*"
-    r"(?:\s*[-–]\s*\d{1,2}(?![\d:]|\.\d))?)",
+    rf"(?:\s*[-–]\s*\d{{1,2}}{_FI_TIME_END})?)",
     re.IGNORECASE,
 )
 # "Avoinna 9.00–17.00", "ma–pe 8.15–16.45": two times need no prefix when
@@ -383,7 +390,7 @@ _FI_TIME_RE = re.compile(
 # sections have something else around them.
 _FI_TIME_PAIR_RE = re.compile(
     r"(?<![\w.,:–-])(\d{1,2})\.([0-5][05])\s*[-–]\s*(\d{1,2})\.([0-5][05])"
-    r"(?![\d:]|[.,]\d|\s*(?:[€$£%°]|euro|mark|dollari|prosent|\w*metri|\w*gramm"
+    r"(?!\d|[:.,]\d|\s*(?:[€$£%°]|euro|mark|dollari|prosent|\w*metri|\w*gramm"
     r"|\w*litra|aste|celsius|tonni|kilo))")
 # "Aika oli 1.45,3": minutes, seconds and tenths.
 _FI_RACE_TIME_RE = re.compile(
@@ -391,7 +398,7 @@ _FI_RACE_TIME_RE = re.compile(
 # "Kello 20.30:n uutiset": the ending has nothing left to hang on.
 _FI_TIME_ENDING_RE = re.compile(
     r"(\b(?:klo|\w*kello)\s+\d{1,2}[.:]\d{2}):[a-zäö]{1,4}\b", re.IGNORECASE)
-_FI_KLO_RE = re.compile(r"\bklo\b(?=\s*\d{1,2}(?![\d:]))", re.IGNORECASE)
+_FI_KLO_RE = re.compile(r"\bklo\b(?=\s*\d{1,2}(?!\d|:\d))", re.IGNORECASE)
 # A duration or a finishing time needs no prefix: "2:05:30".
 _FI_DURATION_RE = re.compile(r"(?<![\d:.,])\d{1,2}:[0-5]\d:[0-5]\d(?![\d:])")
 # "Joh. 3:16" is chapter and verse, not a ratio.
@@ -751,7 +758,7 @@ def _inflect_acronyms(text: str) -> str:
             return _join_word(value, ending)  # said as a word, e.g. "Nato"
         if value is None and not _FI_ACRONYM_FALLBACK_RE.fullmatch(token):
             return m.group(0)
-        if value is None and (token in _FI_NONACRONYM_WORDS
+        if value is None and token != "HE" and (token in _FI_NONACRONYM_WORDS
                               or _FI_WORD_SHAPE_RE.fullmatch(token)):
             return _join_word(token.capitalize(), ending)  # "YLE:n" is "Ylen"
         last = token[-1]
@@ -801,6 +808,8 @@ def _expand_acronym_fallback(text: str) -> str:
         if tok in _FI_SPELLED_BEFORE_HYPHEN and re.match(
                 r"-\w", text[m.end():m.end() + 2]):
             return _fi_spell_letters(tok)
+        if tok == "HE" and re.match(r"\s+\d", text[m.end():m.end() + 3]):
+            return _fi_spell_letters(tok)  # a government bill, "HE 123/2010"
         if tok in _FI_NONACRONYM_WORDS or _FI_WORD_SHAPE_RE.fullmatch(tok):
             return tok
         if _fi_in_heading_run(heading_spans, m.start(), m.end()):
@@ -849,9 +858,18 @@ _FI_RANGE_RE = re.compile(r"(\d{1,6})\s*[-–]\s*(\d{1,6})\b")
 # Pass E: "s. 42" / "ss. 42-45" page abbreviation. Expand ONLY the
 # abbreviation; leave the digits for Pass G so governor-aware case
 # detection can inflect the number via `sivu`/`sivut` context.
-_FI_PAGE_RE = re.compile(r"\bs(s?)\.\s+(?=\d)")
+_FI_PAGE_RE = re.compile(r"\bs(s?)\.[ \t\u00a0]*(?:[ \t\u00a0]|\n[ \t]*)(?=\d)")
 
 _FI_ENDLESS_DIGITS_RE = re.compile(r"\d{40,}")
+
+# "Paikkoja on 5. Esim. kuljettaja": the abbreviation, the date, the fraction
+# or the sign becomes a word in small letters, and then the number before it
+# would look like an ordinal. A mark keeps them apart until the ordinals are
+# read.
+_SENTENCE_MARK = "\u2063"
+_FI_NEXT_SENTENCE_RE = re.compile(
+    r"(?<=\d)\.(?=[ \t]+(?:[A-ZÅÄÖ][a-zäö]{0,4}\.\s|\d{1,2}\.\d{1,2}\."
+    r"|\d{1,2}/\d|[½¼¾⅓⅔+±≈~#<>−]))")
 
 # Pass F: decimals (comma or dot separator).
 _FI_DECIMAL_RE = re.compile(r"(\d+)[.,](\d+)")
@@ -894,6 +912,8 @@ def _fi_governors() -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
 #
 # Written before a colon, the ending gives the case: "Kustaa III:n".
 _FI_ROMAN_RE = re.compile(r"(?<![\w-])([IVXLCDM]+)\b(?::([a-zäö]{1,7})\b)?")
+# "Luvut I-III", "XVII-XVIII vuosisadan"
+_FI_ROMAN_PAIR_RE = re.compile(r"(?<![\w-])([IVX]+)-([IVX]+)(?![\w:-])")
 # Without a ruler or a chapter next to them, "CD", "MM", "DI", "LVI" and "XL"
 # are abbreviations. Numerals of I, V and X, and long ones, are numbers.
 _FI_PLAIN_ROMAN_RE = re.compile(r"[IVX]{2,}|[IVXLCDM]{4,}|MCM|MM[IVX]")
@@ -993,6 +1013,19 @@ def _expand_roman_numerals(text: str) -> str:
         return text
 
     ctx = _fi_roman_contexts()
+
+    def _pair(m: re.Match[str]) -> str:
+        first, last = (_roman_to_int(r) for r in m.group(1, 2))
+        if not first or not last or first >= last:
+            return m.group(0)
+        after = re.match(r"[ \t]+([^\W\d_]+)", text[m.end():m.end() + 40])
+        noun = after.group(1).lower() if after else ""
+        if noun and _fi_ordinal_after_re().fullmatch(noun):
+            case = ordinal_case(noun)
+            return f"{ordinal(first, case)}–{ordinal(last, case)}"
+        return f"{first}–{last}"  # the ranges go on from there
+
+    text = _FI_ROMAN_PAIR_RE.sub(_pair, text)
 
     def _sub(m: re.Match[str]) -> str:
         token, ending = m.groups()
@@ -1178,7 +1211,9 @@ def _expand_colon_suffixed_numerals(text: str, w) -> str:
 #
 # Runs before the units and decimals, which turn the digits into words; a dash
 # after a number and a space ("2,5 -3,5") is left for the ranges.
-_FI_ASCII_MINUS_RE = re.compile(r"(?<![\w.\-–])(?<!\d )[-–](?=\d)")
+# After a sign or a bracket it is one too: "5 €–10 €", "kohdat 1)–3)".
+_FI_ASCII_MINUS_RE = re.compile(
+    r"(?<![\w.\-–€$£%‰°§)\]])(?<!\d )[-–](?=\d)")
 # "–12 vuotta." is a line of dialogue and "-2 leipää" an item of a list. Only
 # a temperature or a percentage starts a line with a minus.
 _FI_MINUS_AT_START_RE = re.compile(
@@ -1307,7 +1342,7 @@ _FI_COLON_CLITIC_RE = re.compile(r"(?<=[A-Za-zÄÖÅäöå]):(?=[a-zäöå])")
 # Older books separate the groups with a full stop ("10.000 markkaa"). A
 # leading zero means a code or a telephone number.
 _FI_THOUSANDS_RE = re.compile(
-    r"(?<![\w.,])([1-9]\d{0,2}(?:[ \u00a0\u202f]\d{3})+)\b(?!\d)")
+    r"(?<![\w,])(?<!\d\.)([1-9]\d{0,2}(?:[ \u00a0\u202f]\d{3})+)\b(?!\d)")
 _FI_DOTTED_THOUSANDS_RE = re.compile(
     r"(?<![\w.,])([1-9]\d{0,2}(?:\.\d{3})+)\b(?!\.?\d)")
 
@@ -1335,17 +1370,29 @@ def _fi_split_number_compounds(text: str) -> str:
     return _FI_MORPHEME_BOUNDARY_RE.sub(r"\1 ", text)
 
 
+# The zero only fills up the column.
+_FI_PADDED_AFTER = frozenset({
+    "luku", "osa", "kohta", "kuva", "kuvio", "sivu", "kappale", "taulukko",
+    "liite", "jakso", "nide",
+})
+
 # Marks that the passes before G leave for the case detection, always between
 # spaces. They come from the private use area and are gone after G.
 _RANGE, _SCORE, _DECADE = "\ue000", "\ue001", "\ue002"
 _FI_MARKS_RE = re.compile(f" ?[{_RANGE}{_SCORE}{_DECADE}] ?")
 
 
+_FI_YEARS_BEFORE_RE = re.compile(
+    r"\bvuo(?:sina|sista|sien|sia|det)\s+$", re.IGNORECASE)
+
+
 def _mark_range(m: re.Match[str]) -> str:
     """``42-45`` -> two numbers with a mark: a range, or a score if it falls."""
     first, last = m.groups()
     falls = int(last) <= int(first) and not (
-        len(first) == 4 and len(last) == 2)  # "1939–45"
+        len(first) == 4 and len(last) == 2  # "1939–45"
+        # "vuosina 384–322 eaa."
+        or _FI_YEARS_BEFORE_RE.search(m.string[max(0, m.start() - 12):m.start()]))
     return f"{first} {_SCORE if falls else _RANGE} {last}"
 
 
@@ -1377,7 +1424,7 @@ def _fi_detect_case(
     is_year = 1000 <= n <= 2100
     if n < 100 and idx > 1 and tokens[idx - 1][1] in (_RANGE, _SCORE):
         year = tokens[idx - 2][1]  # "1939–45"
-        is_year = len(year) == 4 and 1000 <= int(year) <= 2100
+        is_year = year.isdecimal() and len(year) == 4 and 1000 <= int(year) <= 2100
     before, after, year_governors = _fi_governors()
 
     def _governed(lemma: str) -> str:
@@ -1610,6 +1657,7 @@ def normalize_finnish_text(
     # Fractions and Pass M (units). Before the symbol pass, which would read
     # "m²" and "½" on their own, and before the abbreviations, so that
     # "5 mm." is a length and not "muun muassa".
+    text = _FI_NEXT_SENTENCE_RE.sub("." + _SENTENCE_MARK, text)
     text = expand_fractions(text)
     text = expand_units(text)
 
@@ -1657,7 +1705,7 @@ def normalize_finnish_text(
     text = _expand_dates_and_times(text)
 
     # Ordinals ("5. kerroksessa"), after T has taken the full dates.
-    text = expand_ordinals(text)
+    text = expand_ordinals(text).replace(_SENTENCE_MARK, "")
 
     # Pass W — version numbers. Immediately after T so real dates have
     # already been claimed, and well before F so the decimal pass never
@@ -1758,7 +1806,10 @@ def normalize_finnish_text(
         n = int(value)
         case = _fi_detect_case(tokens, i, n, year_shortening)
         parts.append(text[cursor:start])
-        if len(value) > 1 and value[0] == "0":
+        if (len(value) > 1 and value[0] == "0" and n and i
+                and tokens[i - 1][1].lower() in _FI_PADDED_AFTER):
+            parts.append(_w(n, case))  # "Luku 01"
+        elif len(value) > 1 and value[0] == "0":
             parts.append(digits(value))  # a code: "00100", "0042"
         else:
             parts.append(_w(n, case))

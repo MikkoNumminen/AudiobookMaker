@@ -222,7 +222,8 @@ _SECTION_RE = re.compile(
 )
 # "5–7 §": both numbers belong to the sign.
 _SECTION_RANGE_RE = re.compile(
-    rf"\b(?P<first>\d+)\s*(?P<sep>[-–]|ja)\s*(?P<last>\d+)\s*§{_CLITIC}"
+    # Not the tail of a date or a time: "klo 17:45 ja 5 §".
+    rf"(?<![\w.:,])(?P<first>\d{{1,3}})\s*(?P<sep>[-–]|ja)\s*(?P<last>\d+)\s*§{_CLITIC}"
 )
 _LAW_WORD_RE = re.compile(
     r"(?:laki|lain|kaari|kaaren|sopimus|sopimuksen|asetus|asetuksen)$",
