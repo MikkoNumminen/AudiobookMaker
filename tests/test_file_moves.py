@@ -101,3 +101,36 @@ def test_the_command_line_counts_the_parts_of_an_earlier_try(tmp_path):
     parts.mkdir(parents=True)
     (parts / "chunk_1.wav").write_bytes(b"x" * (5 * CHATTERBOX_PART_BYTES_PER_CHAR))
     assert _share_made(str(output), str(book), text) == 0.5
+
+
+@pytest.mark.parametrize("refusals", [3, 99])
+def test_a_scanner_that_holds_the_new_file_does_not_end_the_run(
+        tmp_path, monkeypatch, refusals):
+    part, target = tmp_path / "a.part", tmp_path / "book.mp3"
+    part.write_bytes(b"hours of audio")
+    real, tries = os.replace, []
+
+    def held(src, dst):
+        tries.append(src)
+        if len(tries) <= refusals:
+            raise PermissionError("in use")
+        real(src, dst)
+
+    monkeypatch.setattr(file_moves.os, "replace", held)
+    file_moves.move_into_place(part, target)
+    assert target.read_bytes() == b"hours of audio"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_audio_that_cannot_get_its_name_is_not_deleted(tmp_path, monkeypatch):
+    part = tmp_path / "a.part"
+    part.write_bytes(b"hours of audio")
+
+    def refuse(*_a):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(file_moves.os, "replace", refuse)
+    monkeypatch.setattr(file_moves.shutil, "copyfile", refuse)
+    with pytest.raises(file_moves.KeptPartError, match="a.part"):
+        file_moves.move_into_place(part, tmp_path / "book.mp3")
+    assert part.read_bytes() == b"hours of audio"

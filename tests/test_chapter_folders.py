@@ -94,7 +94,7 @@ def test_the_next_try_goes_on_after_the_last_finished_chapter(engine, tmp_path):
     assert engine.made == ["one", "two", "three"]
     folder = tmp_path / "book_chapters"
     assert done.output_path == str(folder)
-    assert sorted(p.name for p in folder.iterdir()) == [
+    assert sorted(p.name for p in folder.glob("*.mp3")) == [
         "01_Title 0.mp3", "02_Title 1.mp3", "03_Title 2.mp3"]
     assert [p.name for p in tmp_path.iterdir()] == ["book_chapters"]
 
@@ -210,5 +210,33 @@ def test_chapters_of_another_run_are_replaced_not_mixed(engine, tmp_path):
     _run(tmp_path, titles=["", "One", "Two"], **run)  # breaks off as well
     engine.fail_at = None
     assert _run(tmp_path, titles=["", "One", "Two"], **run).kind == "done"
-    assert sorted(p.name for p in folder.iterdir()) == [
+    assert sorted(p.name for p in folder.glob("*.mp3")) == [
         "01_Beginning.mp3", "01_my own notes.mp3", "02_One.mp3", "03_Two.mp3"]
+
+
+@pytest.mark.parametrize("title", ["ALKU", "BEGINNING", "Alku"])
+def test_a_chapter_called_beginning_stays(engine, tmp_path, title):
+    folder = Path(_run(tmp_path, titles=[title, "One", "Two"]).output_path)
+    assert (folder / f"01_{title}.mp3").read_bytes() == b"one"
+
+
+def test_a_heading_in_other_capitals_replaces_the_file(engine, tmp_path):
+    run = dict(pick_folder=False, output_path=str(tmp_path / "out"))
+    engine.fail_at = "three"
+    _run(tmp_path, titles=["START", "One", "Two"], **run)
+    engine.fail_at = None
+    _run(tmp_path, titles=["Start", "One", "Two"], rate="+25%", **run)
+    assert len(list((tmp_path / "out").glob("*.mp3"))) == 3
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_another_book_in_the_same_folder_is_left_alone(engine, tmp_path, finished):
+    folder = tmp_path / "out"
+    run = dict(pick_folder=False, output_path=str(folder))
+    engine.fail_at = None if finished else "three"
+    _run(tmp_path, titles=["", "One", "Two"], **run)
+    before = {p.name for p in folder.glob("*.mp3")}
+    engine.fail_at = None
+    _run(tmp_path, titles=["Other", "Book", "Here"], pdf_path="other.pdf", **run)
+    assert before <= {p.name for p in folder.glob("*.mp3")}
+

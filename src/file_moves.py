@@ -51,22 +51,43 @@ def move_into_place(part: str | Path, target: str | Path) -> None:
     """Rename the finished *part* to *target*, replacing what is there.
 
     Raises FileInUseError when a player has the old file open. The new one is
-    then kept next to it under a free name.
+    then kept next to it under a free name. A virus scanner or a sync client
+    can also hold the new file, for a moment or longer. Such a program lets
+    others read it, so in the end it is copied. Raises KeptPartError when that
+    fails too; do not delete *part* then.
     """
-    for attempt in range(5):
+    for attempt in range(8):
         try:
             os.replace(long_path(part), long_path(target))
             return
         except PermissionError:
-            if not os.path.exists(long_path(target)):
-                raise  # the folder is the problem, not the old file
             time.sleep(0.1 * (attempt + 1))
     target, number = Path(target), 2
-    while os.path.exists(long_path(
-            free := target.with_name(f"{target.stem}_{number}{target.suffix}"))):
+    free = target
+    while os.path.exists(long_path(free)):
+        free = target.with_name(f"{target.stem}_{number}{target.suffix}")
         number += 1
-    os.replace(long_path(part), long_path(free))
-    raise FileInUseError(target, free)
+    try:
+        os.replace(long_path(part), long_path(free))
+    except PermissionError:
+        try:
+            shutil.copyfile(long_path(part), long_path(free))
+        except OSError as exc:
+            discard(free)
+            raise KeptPartError(Path(part), target) from exc
+        discard(part)
+    if free != target:
+        raise FileInUseError(target, free)
+
+
+class KeptPartError(OSError):
+    """The finished file could not get its name. It is whole, at *part*."""
+
+    def __init__(self, part: Path, target: Path) -> None:
+        super().__init__(
+            f"The finished audio could not be saved as {target}, because "
+            f"another program holds it open. It is here: {part}")
+        self.part = part
 
 
 def copy_into_place(source: str | Path, target: str | Path) -> None:

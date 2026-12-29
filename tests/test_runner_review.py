@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import sys
 import types
 
 import pytest
@@ -247,3 +248,36 @@ def test_the_voice_recording_is_read_from_a_copy(tmp_path):
     assert copy.parent == out and copy.read_bytes() == b"one"
     assert gca._own_copy(None, out) is None
     assert gca._own_copy(str(clip), tmp_path / "missing") == str(clip)
+
+
+def test_the_file_really_written_is_the_one_used(tmp_path, monkeypatch):
+    """A player has the old chapter open: the new one gets another name."""
+    run = make_runner(tmp_path, monkeypatch)
+
+    def assemble(chunks_dir, keys, chunks, chapter_mp3, *a, **k):
+        made = chapter_mp3.with_name(f"{chapter_mp3.stem}_2.mp3")
+        made.write_bytes(b"new")
+        return [(made, 1000)]
+
+    monkeypatch.setattr(gca, "_assemble_chapter_parts", assemble)
+    assert run(_Engine()) == 0
+    record = json.loads((run.out / "book" / ".progress.json").read_text("utf-8"))
+    assert record["completed_chapters"][0]["mp3"] == "01_Text_2.mp3"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="names on a Windows drive")
+def test_a_title_in_other_capitals_does_not_delete_the_new_file(run):
+    assert run(_Engine()) == 0
+    record = run.out / "book" / ".progress.json"
+    record.write_text(record.read_text("utf-8").replace("01_Text", "01_TEXT"), "utf-8")
+    assert run(_Engine()) == 0
+    assert (run.out / "book" / "01_Text.mp3").is_file()
+
+
+def test_parts_are_found_in_every_folder_used_lately(tmp_path, monkeypatch):
+    for name in ("a", "b"):
+        (tmp_path / name / "book" / ".chunks").mkdir(parents=True)
+    monkeypatch.setenv(gca.EARLIER_OUTPUT_ENV, "|".join(
+        [str(tmp_path / "a"), "Z:\\not there", str(tmp_path / "b")]))
+    found = gca._folders_with_chunks(tmp_path / "now" / "book")
+    assert {p.parent.name for p in found} == {"a", "b"}

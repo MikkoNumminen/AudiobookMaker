@@ -2766,7 +2766,8 @@ def _save_chunk_wav(path: Path, wav, sr: int) -> None:
 
 
 # The folder where versions up to 3.24 put every book, whatever the user had
-# chosen under Save to. The app passes it when it is not the one in use; an
+# chosen under Save to, and the Save to folders used lately, with "|" between
+# them. The user may pick another drive because the first one is full. An
 # environment variable, because an older copy of this script refuses a new flag.
 EARLIER_OUTPUT_ENV = "ABM_EARLIER_OUTPUT_DIR"
 
@@ -2774,9 +2775,9 @@ EARLIER_OUTPUT_ENV = "ABM_EARLIER_OUTPUT_DIR"
 def _folders_with_chunks(out_root: Path) -> list[Path]:
     """Other books' work folders, newest first."""
     parents = [out_root.parent]
-    earlier = os.environ.get(EARLIER_OUTPUT_ENV, "").strip()
-    if earlier and Path(earlier) not in parents:
-        parents.append(Path(earlier))
+    for earlier in os.environ.get(EARLIER_OUTPUT_ENV, "").split("|"):
+        if earlier.strip() and Path(earlier.strip()) not in parents:
+            parents.append(Path(earlier.strip()))
     found: list[tuple[float, Path]] = []
     for parent in parents:
         try:
@@ -4020,22 +4021,23 @@ def _run() -> int:
                     should_stop=lambda: stop_flag["stop"],
                     headings=headings,
                 )
-                if len(written_parts) > 1:
-                    # Replace the single planned path with the parts actually
-                    # written, so the full-book concat and progress.json both
-                    # describe what is on disk. Only the LAST part is followed
-                    # by a chapter break; the joins between parts are mid-
-                    # chapter and get no gap at all.
-                    chapter_mp3_paths.pop()
-                    chapter_gap_after.pop()
-                    chapter_mp3_paths.extend(p for p, _ms in written_parts)
-                    chapter_gap_after.extend(
-                        [0] * (len(written_parts) - 1) + [INTER_CHAPTER_SILENCE_MS]
-                    )
-                    # progress.json points at the FIRST part: it is where the
-                    # chapter starts, which is what any consumer looking for
-                    # "the chapter's audio" expects.
-                    chapter_mp3 = written_parts[0][0]
+                # Replace the single planned path with the files actually
+                # written, so the full-book concat and progress.json both
+                # describe what is on disk. A chapter can have several parts,
+                # and one part can have another name than planned: when a
+                # player has the old file open, that one keeps its name. Only
+                # the LAST part is followed by a chapter break; the joins
+                # between parts are mid-chapter and get no gap at all.
+                chapter_mp3_paths.pop()
+                chapter_gap_after.pop()
+                chapter_mp3_paths.extend(p for p, _ms in written_parts)
+                chapter_gap_after.extend(
+                    [0] * (len(written_parts) - 1) + [INTER_CHAPTER_SILENCE_MS]
+                )
+                # progress.json points at the FIRST part: it is where the
+                # chapter starts, which is what any consumer looking for
+                # "the chapter's audio" expects.
+                chapter_mp3 = written_parts[0][0]
             except _StopRequested:
                 raise
             except MemoryError:
@@ -4126,9 +4128,12 @@ def _run() -> int:
             print(f"[warn]   chapter {c_pos} chunk {c_num}: {c_text[:80]!r}",
                   flush=True)
     if whole_document:
-        written_now = {p for c in completed_chapters for p in c["parts"]}
+        # "01_ALKU.mp3" and "01_Alku.mp3" are one file on Windows.
+        written_now = {os.path.normcase(p)
+                       for c in completed_chapters for p in c["parts"]}
         gone = _remove_files_of_earlier_runs(
-            out_root, earlier_files - written_now)
+            out_root, {p for p in earlier_files
+                       if os.path.normcase(p) not in written_now})
         if gone:
             print(f"[full] removed {gone} chapter file(s) of an earlier "
                   f"conversion of this document", flush=True)

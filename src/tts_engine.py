@@ -24,6 +24,7 @@ import os
 import sys
 import tempfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -364,6 +365,9 @@ def _rmtree_with_retry(tmp_dir, attempts: int = 3, delay: float = 0.5) -> bool:
 # The "finally" clean-up does not run when the app is closed mid-conversion.
 _WORK_DIR_PREFIXES = {
     "abm_edge_": 14, "abm_tts_": 2, "abm_concat_": 2, "abm_full_": 2, "piper_": 2,
+    # Text recognition: page pictures of a reading that was cut off, up to
+    # 30 MB a page, and the finished results, 1 to 2 MB a page.
+    "ocrmypdf.io.": 2, "audiobookmaker_ocr_": 14,
 }
 
 
@@ -384,6 +388,10 @@ def remove_stale_work_dirs() -> None:
                     path.unlink()  # the lock file of an "abm_edge_" folder
             except OSError:
                 continue
+
+
+# Set for a run that must not use the chunks an earlier, broken-off one left.
+make_again: ContextVar[bool] = ContextVar("make_again", default=False)
 
 
 @contextmanager
@@ -412,6 +420,8 @@ def _chunk_folder(chunks: list[str], config: "TTSConfig"):
         return
     try:
         folder = os.path.join(tempfile.gettempdir(), name)
+        if make_again.get() and os.path.isdir(folder):
+            _rmtree_with_retry(folder)
         os.makedirs(folder, exist_ok=True)
         yield folder
         _rmtree_with_retry(folder)

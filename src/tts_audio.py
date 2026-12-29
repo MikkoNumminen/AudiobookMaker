@@ -16,7 +16,7 @@ from pathlib import Path
 
 from pydub import AudioSegment
 
-from src.file_moves import discard, move_into_place, part_path
+from src.file_moves import KeptPartError, discard, move_into_place, part_path
 
 
 class AudioFormatMismatch(Exception):
@@ -249,6 +249,10 @@ def combine_audio_files(
                 f"ffmpeg concat failed (exit {proc.returncode}): {stderr}"
             )
         move_into_place(part, output_path)
-    finally:
+    except KeptPartError:
+        raise  # hours of audio: the message says where it is
+    except BaseException:
         discard(part)
+        raise
+    finally:
         shutil.rmtree(staging_dir, ignore_errors=True)

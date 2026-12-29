@@ -1227,7 +1227,7 @@ class TestPerChapterRun:
         events = self._run(tmp_path, [
             "* * *", "Eka luku.", "ISBN 978-951-0-39487-3", "Toka luku."])
         assert [e.kind for e in events if e.kind in ("done", "error")] == ["done"]
-        assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        assert sorted(p.name for p in (tmp_path / "out").glob("*.mp3")) == [
             "02_Luku 2.mp3", "04_Luku 4.mp3"]
         assert "2 chapters" in events[-1].raw_line
         assert sum("Skipped chapter" in e.raw_line for e in events) == 2

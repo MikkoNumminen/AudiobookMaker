@@ -49,7 +49,7 @@ def test_chapter_files_sort_in_reading_order(tmp_path, monkeypatch, count, first
     run_inprocess_synthesis(InprocessRequest(
         engine_id="x", language="en", input_mode="pdf", pdf_path="b.epub",
         output_path=str(tmp_path), output_mode="per-chapter"), lambda event: None)
-    names = sorted(p.name for p in tmp_path.iterdir())
+    names = sorted(p.name for p in tmp_path.glob("*.mp3"))
     assert names[0].startswith(first)
     assert [n.split("_")[1] for n in names] == [
         f"T{i}.mp3" for i in range(1, count + 1)]
