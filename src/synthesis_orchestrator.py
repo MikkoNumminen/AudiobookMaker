@@ -798,10 +798,18 @@ def _remove_other_takes(folder: Path, name: str, older: list[str]) -> None:
     """
     number = name.split("_")[0]
     for old in older:
-        # "01_ALKU.mp3" and "01_Alku.mp3" are one file on Windows.
+        # "01_ALKU.mp3" and "01_Alku.mp3" are one file on Windows and macOS.
         if (old.startswith(f"{number}_") and Path(old).name == old
-                and os.path.normcase(old) != os.path.normcase(name)):
+                and os.path.normcase(old) != os.path.normcase(name)
+                and not _same_file(folder / old, folder / name)):
             discard(folder / old)
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _chapters_digest(

@@ -2935,6 +2935,28 @@ def _files_of_earlier_runs(progress_path: Path, source: Path) -> set[str]:
             and re.fullmatch(r"\d{2,}_.*\.mp3", n)}
 
 
+def _not_written_now(out_root: Path, earlier: set[str], written: list[str],
+                     ) -> set[str]:
+    """The *earlier* names that are no file of this run.
+
+    "01_ALKU.mp3" and "01_Alku.mp3" are one file on Windows and macOS.
+    """
+    names = {os.path.normcase(p) for p in written}
+    files = set()
+    for p in written:
+        with contextlib.suppress(OSError):
+            stat = (out_root / p).stat()
+            files.add((stat.st_dev, stat.st_ino))
+    left = set()
+    for p in earlier:
+        with contextlib.suppress(OSError):
+            stat = (out_root / p).stat()
+            if (os.path.normcase(p) not in names
+                    and (stat.st_dev, stat.st_ino) not in files):
+                left.add(p)
+    return left
+
+
 def _remove_files_of_earlier_runs(out_root: Path, names: set[str]) -> int:
     removed = 0
     for name in names:
@@ -4150,12 +4172,9 @@ def _run() -> int:
             print(f"[warn]   chapter {c_pos} chunk {c_num}: {c_text[:80]!r}",
                   flush=True)
     if whole_document:
-        # "01_ALKU.mp3" and "01_Alku.mp3" are one file on Windows.
-        written_now = {os.path.normcase(p)
-                       for c in completed_chapters for p in c["parts"]}
         gone = _remove_files_of_earlier_runs(
-            out_root, {p for p in earlier_files
-                       if os.path.normcase(p) not in written_now})
+            out_root, _not_written_now(out_root, earlier_files, [
+                p for c in completed_chapters for p in c["parts"]]))
         if gone:
             print(f"[full] removed {gone} chapter file(s) of an earlier "
                   f"conversion of this document", flush=True)
