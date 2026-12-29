@@ -15,11 +15,13 @@ http.server-based fixtures, and similar infrastructure rely on it.
 from __future__ import annotations
 
 import atexit
+import gc
 import logging
 import os
 import shutil
 import site
 import socket
+import sys
 import tempfile
 import time
 import urllib.request
@@ -348,4 +350,17 @@ def _isolate_job_state(tmp_path_factory, monkeypatch):
 
     job_dir = tmp_path_factory.mktemp("job_state")
     monkeypatch.setattr(job_state, "JOB_FILE", job_dir / "last_job.json")
+    yield
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _collect_old_windows_on_this_thread():
+    """Finish off the windows of earlier test files here, on the main thread.
+
+    Python collects garbage on whichever thread happens to run. A font of a
+    window that is gone then calls Tk from a worker thread and waits forever
+    for that window, and the worker's test fails for no reason of its own.
+    """
+    if "tkinter" in sys.modules:
+        gc.collect()
     yield
