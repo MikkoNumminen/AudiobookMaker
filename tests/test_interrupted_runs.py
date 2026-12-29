@@ -105,6 +105,18 @@ def test_old_work_folders_are_removed_and_new_ones_kept(edge):
     assert not old.exists() and new.exists()
 
 
+def test_files_of_other_programs_are_not_old_work_folders(edge):
+    ours = edge.work / "piper_a1b2c3_4"
+    theirs = [edge.work / "piper_recordings", edge.work / "piper_notes.txt"]
+    for path in (ours, theirs[0]):
+        path.mkdir()
+    theirs[1].write_text("mine")
+    for path in (ours, *theirs):
+        os.utime(path, (time.time() - 30 * 86400,) * 2)
+    tts_engine.remove_stale_work_dirs()
+    assert not ours.exists() and all(path.exists() for path in theirs)
+
+
 def test_cancel_stops_an_in_process_engine(monkeypatch, tmp_path):
     chunks = []
 

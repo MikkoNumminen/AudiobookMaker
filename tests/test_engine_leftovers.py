@@ -291,3 +291,17 @@ def test_parts_of_a_cut_off_joining_are_removed(tmp_path):
         (tmp_path / name).write_bytes(b"x")
     tts_audio._remove_parts_left_behind(str(tmp_path / "book.mp3"))
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(names[1:])
+
+
+def test_kept_audio_stays_until_the_next_joining_has_worked(tmp_path):
+    kept = tmp_path / "book.mp3.123.part"
+    kept.write_bytes(b"whole audio")
+    broken = tmp_path / "chunk.mp3"
+    broken.write_bytes(b"not audio")
+    with pytest.raises(Exception):
+        tts_audio.combine_audio_files([str(broken)], str(tmp_path / "book.mp3"))
+    assert kept.exists()
+    good = tmp_path / "good.mp3"
+    tts_audio.AudioSegment.silent(300).export(good, format="mp3").close()
+    tts_audio.combine_audio_files([str(good)], str(tmp_path / "book.mp3"))
+    assert (tmp_path / "book.mp3").exists() and not kept.exists()

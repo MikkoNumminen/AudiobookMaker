@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -397,6 +398,11 @@ def remove_stale_work_dirs() -> None:
     root = Path(tempfile.gettempdir())
     for prefix, days in _WORK_DIR_PREFIXES.items():
         for path in root.glob(prefix + "*"):
+            # Another program's "piper_notes.txt" is not ours: tempfile adds
+            # eight characters to the prefix and nothing more.
+            if prefix == "piper_" and not re.fullmatch(
+                    r"piper_[a-z0-9_]{8}", path.name):
+                continue
             try:
                 if time.time() - path.stat().st_mtime < days * 86400:
                     continue

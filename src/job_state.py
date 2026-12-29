@@ -219,6 +219,9 @@ def _source(state: JobState) -> tuple:
 def start(state: JobState) -> None:
     """Save the job of a run that has begun, in place of an earlier try at the
     same book or text."""
+    if not save(state):
+        hold(state)
+        return  # the earlier record is better than none
     kept = 1
     for path, other in _saved():
         if other.job_id == state.job_id or runs_elsewhere(other):
@@ -226,7 +229,6 @@ def start(state: JobState) -> None:
         kept += 1
         if _source(other) == _source(state) or kept > _JOBS_KEPT:
             clear(path)
-    save(state)
     hold(state)
 
 
@@ -239,8 +241,8 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def save(state: JobState, path: Optional[Path] = None) -> None:
-    """Write the job state atomically.
+def save(state: JobState, path: Optional[Path] = None) -> bool:
+    """Write the job state atomically. False when that failed.
 
     Atomic because this is written while a conversion is running: a torn file
     from a mid-write crash would be indistinguishable from no job at all, and
@@ -267,6 +269,8 @@ def save(state: JobState, path: Optional[Path] = None) -> None:
             raise
     except Exception:
         logger.warning("could not save job state to %s", path, exc_info=True)
+        return False
+    return True
 
 
 def load(path: Optional[Path] = None) -> Optional[JobState]:

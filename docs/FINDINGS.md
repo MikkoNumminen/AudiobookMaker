@@ -745,3 +745,21 @@ Status values: `open`, `fixed`, `dropped`.
     once. The narration runner leaves it out.
 - **Fix idea:** small separate changes. In the word bank only `yksi`, `kaksi`,
   `viisi` and `kuusi` need the short form.
+
+### F-040: Rare window faults from the last review before the release
+
+- **Status:** open, low.
+- **Found:** 2026-12-29, in a second reviewer's check of branch
+  `fix/open-findings`. Read in the code, not reproduced.
+- **What:**
+  - The automatic retry waits 1.5 seconds. Continue and then Cancel within
+    that time, while the book is still being read, do not call it off.
+  - A voice pack can be replaced while its question is open in one window and
+    a conversion with it starts in another. The check for a busy engine comes
+    only before the question.
+  - Convert reads the whole voice pack and reference clip to recognise them
+    later. The window does not answer while a slow disk does that.
+  - A Save to folder on a network share that is away delays the start of the
+    app until Windows gives up on it.
+- **Fix idea:** drop the retry when any run starts, check again after the
+  question, and move the two slow reads to a thread.

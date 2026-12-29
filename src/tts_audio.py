@@ -187,7 +187,6 @@ def combine_audio_files(
     import shutil
     import tempfile
 
-    _remove_parts_left_behind(output_path)
     staging_dir = Path(tempfile.mkdtemp(prefix="abm_concat_"))
     part = part_path(output_path)
     try:
@@ -288,6 +287,9 @@ def combine_audio_files(
                 f"ffmpeg concat failed (exit {proc.returncode}): {stderr}"
             )
         move_into_place(part, output_path)
+        # Not before: one of them can be whole audio that a KeptPartError
+        # pointed the user to.
+        _remove_parts_left_behind(output_path)
     except KeptPartError:
         raise  # hours of audio: the message says where it is
     except BaseException:

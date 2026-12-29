@@ -263,3 +263,10 @@ class TestSeveralJobs:
 
     def test_a_job_id_cannot_leave_the_folder(self, tmp_path):
         assert job_state._file_of(JobState(job_id="../../x")) == job_state.JOB_FILE
+
+    def test_a_job_that_cannot_be_saved_leaves_the_earlier_one(
+            self, tmp_path, monkeypatch):
+        job_state.save(_pdf_job(tmp_path))                  # from 3.24
+        (tmp_path / job_state._JOBS_FOLDER).write_text("in the way")
+        job_state.start(_pdf_job(tmp_path, job_id="new"))
+        assert job_state.JOB_FILE.exists()
