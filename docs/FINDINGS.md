@@ -467,6 +467,11 @@ Status values: `open`, `fixed`, `dropped`.
   needs `MEDIAN_SWEEP_MIN_CHUNKS` (8) chunks in the chapter, so nothing was
   retried or logged. Short chapters and short texts have only the absolute
   floor.
+- **Also:** on 2026-12-29 a finished chunk had a garbled first clause at a
+  normal 0.064 seconds per character. No length check can see that. The same
+  text with ten fixed seeds gave one slightly wrong word in one take, and
+  bit-identical audio in 3.24.4 and on branch `fix/open-findings`, so it is
+  the sampling of the voice model and no regression.
 - **Fix idea:** use the whole book's median when a chapter is too short for
   its own, and a stored median per voice when the whole text is. Needs
   measured rates first, so that healthy fast chunks are not re-rolled.
@@ -636,6 +641,7 @@ Status values: `open`, `fixed`, `dropped`.
     it, and a full drive is reported as a file without text.
   - A scanned page with three or more lines of stamped text counts as a text
     page and is not recognised. Nothing says so.
+  - The unit in "3 l" is recognised as "3 |", and the sign is not spoken.
 - **Fix idea:** `invalidate_digital_signatures` is safe, because only a
   private copy is changed. Reading the pages in small groups would solve the
   space. The folder names need Tesseract to start in its own folder.
