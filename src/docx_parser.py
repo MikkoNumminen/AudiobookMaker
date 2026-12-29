@@ -184,6 +184,8 @@ def _paragraph_text(paragraph: ET.Element) -> str:
             for node in element:
                 if node.tag == _M + "den":
                     parts.append("/")
+                elif node.tag == _M + "num" and "".join(parts)[-1:].isdigit():
+                    parts.append(" ")  # 1 1/2
                 if node.tag in (_M + "num", _M + "den"):
                     collect(node)
             return
@@ -330,6 +332,15 @@ def _build_chapters(paragraphs: list[tuple[str, bool]]) -> list[Chapter]:
     path apply.
     """
     has_style_headings = any(is_heading for _, is_heading in paragraphs)
+    first_text = next((i for i, (text, is_heading) in enumerate(paragraphs)
+                       if text.strip() and not is_heading), 0)
+    if has_style_headings and not any(
+            is_heading for _, is_heading in paragraphs[first_text:]):
+        # Only the book's own title has a style.
+        split = _split_into_chapters(
+            [(1, "\n\n".join(text for text, _ in paragraphs))])
+        if len(split) > 2:
+            return split
     if not has_style_headings:
         # Blank line between paragraphs, not a single newline. A Word
         # paragraph IS a block, but the shared cleaner collapses lone

@@ -77,7 +77,10 @@ _BLOCK_TAGS = frozenset("""
     thead tr ul
 """.split())
 # "rt" and "rp" hold the pronunciation written above East Asian characters.
-_SKIPPED_TAGS = frozenset("title script style template rt rp".split())
+# "annotation" is the source code of a formula.
+_SKIPPED_TAGS = frozenset(
+    "title script style template rt rp annotation annotation-xml".split())
+_HEADING_TAGS = frozenset("h1 h2 h3 h4 h5 h6".split())
 
 
 _PAGE_NUMBER_CLASSES = frozenset(
@@ -87,8 +90,11 @@ _PAGE_NUMBER_CLASSES = frozenset(
 def _is_marker(tag: Tag) -> bool:
     """True for a link to a note and for a printed page's number."""
     kinds = f"{tag.get('epub:type') or ''} {tag.get('role') or ''}"
-    if "noteref" in kinds or "pagebreak" in kinds:
+    if "pagebreak" in kinds:
         return True
+    if "noteref" in kinds:
+        # A word that opens an explanation has the same label.
+        return bool(NOTE_MARK_RE.fullmatch(tag.get_text("", strip=True)))
     classes = tag.get("class") or []
     return (any(c.lower() in _PAGE_NUMBER_CLASSES for c in classes)
             and len(tag.get_text("", strip=True)) < 12)
@@ -97,10 +103,13 @@ def _is_marker(tag: Tag) -> bool:
 def _is_note_link(tag: Tag, before: str) -> bool:
     """True for a link such as "2" or "[2]" right behind a word or a stop.
 
-    A link with a space before it can be a reference: "see page 12".
+    A link with a space before it can be a reference: "see page 12",
+    "from equation (3)".
     """
     text = tag.get_text("", strip=True)
     if not NOTE_MARK_RE.fullmatch(text):
+        return False
+    if text[0] == "(" and not before[-1:].strip():
         return False
     if text[0] in "[(" and text[-1] in "])" and text[1:-1].strip().isdigit():
         return True
@@ -110,7 +119,53 @@ def _is_note_link(tag: Tag, before: str) -> bool:
     return not any(c.isalpha() for c in text) or raised_digits(before, text) == ""
 
 
-def _paragraphs(root: Tag) -> list[str]:
+def _needs_space(node) -> bool:
+    """True where only the book's style sheet keeps two pieces of text apart.
+
+    That is between the number and the title of a chapter in a heading, and
+    between a verse number that is a link and the verse. A large first letter
+    in an element of its own belongs to the word after it.
+    """
+    before = node.previous_sibling
+    if not isinstance(before, Tag):
+        return False
+    left, right = before.get_text(), node.get_text()
+    if (not left or not right or left[-1].isspace()
+            or not (right[0].isupper() or right[0].isdigit())):
+        return False
+    if not isinstance(node, Tag):
+        return before.name == "a" and left.isdigit() and right[0].isupper()
+    return (before.name == node.name and len(left) > 1
+            and any(parent.name in _HEADING_TAGS for parent in node.parents))
+
+
+def _read_formula(tag: Tag, before: str) -> str | None:
+    """"1/2" and "10²" for a MathML fraction or power of two plain parts."""
+    parts = [part.get_text("", strip=True)
+             for part in tag.find_all(True, recursive=False)]
+    if len(parts) != 2 or not all(parts):
+        return None
+    gap = " " if before[-1:].isdigit() else ""
+    if tag.name.lower().endswith("mfrac"):
+        return f"{gap}{parts[0]}/{parts[1]}"
+    raised = raised_digits(f"{before}{gap}{parts[0]}", parts[1])
+    return f"{gap}{parts[0]}{raised}" if raised else None
+
+
+_RAISED_STYLE_RE = re.compile(r"vertical-align\s*:\s*(?:super|text-top)", re.IGNORECASE)
+
+
+def _raised_classes(css: str) -> frozenset[str]:
+    """Names of the classes that *css* prints above the line."""
+    return frozenset(
+        name for selector, rule in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        if _RAISED_STYLE_RE.search(rule)
+        for name in re.findall(r"\.([\w-]+)", selector))
+
+
+def _paragraphs(
+    root: Tag, raised_classes: frozenset[str] = frozenset(),
+) -> list[str]:
     """The paragraphs under *root*, every piece of text exactly once."""
     paragraphs: list[str] = []
     parts: list[str] = []
@@ -136,17 +191,30 @@ def _paragraphs(root: Tag) -> list[str]:
             continue
         if not isinstance(child, Tag):
             if type(child) in (NavigableString, CData):  # not a comment
+                if _needs_space(child):
+                    parts.append(" ")
                 parts.append(re.sub(r"\s+", " ", str(child)))
             continue
-        name = (child.name or "").lower()
+        name = (child.name or "").lower().removeprefix("m:")
         if name in _SKIPPED_TAGS or _is_marker(child):
             continue
         if name == "a" and _is_note_link(child, "".join(parts[-4:])):
             continue
+        if name in ("mfrac", "msup"):
+            read = _read_formula(child, "".join(parts[-4:]))
+            if read is not None:
+                parts.append(read)
+                continue
+        # A small number under the line, behind another number.
+        if (_needs_space(child) or name in ("sub", "msub")
+                and "".join(parts[-2:])[-1:].isdigit()):
+            parts.append(" ")
         if name == "br":
             parts.append("\n")
             continue
-        if name == "sup":
+        if name == "sup" or name == "span" and (
+                _RAISED_STYLE_RE.search(child.get("style") or "")
+                or raised_classes.intersection(child.get("class") or ())):
             text = child.get_text("", strip=True)
             before = "".join(parts)
             following = child.next_sibling
@@ -449,12 +517,17 @@ def parse_epub(file_path: str | Path) -> ParsedBook:
     metadata = _extract_metadata(book, file_path, len(document_items))
     toc_titles = _toc_titles(book)
     chapters: list[Chapter] = []
+    raised_classes = _raised_classes("\n".join(
+        _decode_item(item) for item in book.get_items()
+        if (item.file_name or "").lower().endswith(".css")))
     waiting: list[str] = []  # short pages for the start of the next chapter
     for item in document_items:
         # U+FFFD marks a character the book's own maker already lost.
         html = _decode_item(item).replace("\ufffd", "")
         soup = BeautifulSoup(html, "html.parser")
-        text = clean_text("\n\n".join(_paragraphs(soup.body or soup)))
+        own_styles = "\n".join(tag.get_text() for tag in soup.find_all("style"))
+        text = clean_text("\n\n".join(_paragraphs(
+            soup.body or soup, raised_classes | _raised_classes(own_styles))))
         if not any(c.isalnum() for c in text):
             continue
         waiting.append(text)
