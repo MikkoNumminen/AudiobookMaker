@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import zipfile
 
 from pathlib import Path
@@ -687,3 +688,31 @@ def test_a_failed_export_keeps_the_earlier_archive(tmp_path, monkeypatch):
         export_pack(source, archive)
     assert archive.read_bytes() == before
     assert [p.name for p in archive.parent.iterdir()] == [archive.name]
+
+
+def test_a_pack_that_cannot_be_read_is_not_a_failed_import(tmp_path):
+    """The name was edited by hand; the training must survive an import."""
+    root = tmp_path / "installed"
+    folder = install_pack(_make_full_lora_pack(tmp_path / "s"), root).root
+    (folder / "meta.yaml").write_text("name: Voice: calm\n", encoding="utf-8")
+    adapter = (folder / "adapter.pt").read_bytes()
+    again = install_pack(_make_full_lora_pack(tmp_path / "t"), root, overwrite=True)
+    assert again.root != folder
+    assert (folder / "adapter.pt").read_bytes() == adapter
+
+
+def test_a_newer_pack_finds_its_folder_behind_a_gap(tmp_path):
+    root = tmp_path / "installed"
+    for language in ("fi", "en"):
+        source = _make_few_shot_pack(tmp_path / language)
+        _write_meta(source, tier="few_shot", language=language, name="Voice")
+        install_pack(source, root)
+    shutil.rmtree(root / "voice")
+    assert install_pack(tmp_path / "en" / source.name, root,
+                        overwrite=True).root.name == "voice_2"
+
+
+def test_files_from_before_1980_can_be_exported(tmp_path):
+    source = _make_few_shot_pack(tmp_path)
+    os.utime(source / "sample.wav", (300_000_000, 300_000_000))
+    assert export_pack(source, tmp_path / "v.abvpack.zip").is_file()

@@ -106,11 +106,18 @@ def transcribe(wav: Path, language: str) -> str:
     return " ".join(s.text.strip() for s in segs)
 
 
+def _read_text(path: Path) -> str:
+    sys.path.insert(0, str(_repo_root()))
+    from src.tts_chunking import read_text_file
+
+    return read_text_file(path)
+
+
 def verify_one(mod, work: Path, text_file: Path, language: str,
                chunk_chars: int, do_transcribe: bool) -> bool:
     pairs = narrated_chunks(
         work,
-        lambda: chunk_texts(mod, text_file.read_text(encoding="utf-8"),
+        lambda: chunk_texts(mod, _read_text(text_file),
                             language, chunk_chars),
         mod, language)
     median, rows = analyse(pairs)

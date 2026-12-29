@@ -463,6 +463,7 @@ def print_event(event: ProgressEvent, *, json_mode: bool, quiet: bool) -> None:
             "eta_s": event.eta_s,
             "rtf": event.rtf,
             "returncode": event.returncode,
+            "text": event.text,
         }
         print(json.dumps(obj), flush=True)
         return

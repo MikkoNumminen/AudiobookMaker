@@ -240,3 +240,15 @@ def test_another_book_in_the_same_folder_is_left_alone(engine, tmp_path, finishe
     _run(tmp_path, titles=["Other", "Book", "Here"], pdf_path="other.pdf", **run)
     assert before <= {p.name for p in folder.glob("*.mp3")}
 
+
+def test_a_finished_book_is_known_without_reading_it_again(engine, tmp_path):
+    from src.cli.convert import _is_finished
+
+    folder = tmp_path / "out"
+    book = str(tmp_path / "scan.pdf")
+    _run(tmp_path, chapters=("one", "* * *"), pick_folder=False,
+         output_path=str(folder), pdf_path=book)
+    assert _is_finished(str(folder), "per-chapter", book)
+    assert not _is_finished(str(folder), "per-chapter", str(tmp_path / "b.pdf"))
+    next(folder.glob("*.mp3")).unlink()
+    assert not _is_finished(str(folder), "per-chapter", book)

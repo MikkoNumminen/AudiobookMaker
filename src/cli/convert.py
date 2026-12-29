@@ -58,6 +58,7 @@ from src.cli._common import (
     missing_module_hint,
 )
 from src.file_moves import copy_into_place
+from src.launcher_bridge import ProgressEvent
 
 
 def add_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -263,9 +264,17 @@ def _is_finished(output_path: str, output_mode: str, input_path: str) -> bool:
     if not target.is_dir():
         return False
     try:
-        from src.synthesis_orchestrator import UNFINISHED_FILE, parse_book
+        from src.synthesis_orchestrator import (
+            UNFINISHED_FILE,
+            finished_files,
+            parse_book,
+        )
         if (target / UNFINISHED_FILE).exists():
             return False
+        files = finished_files(target, input_path)
+        if files:
+            return all((target / name).is_file() for name in files)
+        # Made by an older version, which kept no record.
         chapters = parse_book(input_path, ocr=False).chapters
     except Exception:
         return False
@@ -396,7 +405,7 @@ def _run_inner(
     ref_audio: Optional[str] = str(Path(ref_audio_raw).expanduser()) if ref_audio_raw else None
     voice_pack_raw: Optional[str] = getattr(args, "voice_pack", None)
     voice_pack: Optional[str] = None
-    if ref_audio and not Path(ref_audio).is_file():
+    if ref_audio and not os.path.isfile(ref_audio):
         return _bad_input(f"reference audio not found: {ref_audio}")
     chunk_chars: Optional[int] = getattr(args, "chunk_chars", None)
 
@@ -434,7 +443,7 @@ def _run_inner(
     if not (voice_was_asked_for or voice_pack_raw or ref_audio):
         if (engine.supports_voice_cloning
                 and isinstance(cfg.reference_audio, str) and cfg.reference_audio):
-            if Path(cfg.reference_audio).is_file():
+            if os.path.isfile(cfg.reference_audio):
                 ref_audio = cfg.reference_audio
                 print(f"[config] the voice comes from the reference audio saved "
                       f"in the app: {ref_audio}", file=sys.stderr)
@@ -472,6 +481,10 @@ def _run_inner(
                   file=sys.stderr)
             voice_id = None
 
+    if (getattr(args, "ref_audio", None) and not getattr(args, "voice", None)
+            and (voice_id or "").startswith(VOICE_PACK_PREFIX)):
+        voice_id = None  # from the variable; the recording is the voice
+
     # A pack comes from the flag, or from the voice chosen in the app.
     if voice_pack_raw and not engine.uses_subprocess:
         return _bad_input(
@@ -504,7 +517,7 @@ def _run_inner(
               "chapter.", file=sys.stderr)
         output_mode = "single"
     if output_mode == "per-chapter" and output_flag and (
-            output_flag.lower().endswith(".mp3") or Path(output_flag).is_file()):
+            output_flag.lower().endswith(".mp3") or os.path.isfile(output_flag)):
         if mode_was_asked_for:
             return _bad_input(
                 "with --output-mode per-chapter, --output is the folder for the "
@@ -544,7 +557,7 @@ def _run_inner(
                 # The engine's own work folder for this very MP3 is no wish to
                 # put the MP3 inside it.
                 if output_flag_raw.endswith(("/", "\\")) or (
-                        target.is_dir() and not (target / ".chunks").is_dir()):
+                        os.path.isdir(target) and not os.path.isdir(target / ".chunks")):
                     output_flag = str(target / name)
                 elif not target.suffix:
                     output_flag = f"{output_flag}.mp3"
@@ -552,7 +565,7 @@ def _run_inner(
                     return _bad_input(
                         f"--output must end in .mp3, not '{target.suffix}'.")
             output_path = output_flag or suggested
-            if Path(output_path).is_dir():
+            if os.path.isdir(output_path):
                 return _bad_input(
                     f"{output_path} is a folder. Choose another --output.")
         if sample_text is not None:
@@ -860,14 +873,16 @@ def _run_chatterbox_marked(
         plan.runner.start()
 
         final_code = EXIT_OK
+        said_error = False
         made: Optional[str] = None  # the runner's own MP3, the last one named
         done_event = None
 
         def handle(ev) -> None:
-            nonlocal final_code, made, done_event
+            nonlocal final_code, made, done_event, said_error
             if ev.kind in ("chapter_done", "full_done") and ev.output_path:
                 made = ev.output_path
             if ev.kind == "error":
+                said_error = True
                 final_code = EXIT_RUNTIME
             elif ev.kind == "exit" and ev.returncode not in (0, None):
                 final_code = EXIT_RUNTIME
@@ -886,14 +901,23 @@ def _run_chatterbox_marked(
             handle(ev)
 
         plan.runner.join(timeout=5.0)
+        def tell_program(message: str) -> None:
+            """In JSON mode a failed run ends with an error event."""
+            if json_mode:
+                print_event(ProgressEvent(kind="error", raw_line=message),
+                            json_mode=True, quiet=quiet)
+
         if final_code != EXIT_OK:
             if quiet:
                 for line in plan.runner.tail_lines(15):
                     print(line, file=sys.stderr)
+            if not said_error:
+                tell_program("The engine stopped before the audiobook was ready.")
             return final_code
         if made is None or done_event is None:
-            print("Error: the engine finished without making an MP3.",
-                  file=sys.stderr)
+            message = "the engine finished without making an MP3."
+            print(f"Error: {message}", file=sys.stderr)
+            tell_program(message)
             return EXIT_RUNTIME
 
         source = Path(made)
@@ -902,11 +926,15 @@ def _run_chatterbox_marked(
             target.parent.mkdir(parents=True, exist_ok=True)
             if source.resolve() != target:
                 copy_into_place(source, target)
+                from src.synthesis_orchestrator import note_delivered
+                note_delivered(source)
         except OSError as exc:
             plan.cleanup_dirs.clear()
             source = getattr(exc, "saved_as", source)
-            print(f"Error: the audiobook is at {source}, but it could not be "
-                  f"copied to {output_path}: {exc}", file=sys.stderr)
+            message = (f"the audiobook is at {source}, but it could not be "
+                       f"copied to {output_path}: {exc}")
+            print(f"Error: {message}", file=sys.stderr)
+            tell_program(message)
             return EXIT_RUNTIME
         print_event(replace(done_event, output_path=output_path),
                     json_mode=json_mode, quiet=quiet)

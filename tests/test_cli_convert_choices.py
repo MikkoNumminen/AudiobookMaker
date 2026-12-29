@@ -542,3 +542,24 @@ def test_doctor_does_not_vouch_for_versions_it_cannot_compare(tmp_path):
     for spec in ("audiobookmaker.spec", "audiobookmaker_cli.spec"):
         assert "requirements-chatterbox.txt" in Path(
             __file__).parents[1].joinpath(spec).read_text("utf-8")
+
+
+class TestJsonAndVoiceVariable:
+    @pytest.mark.parametrize("text", ["NOTHING", "BROKEN"])
+    def test_a_failed_run_ends_with_an_error_event(self, cli, tmp_path, text):
+        (tmp_path / "book.txt").write_text(text, encoding="utf-8")
+        code, out, _ = cli("convert", "book.txt", *CHATTERBOX, "--json")
+        events = [json.loads(line) for line in out.splitlines()]
+        assert code == EXIT_RUNTIME
+        assert sum(e["kind"] == "error" for e in events) == 1
+
+    def test_a_recording_in_the_command_beats_the_variables_pack(
+            self, cli, tmp_path, monkeypatch):
+        clip = tmp_path / "clip.wav"
+        clip.write_bytes(b"x")
+        monkeypatch.setenv("AUDIOBOOKMAKER_VOICE", "voicepack:my_voice")
+        code, _, err = cli("convert", "book.txt", *CHATTERBOX,
+                           "--ref-audio", str(clip))
+        assert code == EXIT_OK, err
+        args = (tmp_path / "books" / "book" / "args.txt").read_text("utf-8")
+        assert "--voice-pack" not in args and str(clip) in args

@@ -115,7 +115,10 @@ def main() -> int:
     args = ap.parse_args()
 
     mod = _load_runner(args.repo)
-    raw = open(args.text, encoding="utf-8").read()
+    sys.path.insert(0, args.repo)
+    from src.tts_chunking import read_text_file
+
+    raw = read_text_file(args.text)
 
     def make_texts():
         if args.chunk_chars:

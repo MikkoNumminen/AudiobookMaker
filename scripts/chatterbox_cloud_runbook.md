@@ -94,7 +94,8 @@ cd AudiobookMaker
 pip install --upgrade pip
 # The pinned set the app itself installs. A floating transformers triggers the
 # cryptic "Could not import module 'LlamaModel'" failure.
-pip install -r installer/requirements-chatterbox.txt -r requirements.txt
+pip install -r installer/requirements-chatterbox.txt \
+    ebooklib==0.20 beautifulsoup4==4.14.3 PyYAML==6.0.3
 apt-get update && apt-get install -y ffmpeg
 ```
 

@@ -368,13 +368,26 @@ def _install_slug(root: Path, meta: VoicePackMeta) -> str:
             return False
         return (other.name, other.language) == (meta.name, meta.language)
 
+    def is_taken(slug: str) -> bool:
+        """What a failed import left is not. A pack that only cannot be read
+        is: one wrong character in meta.yaml must not cost the training."""
+        folder = root / slug
+        return not validate_pack_dir(folder) or any(
+            path.is_file() for pattern in (
+                "adapter.pt", "adapter_model*", "reference.wav")
+            for path in folder.glob(pattern))
+
     slug = _slugify(meta.name)
     # Versions up to 3.24 did not drop accents.
-    old_slug = _clean_slug(meta.name)
-    if is_same_voice(old_slug):
-        return old_slug
+    own = {slug, _clean_slug(meta.name)}
+    numbered = sorted(
+        (int(match[1]), folder.name) for folder in root.glob(f"{slug}_*")
+        if (match := re.fullmatch(rf"{re.escape(slug)}_(\d+)", folder.name)))
+    for candidate in [*sorted(own), *(name for _n, name in numbered)]:
+        if is_same_voice(candidate):
+            return candidate
     candidate, number = slug, 2
-    while not is_same_voice(candidate) and not validate_pack_dir(root / candidate):
+    while is_taken(candidate):
         candidate, number = f"{slug}_{number}", number + 1
     return candidate
 
@@ -508,7 +521,8 @@ def export_pack(pack_dir: str | Path, out_path: str | Path | None = None) -> Pat
     # archive that was made earlier.
     part = part_path(out_path)
     try:
-        with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED,
+                             strict_timestamps=False) as zf:
             for file_path in files:
                 arcname = Path(slug) / file_path.relative_to(pack_dir)
                 zf.write(file_path, arcname.as_posix())
