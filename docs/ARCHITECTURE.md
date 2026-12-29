@@ -400,6 +400,10 @@ sequenceDiagram
   is recoverable. Auto-update is treated as P0 — see `docs/CONVENTIONS.md`
   for the mandatory release guarantees.
 
+The steps between "start Setup.exe" and "launch, check marker", the files they
+use and the rules for changing them are in
+[`STATE_AND_RECOVERY.md`](STATE_AND_RECOVERY.md).
+
 Version numbering: `APP_VERSION` in `src/auto_updater.py` is the source
 of truth. CI rewrites it from the git tag at build time, so dev-mode
 runs use the committed value (useful for local testing).
@@ -440,12 +444,13 @@ flowchart LR
 `D:\koodaamista\AudiobookMakerApp`) and orphan Start-Menu / desktop /
 taskbar shortcuts. For each old install:
 
-1. Rescues any user MP3s (root or legacy `audiobooks/` subfolder) into
-   the current install's output dir
-2. Runs `unins000.exe /VERYSILENT` if available
-3. Falls back to `shutil.rmtree`
+1. Deletes the `.exe`. If that fails, nothing else is touched.
+2. Deletes the known program files and the `_internal` folder.
+3. Leaves everything else where it is, finished audiobooks too. The folder
+   goes only when it is empty.
 
-Users never lose audiobooks to cleanup.
+It never runs the uninstaller of an old copy. That one shares its registry
+entry and shortcuts with the current install and would remove those too.
 
 ## File layout reference
 

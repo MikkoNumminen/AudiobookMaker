@@ -308,6 +308,8 @@ auto-generated CLI docs) is opportunity, not requirement.
   release conventions referenced from `CLAUDE.md`.
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) — how the runtime fits
   together (engines, registry, GUI / CLI dispatch).
+- [`docs/STATE_AND_RECOVERY.md`](STATE_AND_RECOVERY.md): every state
+  file and lock, and what must stay true when code around them changes.
 - [`docs/tts_symbol_handling.md`](tts_symbol_handling.md) — the
   worked example above in full: how an unpronounceable character
   truncates Finnish audio and silently flips meaning in English, and
