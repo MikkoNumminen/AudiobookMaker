@@ -23,7 +23,9 @@ import logging
 import os
 import sys
 import tempfile
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,7 +43,7 @@ from src.tts_chunking import (  # noqa: F401
     MAX_CHUNK_CHARS,
     split_text_into_chunks,
 )
-from src.tts_audio import combine_audio_files  # noqa: F401
+from src.tts_audio import can_decode, combine_audio_files, is_playable  # noqa: F401
 from src.tts_normalizer import normalize_text  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -255,6 +257,19 @@ async def _synthesize_chunk(
 # ---------------------------------------------------------------------------
 
 
+_quick = threading.local()
+
+
+@contextmanager
+def quick_failure():
+    """For a preview: on this thread, one short new attempt and no long waits."""
+    _quick.on = True
+    try:
+        yield
+    finally:
+        _quick.on = False
+
+
 # Waits before the 2nd, 3rd, ... attempt at a chunk that failed. Long enough in
 # total to outlive a router restart or a short outage of the service.
 _RETRY_WAITS_S = (2, 5, 15, 30, 60)
@@ -264,7 +279,7 @@ def _asyncio_run_with_retry(
     coro_factory: Callable,
     timeout_s: float = 120,
     retries: int = 3,
-    error_waits_s: tuple = _RETRY_WAITS_S,
+    error_waits_s: Optional[tuple] = None,
     check_cancel: Optional[Callable[[], None]] = None,
 ):
     """Run an async coroutine via ``asyncio.run`` with timeout + retry.
@@ -284,10 +299,10 @@ def _asyncio_run_with_retry(
     again after each wait in *error_waits_s*. *check_cancel* is called during
     those waits and may raise to give up.
     """
-    import threading
-    import time
-
     hangs = 0
+    if error_waits_s is None:
+        error_waits_s = (
+            _RETRY_WAITS_S[:1] if getattr(_quick, "on", False) else _RETRY_WAITS_S)
     waits = list(error_waits_s)
     while True:
         result: list = []
@@ -301,7 +316,10 @@ def _asyncio_run_with_retry(
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
-        t.join(timeout=timeout_s)
+        # In slices: Windows lets Ctrl-C through only between two waits.
+        deadline = time.monotonic() + timeout_s
+        while t.is_alive() and time.monotonic() < deadline:
+            t.join(timeout=0.2)
 
         if t.is_alive():
             hangs += 1
@@ -324,11 +342,15 @@ def _asyncio_run_with_retry(
 
 
 def _replace_with_retry(source: str, target: str, attempts: int = 10) -> None:
-    """os.replace that waits out a brief lock on the just-written file."""
-    import time
+    """os.replace that waits out a brief lock on the just-written file.
 
+    The content goes to the disk before the name that says "finished": after a
+    power cut the name would survive without it.
+    """
     for attempt in range(attempts):
         try:
+            with suppress(OSError), open(source, "rb+") as file:
+                os.fsync(file.fileno())
             os.replace(source, target)
             return
         except PermissionError:
@@ -349,8 +371,6 @@ def _rmtree_with_retry(tmp_dir, attempts: int = 3, delay: float = 0.5) -> bool:
     which made this retry dead code and leaked the dir on the very first lock.
     """
     import shutil
-    import time
-
     for attempt in range(attempts):
         try:
             shutil.rmtree(tmp_dir)
@@ -374,8 +394,6 @@ _WORK_DIR_PREFIXES = {
 def remove_stale_work_dirs() -> None:
     """Delete what conversions that never ended left in the temp folder."""
     import shutil
-    import time
-
     root = Path(tempfile.gettempdir())
     for prefix, days in _WORK_DIR_PREFIXES.items():
         for path in root.glob(prefix + "*"):
@@ -516,10 +534,18 @@ def text_to_speech(
         # briefly after asyncio.run() returns. Force GC to release them.
         import gc
         gc.collect()
-        combine_audio_files(mp3_files, output_path)
-
-    if progress_cb:
-        progress_cb(len(chunks), len(chunks), "Done!")
+        try:
+            combine_audio_files(mp3_files, output_path)
+        except Exception:
+            # The other chunks are used again by the next try; one that
+            # cannot be played would make every try fail here.
+            if can_decode():
+                for path in mp3_files:
+                    if not is_playable(path):
+                        logger.warning("Deleting the damaged chunk %s", path)
+                        with suppress(OSError):
+                            os.unlink(path)
+            raise
 
 
 def chapters_to_speech(

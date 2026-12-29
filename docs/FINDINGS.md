@@ -734,5 +734,8 @@ Status values: `open`, `fixed`, `dropped`.
   - Some developer scripts load large models without the lock for heavy runs,
     and the narration skill describes a label and a cache rule that no longer
     exist.
+  - `voice_pack_train.py` and `voice_pack_characters.py` still download the
+    word splitter for Chinese on the first load, so they need the internet
+    once. The narration runner leaves it out.
 - **Fix idea:** small separate changes. In the word bank only `yksi`, `kaksi`,
   `viisi` and `kuusi` need the short form.

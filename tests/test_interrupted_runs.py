@@ -200,11 +200,15 @@ def test_a_download_cut_short_is_not_kept(module, monkeypatch, tmp_path):
 
 def test_the_installed_voice_is_the_one_the_engine_reads(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    old = tmp_path / ".audiobookmaker" / "piper_voices" / "fi_FI-harri-medium"
+    voices = tmp_path / ".audiobookmaker" / "piper_voices"
+    old = voices / "fi_FI-harri-medium"
     old.mkdir(parents=True)
     for name in engine_installer.PIPER_VOICE_FILES:
-        (old / name).write_bytes(b"voice")
+        (old / name).write_bytes(b"maybe cut short")
     installer = engine_installer.PiperInstaller()
+    assert not installer.is_installed()
+    for name in engine_installer.PIPER_VOICE_FILES:
+        (voices / name).write_bytes(b"voice")
     assert installer.is_installed()
     assert tts_piper._is_voice_cached(tts_piper._VOICES_BY_ID["fi_FI-harri-medium"])
     assert not old.exists()

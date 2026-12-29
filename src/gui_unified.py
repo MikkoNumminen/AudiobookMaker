@@ -82,7 +82,7 @@ except Exception:  # pragma: no cover — module might be stubbed in parallel de
     _duration_estimate = None  # type: ignore
 from src.tts_base import EngineStatus, TTSEngine, Voice, get_engine, list_engines
 from src.version_manifest import is_engine_load_failure
-from src.tts_engine import TTSConfig, chapters_to_speech
+from src.tts_engine import TTSConfig, chapters_to_speech, quick_failure
 from src.voice_pack import (
     PACK_ARCHIVE_SUFFIX,
     VoicePack,
@@ -3037,13 +3037,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             text = _SAMPLE_TEXT.get(lang, _SAMPLE_TEXT["fi"])
 
             path = _preview_file("sample_")
-            engine.synthesize(
-                text, path, voice.id, lang,
-                lambda c, t, m: None,
-                reference_audio=options["reference_audio"],
-                voice_description=options["voice_description"],
-                rate=rate,
-            )
+            with quick_failure():
+                engine.synthesize(
+                    text, path, voice.id, lang,
+                    lambda c, t, m: None,
+                    reference_audio=options["reference_audio"],
+                    voice_description=options["voice_description"],
+                    rate=rate,
+                )
             self._safe_play_sample(path)
         except Exception as exc:
             logger.exception("Test voice failed")
@@ -3249,13 +3250,14 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self.after(0, lambda: self._append_log(
                 self._s("preview_synthesizing")))
 
-            engine.synthesize(
-                text, tmp_path, voice.id, options["language"],
-                lambda c, t, m: None,
-                reference_audio=options["reference_audio"],
-                voice_description=options["voice_description"],
-                rate=rate,
-            )
+            with quick_failure():
+                engine.synthesize(
+                    text, tmp_path, voice.id, options["language"],
+                    lambda c, t, m: None,
+                    reference_audio=options["reference_audio"],
+                    voice_description=options["voice_description"],
+                    rate=rate,
+                )
 
             elapsed = time.perf_counter() - t0
             size_kb = os.path.getsize(tmp_path) / 1024
@@ -3342,11 +3344,13 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
             self._s("window_title"), self._s(question)
         ):
             return
+        self._save_changed_choices()  # before anything that takes a while
         if self._chatterbox_runner is not None:
             self._chatterbox_runner.cancel()
         if self._engine_install_in_progress():
             self._settings_view.cancel_install()
-        self._save_changed_choices()
+            # Its thread ends pip, and it ends together with this process.
+            self._settings_view.wait_for_install(15)
         self.destroy()
 
     def destroy(self) -> None:  # type: ignore[override]

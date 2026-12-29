@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import uuid
 import sys
 import shutil
@@ -351,18 +352,10 @@ def _cache_dir() -> Path:
     path = Path.home() / ".audiobookmaker" / "piper_voices"
     path.mkdir(parents=True, exist_ok=True)
     # Up to 3.24.x the Install button put the voice in a subfolder where this
-    # engine never looked. Move it here instead of downloading it again.
+    # engine never looked, and did not notice a download that was cut short.
     old = path / "fi_FI-harri-medium"
     if old.is_dir():
-        try:
-            for file in old.iterdir():
-                if not (path / file.name).exists():
-                    os.replace(file, path / file.name)
-                else:
-                    file.unlink()
-            old.rmdir()
-        except OSError:
-            pass
+        shutil.rmtree(old, ignore_errors=True)
     return path
 
 
@@ -382,6 +375,13 @@ def _download_file(
     Writes to a temporary file first and only moves it into place on
     success so a half-downloaded model never pollutes the cache.
     """
+    for left in destination.parent.glob("*.part"):
+        # From a download that ended together with the app.
+        try:
+            if time.time() - left.stat().st_mtime > 24 * 3600:
+                left.unlink()
+        except OSError:
+            pass
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "AudiobookMaker/1.0"})
         # Voice files are ~60 MB over HuggingFace — 60 s is long enough for
@@ -397,6 +397,7 @@ def _download_file(
             try:
                 with open(tmp_path, "wb") as out:
                     downloaded = 0
+                    told = 0.0
                     chunk_size = 1024 * 64
                     while True:
                         chunk = response.read(chunk_size)
@@ -404,8 +405,12 @@ def _download_file(
                             break
                         out.write(chunk)
                         downloaded += len(chunk)
-                        if progress_cb and total:
-                            progress_cb(downloaded, total, label)
+                        # A call is also what notices Cancel. No numbers of
+                        # its own: they would count as parts of the book.
+                        if progress_cb and total and time.monotonic() - told > 0.5:
+                            told = time.monotonic()
+                            tens = 10 * (10 * downloaded // total)
+                            progress_cb(0, 0, f"{label} {tens} %")
                 if total and downloaded != total:
                     # A server that closes early raises nothing by itself.
                     raise RuntimeError(
@@ -674,6 +679,3 @@ class PiperTTSEngine(TTSEngine):
             if progress_cb:
                 progress_cb(total, total, "Joining the audio files...")
             combine_audio_files(chunk_paths, output_path)
-
-        if progress_cb:
-            progress_cb(total, total, "Done!")

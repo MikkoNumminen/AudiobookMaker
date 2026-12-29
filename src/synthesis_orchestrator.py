@@ -552,6 +552,19 @@ def run_inprocess_synthesis(
         if is_cancelled():
             raise SynthesisCancelled
 
+    last_note = ""
+
+    def tell_note(total: int, msg: str) -> bool:
+        """Pass on a message that counts no chunks, such as a voice download.
+        It comes twice a second, so only when its text has changed."""
+        nonlocal last_note
+        if total or not msg:
+            return False
+        if msg != last_note:
+            last_note = msg
+            on_event(ProgressEvent(kind="log", raw_line=msg))
+        return True
+
     from src.tts_engine import make_again
 
     folder_lock = None
@@ -667,6 +680,8 @@ def run_inprocess_synthesis(
                     _idx: int = idx, _chapter_total: int = chapter_total,
                 ) -> None:
                     stop_if_cancelled()
+                    if tell_note(total, msg):
+                        return
                     on_event(ProgressEvent(
                         kind="chunk",
                         total_done=current,
@@ -739,6 +754,8 @@ def run_inprocess_synthesis(
 
             def progress_cb(current: int, total: int, msg: str = "") -> None:  # type: ignore[misc]
                 stop_if_cancelled()
+                if tell_note(total, msg):
+                    return
                 on_event(ProgressEvent(
                     kind="chunk",
                     total_done=current,

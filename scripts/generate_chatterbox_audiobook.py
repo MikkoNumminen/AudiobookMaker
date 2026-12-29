@@ -166,7 +166,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-29.1"
+RUNNER_BUILD = "2026-12-29.2"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -1368,6 +1368,20 @@ def _checkpoints_onto_current_gpu(device: str):
         torch.load = original
 
 
+def _skip_chinese_segmenter() -> None:
+    """Load the tokenizer without its word splitter for Chinese.
+
+    Every load builds the splitter, which downloads its own model from GitHub
+    the first time. Offline that ended the conversion, and a download that was
+    cut off broke every later one. Only the language "zh" uses it.
+    """
+    try:
+        from chatterbox.models.tokenizers import tokenizer
+        tokenizer.ChineseCangjieConverter._init_segmenter = lambda self: None
+    except (ImportError, AttributeError) as exc:
+        print(f"[tts] tokenizer not adjusted: {exc}", flush=True)
+
+
 def _load_engine(device: str, ref_override: str | None, language: str = "fi",
                  voice_pack_dir: Path | None = None):
     """Load Chatterbox. Returns (engine, ref_wav_path).
@@ -1385,6 +1399,7 @@ def _load_engine(device: str, ref_override: str | None, language: str = "fi",
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
 
+    _skip_chinese_segmenter()
     print(f"[tts] loading ChatterboxMultilingualTTS on {device}...", flush=True)
     t0 = time.time()
     with _checkpoints_onto_current_gpu(device):

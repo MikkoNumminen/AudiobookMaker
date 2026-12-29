@@ -10,6 +10,7 @@ when pydub built the combined PCM buffer in RAM).
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -104,6 +105,43 @@ def _concat_escape(path: Path) -> str:
     return str(path).replace("\\", "/").replace("'", r"'\''")
 
 
+def is_playable(path: str) -> bool:
+    """True when the whole file can be decoded."""
+    try:
+        return len(_load_audio_with_retry(path)) > 0
+    except Exception:
+        return False
+
+
+def can_decode() -> bool:
+    """False when ffmpeg is missing or blocked, or the disk is full. Then a
+    file that cannot be played says nothing about the file."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="abm_probe_") as folder:
+        probe = os.path.join(folder, "probe.mp3")
+        try:
+            AudioSegment.silent(200).export(probe, format="mp3").close()
+            return len(AudioSegment.from_file(probe)) > 0
+        except Exception:
+            return False
+
+
+def _remove_parts_left_behind(output_path: str) -> None:
+    """Delete "<output>.<process id>.part" files of runs that were cut off.
+
+    Windows refuses to delete one that an ffmpeg is still writing.
+    """
+    output = Path(output_path)
+    name = re.compile(re.escape(output.name) + r"\.\d+\.part")
+    try:
+        for path in output.parent.iterdir():
+            if name.fullmatch(path.name):
+                path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def combine_audio_files(
     input_paths: list[str],
     output_path: str,
@@ -149,6 +187,7 @@ def combine_audio_files(
     import shutil
     import tempfile
 
+    _remove_parts_left_behind(output_path)
     staging_dir = Path(tempfile.mkdtemp(prefix="abm_concat_"))
     part = part_path(output_path)
     try:

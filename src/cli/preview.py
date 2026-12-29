@@ -264,15 +264,17 @@ def run(args: argparse.Namespace) -> int:
             if message:
                 events.append(message)
 
-        engine.synthesize(
-            text=text,
-            output_path=tmp_path,
-            voice_id=voice_id,
-            language=language,
-            progress_cb=_on_progress,
-            voice_description=voice_description,
-            rate=rate,
-        )
+        from src.tts_engine import quick_failure
+        with quick_failure():
+            engine.synthesize(
+                text=text,
+                output_path=tmp_path,
+                voice_id=voice_id,
+                language=language,
+                progress_cb=_on_progress,
+                voice_description=voice_description,
+                rate=rate,
+            )
     except KeyboardInterrupt:
         _delete_temp(tmp_path)
         return EXIT_CANCELLED
