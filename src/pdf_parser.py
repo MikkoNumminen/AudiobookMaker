@@ -236,6 +236,21 @@ def _heading_positions(lines: list[str]) -> set[int]:
         end = i
         while end + 1 < len(lines) and lines[end + 1].strip():
             end += 1
+        here = _NUMBERED_RE.match(lines[i].strip())
+        if here and here[1]:
+            # The block above or below has the number before or after it.
+            above, below = i - 1, end + 1
+            while above >= 0 and not lines[above].strip():
+                above -= 1
+            while above > 0 and lines[above - 1].strip():
+                above -= 1
+            while below < len(lines) and not lines[below].strip():
+                below += 1
+            for j, step in ((above, -1), (below, 1)):
+                other = (_NUMBERED_RE.match(lines[j].strip())
+                         if 0 <= j < len(lines) else None)
+                if other and other[1] and int(other[1]) == int(here[1]) + step:
+                    return False
         return end - i <= 2 and lines[end].rstrip()[-1].isalnum()
 
     previous = -1  # the last line that is not blank
@@ -249,7 +264,10 @@ def _heading_positions(lines: list[str]) -> set[int]:
         if (starts_block and _looks_like_heading(line)
                 # The sentence goes on: a list item, or first words in capitals.
                 and not (follows.islower()
-                         and not _names_a_chapter(line.strip())
+                         and not (_names_a_chapter(line.strip())
+                                  # "Chapter 3, Section 7 of the Act lays"
+                                  and not re.match(r"\w+\s+\d+,\s+[^\W\d_]",
+                                                   line.strip()))
                          and not wraps_as_title(i))):
             found.add(i)
             if previous in found:
@@ -376,6 +394,7 @@ class _Line:
     size: float
     bold: bool
     block: int
+    bottom: float = 0.0  # from the lower edge of the page to the top of the line
     turn: tuple[int, int] = (1, 0)  # writing direction; (0, 0) is diagonal
 
 
@@ -387,14 +406,23 @@ _SUPERSCRIPTS = str.maketrans("0123456789-\u2212\u2013", "⁰¹²³⁴⁵⁶⁷�
 # A word, a stop, a year, "Smith's", "EU:n", "World War I" or "Vitamin C".
 _BEFORE_NOTE_RE = re.compile(
     r"(?:[^\W\d_]{3}|[.,;:!?\"'»”’)\]]|(?<!\d)(?:1\d|20)\d\d"
-    r"|['’]s|[A-ZÅÄÖ]{2,}:[^\W\d_]{1,4}|\b[A-ZÅÄÖ][^\W\d_]+\s[IVX]{1,5}"
+    r"|['’]s|[A-ZÅÄÖ]{2,}:[^\W\d_]{1,4}|\b[A-ZÅÄÖ][^\W\d_]+\s[IVX]{2,5}"
+    # One letter may be a quantity: "Then X² grows", "Heterogeneity I² was low".
+    r"|\b(?:War|Chapter|Part|Act|Scene|Book|Volume|Vol\.|Section|Phase|Group|Type"
+    r"|Luku|Osa|Kirja|Henry|Elizabeth|Charles|Louis|George|James|William|Richard"
+    r"|Edward|Mary|Napoleon|Francis|Philip|Frederick|Peter|Paul|Pius|Alexander"
+    r"|Nicholas|Catherine|Elisabet|Kaarle|Kustaa|Adolf|Eerik|Juhana|Aleksanteri"
+    r"|Nikolai|Katariina|Pietari|Paavali|Fredrik|Vilhelm|Henrik|Ludvig)\s[IVX]"
     r"|\b(?:[Vv]itami|[Hh]epatit)\w+\s[A-Z])\s*$")
-# The chemical elements that are written with a mass number, as in "¹⁴C".
+# The chemical elements that are written with a mass number, as in "¹⁴C". Those
+# that are words too (He, I, O, Be, Am) follow a verse number far more often.
 _ELEMENT_RE = re.compile(
-    r"(?:Pb|Sr|Cs|Co|Tc|Ra|Rn|Th|Pu|Am|Be|He|Li|Ca|Fe|Kr|Xe|[CNOHSUKPI])"
+    r"(?:Pb|Sr|Cs|Co|Tc|Ra|Rn|Th|Pu|Li|Ca|Fe|Kr|Xe|[CNHSUKP])"
     r"(?![^\W\d_]|\.\s)")
 _BEFORE_MINUTES_RE = re.compile(
-    r"\b(?:klo|kello|at|from|to|until)\s+\d{1,2}$", re.IGNORECASE)
+    # "from 10¹⁵ to 10²⁰" are powers.
+    r"\b(?:(?:klo|kello)\s+\d{1,2}|(?:at|from|to|until)\s+(?!(?:2|10)$)\d{1,2})$",
+    re.IGNORECASE)
 _BEFORE_POWER_RE = re.compile(r"\b(?:sin|cos|tan|cot|log|sec|yds?)$", re.IGNORECASE)
 _NOTE = r"(?:\d{1,3}|[a-z]|[*†‡]+)"
 # "3", "1,2", "3-5", "[4]", "a", "*".
@@ -418,7 +446,8 @@ def raised_digits(before: str, raised: str, after: str = "") -> str:
         if ((not before[-1:].strip() or before[-1:] in "([/-\u2013")
                 and _ELEMENT_RE.match(after)):
             return mark
-        if len(mark) == 2 and int(mark) < 60 and _BEFORE_MINUTES_RE.search(before):
+        if (len(mark) == 2 and int(mark) < 60 and int(mark) % 5 == 0
+                and _BEFORE_MINUTES_RE.search(before)):
             return f" {mark}"
     power = _POWER_RE.fullmatch(mark)
     if power and _BEFORE_POWER_RE.search(before):
@@ -454,7 +483,7 @@ def _page_lines(page) -> list[_Line]:
             lines.append(_Line(
                 text, x0, y0, x1, widest["size"],
                 all(s["flags"] & _BOLD for s in line["spans"] if s["text"].strip()),
-                number,
+                number, page.rect.height - y0,
                 (tuple(round(d) for d in line["dir"])
                  if max(map(abs, line["dir"])) > 0.99 else (0, 0)),
             ))
@@ -464,7 +493,11 @@ def _page_lines(page) -> list[_Line]:
 def _is_letter_spaced(text: str) -> bool:
     """True for "C H A P T E R": the printer set the letters far apart."""
     words = text.split()
-    return len(words) >= 4 and sum(len(w) == 1 for w in words) >= 0.8 * len(words)
+    letters = "".join(c for c in text if c.isalpha()).upper()
+    return (len(words) >= 4 and sum(len(w) == 1 for w in words) >= 0.8 * len(words)
+            # A row of digits, or "A B C D" above the columns of a table, is not.
+            and len(letters) > 0.6 * len("".join(words))
+            and letters not in "ABCDEFGHIJKLMNOPQRSTUVWXYZÅÄÖ")
 
 
 def _corner(line: dict) -> tuple[int, int]:
@@ -520,6 +553,10 @@ def _numbers_beside(lines: list[_Line]) -> list[_Line]:
         values = [int(ln.text) for ln in side]
         steps = Counter(b - a for a, b in zip(values, values[1:]))
         step, times = steps.most_common(1)[0] if steps else (0, 0)
+        # The rows of a ranking or an exam start with a capital, prose does not.
+        if step == 1 and (sum(ln.text.lstrip()[:1].islower() for ln in text)
+                          < 0.4 * len(text)):
+            continue
         if step not in (1, 5, 10) or times < max(2, 0.9 * (len(values) - 1)):
             continue
         rows = sum(side[0].y0 - 2 <= y <= side[-1].y0 + 2 for y in heights)
@@ -613,7 +650,7 @@ _MONTH = (
     r"november|december|(?:tammi|helmi|maalis|huhti|touko|kesä|heinä|elo|syys|"
     r"loka|marras|joulu)kuuta)")
 _DATE_RE = re.compile(
-    r"\d{4}-\d\d-\d\d|\d{1,2}[./]\d{1,2}(?:[./]\d{2,4}|\.|$)"
+    r"\d{4}-\d\d-\d\d|\d{1,2}\.\d{1,2}(?:\.\d{2,4}|\.|$)|\d{1,2}/\d{1,2}/\d{2,4}"
     rf"|\d{{1,2}}(?:\.|st|nd|rd|th)?\s+{_MONTH}\b|\b{_MONTH}\s+\d{{1,2}}\b",
     re.IGNORECASE)
 
@@ -698,6 +735,11 @@ def _drop_page_furniture(pages: list[tuple[int, list[_Line]]]) -> None:
     at_edge = {id(ln) for apart, other in edges.values() for ln in apart + other}
     inside = Counter(words(ln) for _num, lines in pages for ln in lines
                      if id(ln) not in at_edge)
+    inside_sizes: dict[str, list[float]] = {}
+    for _num, lines in pages:
+        for ln in lines:
+            if id(ln) not in at_edge:
+                inside_sizes.setdefault(words(ln), []).append(ln.size)
     titles = {words(ln) for _num, lines in pages for ln in lines
               if ln.size > 1.3 * body_size}
     labels = {id(ln) for _num, lines in pages for a, b in zip(lines, lines[1:])
@@ -708,7 +750,12 @@ def _drop_page_furniture(pages: list[tuple[int, list[_Line]]]) -> None:
         if id(line) in labels or text[-1:] == ",":  # "Dear Father,"
             return False
         if (any(c.isalpha() for c in text)
-                and 0 < len(seen.get(words(line), ())) < inside[words(line)]):
+                and 0 < len(seen.get(words(line), ())) < sum(
+                    0.9 < size / line.size < 1.1
+                    for size in inside_sizes.get(words(line), ()))
+                # The header of a play named after a speaker keeps its place.
+                and len({n for n, ln in seen[words(line)]
+                         if abs(ln.y0 - line.y0) < 2}) < 5):
             return False  # a refrain or a speaker, mostly inside the pages
         large = line.size > 1.15 * body_size
         if _MARKED_PAGE_NUMBER_RE.match(text) or text == str(num):
@@ -724,14 +771,20 @@ def _drop_page_furniture(pages: list[tuple[int, list[_Line]]]) -> None:
                       else _LARGE_REPEATS if large else _REPEATS)
             in_text_size = line.size >= 0.93 * body_size and "<" not in key
             if (in_text_size and text[-1] in ".,;:!?\"'”’»"
-                    and words(line) not in titles):
+                    and words(line) not in titles
+                    # "Annual report, Example Ltd." at the top of the page
+                    and not (is_apart and line.y0 < line.bottom
+                             and len({n for n, ln in same if n in near
+                                      and abs(ln.y0 - line.y0) < 2}) >= _REPEATS)):
                 needed = _SENTENCE_REPEATS
             if len(near) < needed:
                 continue
             # A signature ends a letter wherever that ends. A header or footer
             # stands at the same height on every page.
             level = {n for n, ln in same
-                     if n in near and abs(ln.y0 - line.y0) < body_size}
+                     if n in near and min(
+                         abs(ln.y0 - line.y0),
+                         abs(ln.bottom - line.bottom)) < body_size}
             if in_text_size and not large and len(level) < _REPEATS:
                 continue
             # The chapter's own heading, repeated above its text and above its
@@ -856,7 +909,8 @@ def _split_footnotes(
             gap = run[0].y0 - max(
                 (ln.y0 for ln in column if ln.y0 < run[0].y0), default=0)
             if (above >= 3 and above == len(column)
-                    and gap > 1.25 * _line_distance(column)):
+                    # With double line spacing the notes stand closer.
+                    and gap > 1.25 * min(_line_distance(column), 1.3 * body_size)):
                 notes += run
                 continue
         text += run
@@ -864,7 +918,7 @@ def _split_footnotes(
 
 
 _CONTENTS_TITLE_RE = re.compile(
-    r"\s*(?:table of contents|contents|sisällys(?:luettelo)?"
+    r"\s*(?:table of contents|contents|sisällys(?:luettelo)?|sisältö|innehåll|inhalt"
     r"|list of (?:figures|tables))\s*$", re.IGNORECASE)
 
 
@@ -1267,7 +1321,9 @@ def parse_pdf(
                 pages = _best_of(own, pages, own_text)
             readable = {num for num, _lines in pages}
             unread = [num for num in unread if num not in readable]
-    unread = [num for num in unread if num not in own_text]
+    stamped = {num for num, lines in pages if all(
+        ln.size < 10 and (ln.y0 < 72 or ln.bottom < 90) for ln in lines)}
+    unread = [num for num in unread if num not in own_text or num in stamped]
 
     chapters = name_only_chapter(
         _split_into_chapters(_pages_to_text(pages)), metadata.title)

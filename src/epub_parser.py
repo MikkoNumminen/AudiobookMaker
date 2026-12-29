@@ -94,7 +94,13 @@ def _is_marker(tag: Tag) -> bool:
         return True
     if "noteref" in kinds:
         # A word that opens an explanation has the same label.
-        return bool(NOTE_MARK_RE.fullmatch(tag.get_text("", strip=True)))
+        text = tag.get_text("", strip=True)
+        before = tag.previous_sibling
+        glued = isinstance(before, NavigableString) and before[-1:].strip()
+        return bool((glued and glued not in "([\u201c\u2018\"'\u2014\u2013-/")
+                    or NOTE_MARK_RE.fullmatch(text)
+                    or not re.search(r"[^\W\d_]{2}", text)
+                    or _NOTE_LABEL_RE.fullmatch(text))
     classes = tag.get("class") or []
     return (any(c.lower() in _PAGE_NUMBER_CLASSES for c in classes)
             and len(tag.get_text("", strip=True)) < 12)
@@ -119,6 +125,14 @@ def _is_note_link(tag: Tag, before: str) -> bool:
     return not any(c.isalpha() for c in text) or raised_digits(before, text) == ""
 
 
+_CHAPTER_WORD_RE = re.compile(
+    r"\b(?:chapter|part|book|section|luku|osa|kirja)$", re.IGNORECASE)
+# "xii", "note 1", "fn 3"
+_NOTE_LABEL_RE = re.compile(
+    r"(?=[ivxlc])(?:x[cl]|l?x{0,3})(?:i[xv]|v?i{0,3})"
+    r"|\W*(?:note|fn|viite)\.?\s*\d+\W*", re.IGNORECASE)
+
+
 def _needs_space(node) -> bool:
     """True where only the book's style sheet keeps two pieces of text apart.
 
@@ -135,7 +149,11 @@ def _needs_space(node) -> bool:
         return False
     if not isinstance(node, Tag):
         return before.name == "a" and left.isdigit() and right[0].isupper()
+    # "CH" and "APTER", "19" and "18" are parts of one word or number.
+    one_word = (left[-1].isupper() and right[0].isupper()
+                or left[-1].isdigit() and right[0].isdigit())
     return (before.name == node.name and len(left) > 1
+            and (not one_word or bool(_CHAPTER_WORD_RE.search(left)))
             and any(parent.name in _HEADING_TAGS for parent in node.parents))
 
 
