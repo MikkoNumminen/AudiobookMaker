@@ -626,8 +626,9 @@ _MARKED_PAGE_NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 _ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}
-# A contents line: "The Mill ........ 12".
-_CONTENTS_LINE_RE = re.compile(r"(?:\.{4,}|(?:\. ){3,}|…{2,})[\s.]*\d+\s*$")
+# A contents line: "The Mill ........ 12". Exactly four dots: with "or more", a
+# line of 3000 dots took minutes.
+_CONTENTS_LINE_RE = re.compile(r"(?:\.{4}|(?:\. ){3}|…{2,})[\s.]*\d+\s*$")
 # A line at a page edge is a header or footer when this many pages near each
 # other have it. A line in larger letters, or one that is not set apart from
 # the text, needs more: "No." starts many pages of a novel.

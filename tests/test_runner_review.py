@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import sys
+import time
 import types
 
 import pytest
@@ -281,3 +282,43 @@ def test_parts_are_found_in_every_folder_used_lately(tmp_path, monkeypatch):
         [str(tmp_path / "a"), "Z:\\not there", str(tmp_path / "b")]))
     found = gca._folders_with_chunks(tmp_path / "now" / "book")
     assert {p.parent.name for p in found} == {"a", "b"}
+
+
+# ---------------------------------------------------------------- final check
+
+
+def test_a_cut_off_part_is_tried_again_when_its_retries_failed(run):
+    """The first take is far too short, and then the engine breaks down."""
+    class Breaks(_Engine):
+        def generate(self, text, **kwargs):
+            wav = super().generate(text, **kwargs)
+            if text.startswith("Ensimmäinen"):
+                if sum(t == text for t, _on in self.calls) > 1:
+                    raise RuntimeError("out of order")
+                wav.shape = (1, self.sr)
+            return wav
+
+    assert run(Breaks()) == 0
+    engine = _Engine()
+    assert run(engine) == 0
+    assert [t[:11] for t, _on in engine.calls] == ["Ensimmäinen"]
+
+
+def test_a_short_contents_list_does_not_silence_the_text_after_it():
+    contents = "\n".join(f"Chapter {i} ........ {i * 7}" for i in range(1, 4))
+    assert gca._skip_reason(contents) == "table of contents"
+    prose = "The old mill stood by the river, and nobody had used it. " * 30
+    assert gca._skip_reason(f"{contents}\n{prose}\n{prose}") is None
+
+
+@pytest.mark.parametrize("dots", [".", ". "])
+def test_a_long_dotted_line_takes_no_time(dots):
+    from src import pdf_parser
+    line = "Name " + dots * 3000 + "end"
+    begin = time.perf_counter()
+    assert gca._skip_reason(line) is None
+    assert not pdf_parser._CONTENTS_LINE_RE.search(line)
+    assert time.perf_counter() - begin < 2
+    for rule in (gca._CONTENTS_LINE_RE, pdf_parser._CONTENTS_LINE_RE):
+        assert rule.search("The Mill " + dots * 9 + " 12")
+        assert not rule.search("The Mill" + "." * 3 + " 12")

@@ -578,7 +578,8 @@ def _work_folder(out_dir: Path, stem: str) -> Path:
     return folder
 
 
-_CONTENTS_LINE_RE = re.compile(r"(?:\.{4,}|(?:\. ){3,}|…{2,})[\s.]*\d+\s*$")
+# Exactly four dots: with "or more", a line of 3000 dots took minutes.
+_CONTENTS_LINE_RE = re.compile(r"(?:\.{4}|(?:\. ){3}|…{2,})[\s.]*\d+\s*$")
 
 
 def _skip_reason(content: str) -> str | None:
@@ -586,10 +587,12 @@ def _skip_reason(content: str) -> str | None:
     if not any(c.isalnum() for c in content):
         return "no text"
     # Dots and then a page number, on several lines. One "...." in a story
-    # whose paragraph is a single line is no contents page.
+    # whose paragraph is a single line is no contents page. Nor is a short list
+    # of contents with a few long paragraphs after it: count letters too.
     lines = [line for line in content.splitlines() if line.strip()]
-    entries = sum(1 for line in lines if _CONTENTS_LINE_RE.search(line))
-    if entries >= 3 and entries > len(lines) / 2:
+    entries = [line for line in lines if _CONTENTS_LINE_RE.search(line)]
+    if (len(entries) >= 3 and len(entries) > len(lines) / 2
+            and sum(map(len, entries)) > sum(map(len, lines)) / 2):
         return "table of contents"
     # Letters in runs of five or more, over the whole section: a title set with
     # wide letter spacing, or a text full of "I" and "a", is no broken text.
@@ -3852,6 +3855,7 @@ def _run() -> int:
                 # fragment that rambles is still re-rolled, while a genuinely
                 # brief short sentence is left alone.
                 best_wav, best_audio_s, best_dt = wav, audio_s, kept_dt
+                gave_up = False
                 for attempt in range(1, retry_budget + 1):
                     if _ratio_badness(best_audio_s, chunk_chars) == 0.0:
                         break
@@ -3874,6 +3878,7 @@ def _run() -> int:
                         print(f"[warn] ch{pos:02d} chunk{chi:04d}: re-roll "
                               f"failed ({exc}); keeping the best take so far",
                               flush=True)
+                        gave_up = True
                         break
                     retries_used = attempt
                     # always charge the wall-clock
@@ -3898,12 +3903,14 @@ def _run() -> int:
                         continue
                     print(
                         f"[warn] ch{pos:02d} chunk{chi:04d} STILL {kind} "
-                        f"after {MIN_AUDIO_MAX_RETRIES} retries "
+                        f"after {retries_used} retries "
                         f"(s_per_char={ratio:.4f}); shipping best attempt "
                         f"— text: {chunk_text[:60]!r}",
                         flush=True,
                     )
-                    accepted_now.append(keys[chi])
+                    # A fault cut the tries short: the next run tries again.
+                    if not gave_up:
+                        accepted_now.append(keys[chi])
                 elif not retry_budget and _ratio_badness(
                     best_audio_s, chunk_chars
                 ) > 0.0:
