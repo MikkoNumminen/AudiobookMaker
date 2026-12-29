@@ -790,6 +790,9 @@ def _run_inprocess(
         return EXIT_CANCELLED
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)
+        if json_mode:
+            print_event(ProgressEvent(kind="error", raw_line=str(exc)),
+                        json_mode=True, quiet=quiet)
         return EXIT_INTERNAL
 
     return result_code
@@ -959,6 +962,9 @@ def _run_chatterbox_marked(
         return EXIT_CANCELLED
     except Exception as exc:
         print(f"Unexpected error: {exc}", file=sys.stderr)
+        if json_mode:
+            print_event(ProgressEvent(kind="error", raw_line=str(exc)),
+                        json_mode=True, quiet=quiet)
         return EXIT_INTERNAL
     finally:
         plan.cleanup()

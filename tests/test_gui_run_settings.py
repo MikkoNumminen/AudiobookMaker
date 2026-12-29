@@ -510,6 +510,15 @@ def test_continue_follows_the_folder_to_its_new_place(app, tmp_path):
     assert seen == [(str(new_place / "old.mp3"), str(new_place))]
 
 
+def test_continue_works_while_the_part_length_is_empty(app, tmp_path):
+    _failed_job(tmp_path)
+    app._chunk_chars_var.set("")
+    with patch.object(app, "_on_convert_click") as convert:
+        app._on_continue_click()
+    convert.assert_called_once()
+    assert app._chunk_chars() == 300
+
+
 def test_continue_is_hidden_during_another_run(app, tmp_path):
     _failed_job(tmp_path)
     app._refresh_resume_affordance(reload=True)

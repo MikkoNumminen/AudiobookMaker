@@ -569,6 +569,15 @@ Status values: `open`, `fixed`, `dropped`.
     be installed too.
   - One log line is Finnish in the English window when the visible installer
     starts.
+  - Convert saves every setting the window shows, also one that another window
+    has changed since. Saving on close keeps the other window's value.
+  - A Continue that the checks of Convert refuse (no engine, no space) leaves
+    the book of the unfinished job in the window.
+  - When the drive with the finished parts is away, a folder with the parts of
+    another book whose name starts with the same 24 letters is accepted, and
+    the job starts from zero there.
+  - One MP3 per chapter of a book with a very long name can still pass the
+    path length that Windows programs open.
 - **Fix idea:** keep the text of the Text tab in a file next to `config.json`
   before the update starts. Writing it must never stop the update, and the
   file has to go when the update fails.

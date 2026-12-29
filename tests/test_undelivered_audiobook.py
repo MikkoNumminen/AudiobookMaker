@@ -74,7 +74,9 @@ def test_the_folders_used_lately_are_remembered(tmp_path, monkeypatch):
 def test_a_long_name_leaves_a_path_windows_can_open(tmp_path):
     path = so.suggest_output_path("pdf", "n" * 240 + ".pdf", tmp_path)
     assert len(os.path.abspath(path)) <= 259 - len("_sample_99")
-    assert path.endswith("n.mp3")
+    # The end of the name is cut, so the volumes of a series need a mark.
+    other = so.suggest_output_path("pdf", "n" * 240 + "2.pdf", tmp_path)
+    assert path != other and os.path.basename(path).startswith("nnn")
 
 
 def test_fresh_leaves_out_the_kept_chunks(tmp_path, monkeypatch):

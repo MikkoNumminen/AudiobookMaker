@@ -802,7 +802,7 @@ Event kinds:
 | `full_done` | All chapters merged into the final MP3 |
 | `done` | Synthesis complete; `output_path` is set |
 | `skipped` | `--overwrite skip` short-circuited the run because `output_path` already existed; no synthesis happened, `output_path` is set to the existing file |
-| `error` | The run failed; `raw_line` has the message. The exit code is 4 |
+| `error` | The run failed; `raw_line` has the message. The exit code is 4, or 5 for an unexpected error |
 | `exit` | Subprocess exited; `returncode` is set |
 
 The `done` event carries the final output path:

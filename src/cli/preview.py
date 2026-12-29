@@ -317,6 +317,9 @@ def run(args: argparse.Namespace) -> int:
     except Exception as exc:
         _delete_temp(tmp_path)
         print(f"Playback error: {exc}", file=sys.stderr)
+        if json_mode:
+            print_event(ProgressEvent(kind="error", raw_line=str(exc)),
+                        json_mode=True, quiet=False)
         return EXIT_RUNTIME
     finally:
         _delete_temp(tmp_path)

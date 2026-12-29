@@ -202,7 +202,10 @@ def suggest_output_path(
         room = max(24, 259 - len(os.path.abspath(base_dir)) - 1 - 16)
         stem = Path(pdf_path).stem
         if len(stem) > room:
-            stem = stem[:room].rstrip(" .")
+            # Two volumes may differ only at the end that is cut off.
+            mark = hashlib.sha256(
+                stem.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+            stem = f"{stem[:room - 9].rstrip(' .')}_{mark}"
         return str(base_dir / f"{stem}.mp3")
     n = 1
     while True:
@@ -265,11 +268,21 @@ def _write_unfinished(
 FINISHED_FILE = ".abm_finished.json"
 
 
+def _book_mark(book: str) -> Optional[list[int]]:
+    """Changes when the file *book* is written again."""
+    try:
+        info = os.stat(book)
+    except OSError:
+        return None
+    return [info.st_size, info.st_mtime_ns]
+
+
 def finished_files(folder: Path, book: str) -> list[str]:
     """The files of the audiobook of *book* that was finished in *folder*."""
     try:
         record = json.loads((folder / FINISHED_FILE).read_text(encoding="utf-8"))
-        if record["book"] == os.path.normcase(os.path.abspath(book)):
+        if (record["book"] == os.path.normcase(os.path.abspath(book))
+                and record["mark"] and record["mark"] == _book_mark(book)):
             return [str(name) for name in record["files"]]
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -542,6 +555,8 @@ def run_inprocess_synthesis(
     from src.tts_engine import make_again
 
     folder_lock = None
+    # Before the book is read: a change during the run makes it another book.
+    mark = _book_mark(request.pdf_path) if request.pdf_path else None
     again = make_again.set(request.fresh)
     try:
         engine = get_engine(request.engine_id)
@@ -699,7 +714,8 @@ def run_inprocess_synthesis(
             if source and made:
                 try:
                     (out_dir / FINISHED_FILE).write_text(
-                        json.dumps({"book": source, "files": made}),
+                        json.dumps({"book": source, "files": made,
+                                    "mark": mark}),
                         encoding="utf-8")
                 except OSError:
                     pass
@@ -1087,9 +1103,10 @@ def build_chatterbox_runner(
         earlier_dirs = [str(default_out_dir)]
         if request.text_override is None:
             earlier_dirs = _earlier_output_dirs(out_dir, default_out_dir)
-            if pdf_path:
-                name = Path(pdf_path).stem
-                kept = keep_undelivered(out_dir / (name.rstrip(" .") or "book"), name)
+            if request.pdf_path and (pdf_path or text_path):
+                name = Path(request.pdf_path).stem
+                work = Path(pdf_path or text_path).stem.rstrip(" .") or "book"
+                kept = keep_undelivered(out_dir / work, name)
                 if kept is not None:
                     notes.append(f"An earlier audiobook of this file was never "
                                  f"copied out of its work folder. It is now "

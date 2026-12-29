@@ -16,6 +16,7 @@ Uses CustomTkinter for a modern look with dark/light mode support.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import queue
@@ -660,13 +661,17 @@ def _one_line(message: str) -> str:
     return first if len(first) <= 90 else f"{first[:89].rstrip()}…"
 
 
-def _has_parts_of(folder: str, book: Optional[str]) -> bool:
-    """Does *folder* hold a work folder with finished parts of *book*? None is
-    typed text."""
+def _has_parts_of(folder: str, book: Optional[str], text: str = "") -> bool:
+    """Does *folder* hold a work folder with finished parts of *book*, or of the
+    typed *text* when that is None?"""
     def key(name: str) -> str:
         return "".join(c for c in name.lower() if c.isalnum())[:24]
 
-    wanted = key(Path(book).stem) if book else "abmtext"
+    if not book:
+        digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:16]
+        return bool(folder) and os.path.isdir(
+            os.path.join(folder, f"abm_text_{digest}", ".chunks"))
+    wanted = key(Path(book).stem)
     try:
         return any(key(p.name).startswith(wanted) and (p / ".chunks").is_dir()
                    for p in Path(folder).iterdir()) if folder else False
@@ -4718,7 +4723,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
                 self._pending_ready_chars = state.text_chars or None
         # The job's own values, for this run only. The user may have chosen
         # others for the next book.
-        chosen = self._ref_audio_var.get(), self._chunk_chars_var.get()
+        chosen = self._ref_audio_var.get(), self._chunk_chars()
         self._ref_audio_var.set(state.reference_audio or "")
         if state.chunk_chars:
             self._chunk_chars_var.set(state.chunk_chars)
@@ -4772,7 +4777,7 @@ class UnifiedApp(SynthMixin, UpdateMixin, ctk.CTk):
         if state.out_dir and os.path.isdir(state.out_dir):
             folder = picked if os.path.isdir(picked) else state.out_dir
             return os.path.join(folder, os.path.basename(saved)), state.out_dir
-        if _has_parts_of(picked, state.pdf_path):
+        if _has_parts_of(picked, state.pdf_path, state.input_text or ""):
             return os.path.join(picked, os.path.basename(saved)), picked
         return None, None
 

@@ -246,9 +246,15 @@ def test_a_finished_book_is_known_without_reading_it_again(engine, tmp_path):
 
     folder = tmp_path / "out"
     book = str(tmp_path / "scan.pdf")
+    Path(book).write_bytes(b"a scan")
     _run(tmp_path, chapters=("one", "* * *"), pick_folder=False,
          output_path=str(folder), pdf_path=book)
     assert _is_finished(str(folder), "per-chapter", book)
+    Path(book).write_bytes(b"a scan with one more page")
+    assert not _is_finished(str(folder), "per-chapter", book)
+    Path(book).write_bytes(b"a scan")
+    _run(tmp_path, chapters=("one", "* * *"), pick_folder=False,
+         output_path=str(folder), pdf_path=book)
     assert not _is_finished(str(folder), "per-chapter", str(tmp_path / "b.pdf"))
     next(folder.glob("*.mp3")).unlink()
     assert not _is_finished(str(folder), "per-chapter", book)
