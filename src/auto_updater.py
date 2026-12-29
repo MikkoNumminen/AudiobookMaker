@@ -1011,7 +1011,9 @@ def apply_update(installer_path: Path, expected_version: str = "") -> None:
         '>"%RESULT%" echo {"exit_code": %EXITCODE%}',
         'if not exist "%APPEXE%" echo [%date% %time%] ERROR: app exe missing after install >> "%LOG%"',
         'echo [%date% %time%] Launching app... >> "%LOG%"',
-        'start "" "%APPEXE%"',
+        # --installed: open also when the exit code could not be written above
+        # and the file still says that the update is running.
+        'start "" "%APPEXE%" --installed',
         'echo [%date% %time%] Done. >> "%LOG%"',
         'del "%~f0"',
     ]

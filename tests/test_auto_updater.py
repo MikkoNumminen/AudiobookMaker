@@ -1439,6 +1439,9 @@ class TestApplyUpdateClosesOrphans:
         assert 'set "EXITCODE=%ERRORLEVEL%"' in bat, bat
         assert '>"%RESULT%" echo {"exit_code": %EXITCODE%}' in bat, bat
         assert bat.index("EXITCODE") < bat.index('start "" "%APPEXE%"')
+        # If that write fails, the file still says "running", and an app
+        # started without --installed would close at once.
+        assert 'start "" "%APPEXE%" --installed' in bat, bat
 
 
 @pytest.mark.skipif(
