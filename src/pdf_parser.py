@@ -15,6 +15,7 @@ import threading
 import unicodedata
 import os
 import re
+import shutil
 import sys
 import tempfile
 from collections import Counter
@@ -768,12 +769,37 @@ def _hide_ocr_console_windows() -> None:
     import ocrmypdf.subprocess as sp
 
     flags = subprocess.CREATE_NO_WINDOW
-    sp.subprocess_run = functools.partial(subprocess.run, creationflags=flags)
+
+    def run(args, *more, **kwargs):
+        _note_ocr_folder(args)
+        return subprocess.run(args, *more, creationflags=flags, **kwargs)
+
+    sp.subprocess_run = run
     sp.Popen = functools.partial(subprocess.Popen, creationflags=flags)
 
 
 # ocrmypdf runs one job at a time in a process.
 _OCR_LOCK = threading.Lock()
+# Where the running job keeps its page pictures.
+_ocr_folder: Path | None = None
+
+
+def _note_ocr_folder(args) -> None:
+    global _ocr_folder
+    for arg in args:
+        for folder in Path(str(arg)).parents:
+            if folder.name.startswith("ocrmypdf.io."):
+                _ocr_folder = folder
+                return
+
+
+def discard_ocr_pages() -> None:
+    """Delete the running job's page pictures, for a process that now ends.
+
+    Files that Tesseract has open stay, and go at a later start of the app.
+    """
+    if _ocr_folder is not None and ocr_is_running():
+        shutil.rmtree(_ocr_folder, ignore_errors=True)
 
 
 def ocr_is_running() -> bool:

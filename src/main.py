@@ -91,8 +91,9 @@ def main() -> None:
     # The window is closed. Python would now wait until text recognition has
     # read every page that is left of a scanned book, for minutes, as a process
     # nobody can see.
-    from src.pdf_parser import ocr_is_running
+    from src.pdf_parser import discard_ocr_pages, ocr_is_running
     if ocr_is_running():
+        discard_ocr_pages()
         release()
         logging.shutdown()
         os._exit(0)

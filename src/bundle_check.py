@@ -9,6 +9,7 @@ programs with ``--check-bundle <file>`` and stops when a line says FAIL.
 
 from __future__ import annotations
 
+import io
 import tempfile
 import traceback
 from pathlib import Path
@@ -32,24 +33,37 @@ def _check_piper() -> None:
 
 
 def _check_ocr() -> None:
-    """Read one page that is only a picture of a word, in both languages."""
+    """Read pages that are only a picture of a word, in both languages.
+
+    In the two forms scanners make that need more than the plain reader: with
+    a colour profile, and as JPEG 2000.
+    """
     import fitz
+    from PIL import Image, ImageCms
 
     from src.pdf_parser import parse_pdf
 
     with fitz.open() as doc:
         doc.new_page().insert_text((72, 200), _OCR_WORD, fontsize=48)
-        picture = doc[0].get_pixmap(dpi=150)
+        pixmap = doc[0].get_pixmap(dpi=150)
+    picture = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    streams = []
+    for form, more in (("JPEG", {"icc_profile": profile}), ("JPEG2000", {})):
+        buffer = io.BytesIO()
+        picture.save(buffer, form, **more)
+        streams.append(buffer.getvalue())
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         scan = Path(folder) / "scan.pdf"
         with fitz.open() as doc:
-            page = doc.new_page()
-            page.insert_image(page.rect, pixmap=picture)
+            for stream in streams:
+                page = doc.new_page()
+                page.insert_image(page.rect, stream=stream)
             doc.save(str(scan))
         for language in ("eng", "fin"):
             text = parse_pdf(scan, ocr_language=language,
                              ocr_cache_dir=Path(folder)).full_text
-            if _OCR_WORD not in text.upper():
+            if text.upper().count(_OCR_WORD) != len(streams):
                 raise RuntimeError(f"OCR ({language}) read {text!r}")
 
 

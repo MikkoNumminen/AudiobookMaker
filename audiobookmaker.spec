@@ -183,7 +183,6 @@ excludes = [
     'PIL.ImImagePlugin',
     'PIL.ImtImagePlugin',
     'PIL.IptcImagePlugin',
-    'PIL.Jpeg2KImagePlugin',
     'PIL.McIdasImagePlugin',
     'PIL.MicImagePlugin',
     'PIL.MpegImagePlugin',
@@ -442,7 +441,6 @@ _onnxruntime_unused_paths = (
 _pil_unused_binaries = (
     'pil/_avif.',     # 7.6 MB — AVIF format
     'pil/_webp.',     # WebP — no WebP assets in the app
-    'pil/_imagingcms.',  # ICC color profile management (printing)
 )
 
 _unused_path_needles = _piper_unused_paths + _onnxruntime_unused_paths

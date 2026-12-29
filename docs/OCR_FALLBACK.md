@@ -109,8 +109,10 @@ Two storage modes:
   de-dupe works; survival across reboots is at the OS's discretion (most
   Windows installs sweep temp dirs occasionally).
 
-There is no eviction logic. Deleting the cache file or the cache
-directory simply forces the next run to re-OCR — safe at any time.
+The app deletes results in the temp dir that are older than 14 days when
+it starts. A cache directory that was passed in is never cleaned. Deleting
+the cache file or the cache directory simply forces the next run to re-OCR,
+which is safe at any time.
 
 ## 6. Failure modes and graceful degradation
 
@@ -257,9 +259,10 @@ Tesseract; CPU-core count helps but doesn't change the order of
 magnitude.
 
 Disk-side: ocrmypdf writes intermediate PNGs into the OS temp dir.
-Rough order of magnitude: ~1-2 MB per scanned page, so a 1000-page
-source can land 1-2 GB of scratch in TEMP before the OCR'd output is
-finalised. If `TEMP` is on a small partition, set `TMPDIR` to a
+Rough order of magnitude: up to 30 MB per scanned page, so a 1000-page
+source can take tens of GB in TEMP before the OCR'd output is finalised.
+Closing the app during OCR deletes these pictures; any that Tesseract still
+has open go at a start of the app two days later or more. If `TEMP` is on a small partition, set `TMPDIR` to a
 roomier location BEFORE invoking `parse_pdf`. Cache files in
 `.local/ocr/cache/<sha256>.pdf` add another source-PDF's worth of
 disk (~the same size as the input).

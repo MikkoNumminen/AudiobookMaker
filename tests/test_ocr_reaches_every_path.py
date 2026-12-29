@@ -172,9 +172,11 @@ def test_specs_carry_what_ocr_and_piper_import(spec):
     excluded = text[text.index("excludes = ["):]
     excluded = excluded[:excluded.index("\n]")]
     for module in ("rich", "markdown_it", "mdurl", "Pygments", "PIL",
-                   "PIL.GifImagePlugin", "PIL.TiffImagePlugin"):
+                   "PIL.GifImagePlugin", "PIL.TiffImagePlugin",
+                   "PIL.Jpeg2KImagePlugin"):
         assert f"    '{module}'," not in excluded, module
     assert "'numpy._core._exceptions'" in text
+    assert "'pil/_imagingcms.'" not in text  # pictures with a colour profile
     assert "collect_all('ocrmypdf')" in text
     # Its plugins must not be both in the archive and on disk.
     assert "datas += _ocr_datas" in text and "datas += _all_ocr" not in text
@@ -226,3 +228,18 @@ def test_the_command_line_converts_a_fully_scanned_pdf(ocr, tmp_path, monkeypatc
     code = cli.main(["convert", str(path), "--engine", "edge",
                      "--output", str(tmp_path / "out.mp3")])
     assert (code, started) == (0, [1])
+
+
+def test_closing_the_app_deletes_the_running_jobs_pages(tmp_path, monkeypatch):
+    from src import pdf_parser
+
+    folder = tmp_path / "ocrmypdf.io.abc"
+    folder.mkdir()
+    (folder / "000001.png").write_bytes(b"x")
+    monkeypatch.setattr(pdf_parser, "_ocr_folder", None)
+    pdf_parser._note_ocr_folder(["tesseract", "-l", "fin", folder / "000001.png"])
+    pdf_parser.discard_ocr_pages()
+    assert folder.exists()  # nothing is being read
+    with pdf_parser._OCR_LOCK:
+        pdf_parser.discard_ocr_pages()
+    assert not folder.exists()
