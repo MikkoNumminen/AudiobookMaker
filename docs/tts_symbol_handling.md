@@ -96,8 +96,9 @@ of a chapter collapses, the median follows the wreckage and Pass R goes
 quiet; but a collapse that severe puts the chunks under the absolute
 floor, where the per-chunk guard is still watching.
 
-Pass R also refuses to guess. Under `MEDIAN_SWEEP_MIN_CHUNKS` there is
-no meaningful median, so it does nothing rather than re-roll good audio.
+A chapter under `MEDIAN_SWEEP_MIN_CHUNKS` has no meaningful median. It is
+compared with the chapters before it, or with the usual rate of the same
+voice in earlier conversions. When neither is known, Pass R does nothing.
 And if more than `MEDIAN_SWEEP_MAX_FRACTION` of a chapter is below the
 line, the cause is the text or the voice rather than bad luck — it fixes
 the worst offenders, ships the rest, and **says so in the log**, because
