@@ -302,6 +302,22 @@ def test_sweep_honours_a_stop_request(sweep_env):
     assert engine.calls == []
 
 
+@pytest.mark.parametrize("breaks", [False, True])
+def test_a_chunk_is_done_only_when_its_rerolls_ran(sweep_env, monkeypatch, breaks):
+    chunks_dir, texts, _saved, keys = sweep_env
+    done = []
+
+    def reroll(*args):
+        if breaks:
+            raise gca._ChunkFailed("out of order")
+        return _FakeWav(5), 5.0, 0.0
+
+    monkeypatch.setattr(gca, "_generate_chunk_or_fail", reroll)
+    gca._run_median_sweep(_FakeEngine([]), chunks_dir, 1, texts, keys, "fi",
+                          None, on_settled=done.append)
+    assert done == ([] if breaks else [keys[5]])
+
+
 def test_sweep_does_nothing_on_a_healthy_chapter(tmp_path, monkeypatch):
     chunks_dir = tmp_path / ".chunks"
     chunks_dir.mkdir()

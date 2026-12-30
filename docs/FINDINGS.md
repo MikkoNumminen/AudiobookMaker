@@ -56,8 +56,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-023 | fixed | runner | A failed write of `.progress.json` ends the whole conversion |
 | F-024 | fixed | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
 | F-025 | open | auto-update | Smaller leftovers from the 2026-12-27 auto-update review |
-| F-026 | open | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
-| F-027 | open | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
+| F-026 | fixed | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
+| F-027 | fixed | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
 | F-028 | open | voice packs | Adapters trained with the old loss should be trained again |
 | F-029 | open | OCR | After Cancel, another scanned book waits for the abandoned reading |
 | F-030 | open | command line | ffmpeg reads the standard input of a shell loop as key presses |
@@ -70,6 +70,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-037 | open | normalizer (en) | English forms that are still read wrong |
 | F-038 | open | normalizer (fi) | Finnish forms that are still read wrong |
 | F-039 | open | developer tools | Voice pack and narration tools: weak checks |
+| F-040 | open | GUI | Rare window faults from the last review before the release |
+| F-041 | open | runner | A garbled clause of normal length is not noticed |
 
 ## Entries
 
@@ -448,33 +450,36 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-026: The Finnish Chatterbox audio length estimate is about a fifth too short
 
-- **Status:** open.
+- **Status:** fixed after 3.25.0. The rate now depends on the engine and the
+  language (`src/duration_estimate.py`).
 - **Found:** 2026-12-28, while measuring F-021.
-- **What:** `_CHARS_PER_SECOND_AUDIO["fi"]` is 20 characters per second for
-  every engine. A synthetic Finnish text measured 15.8 with the default
-  Chatterbox voice, so the length shown before a run is too short. The time
-  estimate is not affected: F-021 was measured against the same constant.
-- **Fix idea:** measure a second text and the other engines, then make the
-  rate depend on the engine.
+- **What:** one rate of 20 characters per second (English 22.5) was used for
+  every engine. Measured with two synthetic texts per language: Edge-TTS 13.8
+  and 15.6, Piper 14.2 and 18.7, Chatterbox 15.8 and 16.9. So the length
+  shown before a run was too short for every engine, by up to a third. The
+  speed factors were adjusted to match. The time estimate for Chatterbox gets
+  a little shorter, since far fewer chunks are made twice (F-027).
 
 ### F-027: A chapter of fewer than eight chunks can lose a sentence without a retry
 
-- **Status:** open.
+- **Status:** fixed after 3.25.0, in two parts.
 - **Found:** 2026-12-28, while checking synthesized audio by transcript.
 - **What:** in a two-chunk synthetic text the first chunk lost its last
   sentence at 0.0595 seconds per character. That is just above
-  `MIN_AUDIO_S_PER_CHAR` (0.058), and the relative sweep that would catch it
-  needs `MEDIAN_SWEEP_MIN_CHUNKS` (8) chunks in the chapter, so nothing was
-  retried or logged. Short chapters and short texts have only the absolute
-  floor.
-- **Also:** on 2026-12-29 a finished chunk had a garbled first clause at a
-  normal 0.064 seconds per character. No length check can see that. The same
-  text with ten fixed seeds gave one slightly wrong word in one take, and
-  bit-identical audio in 3.24.4 and on branch `fix/open-findings`, so it is
-  the sampling of the voice model and no regression.
-- **Fix idea:** use the whole book's median when a chapter is too short for
-  its own, and a stored median per voice when the whole text is. Needs
-  measured rates first, so that healthy fast chunks are not re-rolled.
+  `MIN_AUDIO_S_PER_CHAR` (0.058), and the relative sweep needed
+  `MEDIAN_SWEEP_MIN_CHUNKS` (8) chunks in the chapter, so nothing was retried.
+- **Cause:** the engine stops a voice that repeats a sound token, and a pause
+  between sentences repeats one too. `chatterbox-tts` 0.1.7 allows 2 in a row,
+  and the installer edits that to 10. A development install from source had 3.
+  Same chunks and seeds, first takes only: 19 of 39 Finnish and 9 of 36 English
+  chunks fell below the limit with 3, none with 10. The standard decoder cut
+  the same chunks short, so the fast decoder was not involved.
+- **Fix:** the runner sets the limit itself (`_let_pauses_pass`), so it no
+  longer depends on an edited file. A short chapter is compared with the
+  chapters before it, or with the usual rate of the voice
+  (`voice_rates.json`). A voice that is neither built in nor heard in a longer
+  conversion has only the absolute floor until then.
+- **Left:** F-041.
 
 ### F-028: Adapters trained with the old loss should be trained again
 
@@ -763,3 +768,15 @@ Status values: `open`, `fixed`, `dropped`.
     app until Windows gives up on it.
 - **Fix idea:** drop the retry when any run starts, check again after the
   question, and move the two slow reads to a thread.
+
+### F-041: A garbled clause of normal length is not noticed
+
+- **Status:** open. Was part of F-027.
+- **Found:** 2026-12-29.
+- **What:** a finished chunk had a garbled first clause at a normal 0.064
+  seconds per character. No length check can see that. The same text with ten
+  fixed seeds gave one slightly wrong word in one take, and bit-identical audio
+  in 3.24.4 and 3.25.0, so it is the sampling of the voice model and no
+  regression.
+- **Workaround:** `--takes` picks the take whose transcript matches best, where
+  faster-whisper is installed.

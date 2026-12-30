@@ -4,20 +4,15 @@ Pure Python, no GUI dependency. Used by the GUI to show rough ETAs
 before a synthesis run starts. Refined live once synthesis begins
 and real RTF measurements are available.
 
-Rationale for the numbers
--------------------------
-- Based on the v7 Finnish audiobook run and a 723-char English Route-B
-  reference clip (723 chars -> 32 s audio == ~22 chars/s in English with
-  Chatterbox).
-- Chatterbox RTF 1.7 on RTX 3080 Ti: a 6 460 character Finnish text took
-  187 s without the model load, re-rolls included, with fast decode on. The
-  table below estimates 323 s of audio for it, hence 1.7. (The real audio was
-  409 s, so the engine itself ran at about 2.2.)
-- Edge-TTS observed at around 2 minutes of wall time per hour of audio
-  in the parallel generator; single-threaded GUI calls are slower, so
-  we use RTF ~5.0 rather than the parallel ~10x.
-- No attempt to self-calibrate yet; these are rough estimates that get
-  refined by the live RTF stream once synthesis is actually running.
+Where the numbers come from
+---------------------------
+Measured on 2026-12-30 with two synthetic texts per language, a story and a
+set of instructions, of about 1500 to 1700 characters each. The length is that
+of the finished MP3, pauses included. The voices of one engine differ by up to
+8 percent, so these are the averages of the ones measured.
+
+No attempt to self-calibrate: once a run is going, the live numbers replace
+the estimate.
 """
 
 from __future__ import annotations
@@ -25,21 +20,22 @@ from __future__ import annotations
 from typing import Optional
 
 
-# Characters per second of spoken audio, by language.
-# Finnish is a bit slower than English because words are longer on
-# average (agglutinative morphology) but syllables are short.
+# Characters of the text per second of finished audio, by engine and language.
 _CHARS_PER_SECOND_AUDIO = {
-    "fi": 20.0,    # ~1200 chars/minute
-    "en": 22.5,    # ~1350 chars/minute
+    "edge": {"fi": 13.8, "en": 15.6},
+    "piper": {"fi": 14.2, "en": 18.7},
+    "chatterbox_grandmom": {"fi": 15.8, "en": 16.9},
 }
+# For the engines that were not measured.
+_CHARS_PER_SECOND_OTHER = {"fi": 14.5, "en": 16.5}
 
 # Real-time factor = audio_seconds / wall_seconds.
 # Higher RTF means faster than realtime synthesis.
 _ENGINE_RTF = {
-    "edge": 5.0,             # cloud, single-thread GUI call
-    "piper": 6.0,            # CPU, Finnish onnx model
-    "chatterbox_grandmom": 1.7,    # RTX 3080 Ti with fast decode
-    "voxcpm2": 1.0,          # GPU-dependent, rough
+    "edge": 7.0,             # cloud, single-thread GUI call
+    "piper": 9.0,            # CPU; about 20 on a fast desktop processor
+    "chatterbox_grandmom": 2.5,    # RTX 3080 Ti with fast decode
+    "voxcpm2": 1.4,          # GPU-dependent, rough
 }
 
 # When a GPU-only engine runs on CPU we multiply the wall-time estimate
@@ -49,15 +45,20 @@ _ENGINE_RTF = {
 _CPU_PENALTY = 20.0
 
 
-def estimate_audio_duration(char_count: int, language: str = "fi") -> float:
+def estimate_audio_duration(
+    char_count: int, language: str = "fi", engine_id: str = "",
+) -> float:
     """Estimate spoken audio duration in seconds for ``char_count`` characters.
 
-    Unknown language falls back to the Finnish rate.
+    Unknown language falls back to the Finnish rate, an unknown engine to the
+    average of the known ones.
     """
     if char_count <= 0:
         return 0.0
-    rate = _CHARS_PER_SECOND_AUDIO.get(language, _CHARS_PER_SECOND_AUDIO["fi"])
-    return char_count / rate
+    from src.tts_base import canonical_engine_id
+    rates = _CHARS_PER_SECOND_AUDIO.get(
+        canonical_engine_id(engine_id), _CHARS_PER_SECOND_OTHER)
+    return char_count / rates.get(language, rates["fi"])
 
 
 def estimate_wall_time(audio_seconds: float, engine_id: str, device: str = "cuda") -> float:
@@ -143,7 +144,7 @@ def estimate_job(
       - ``audio_human``: formatted audio duration
       - ``wall_human``: formatted wall time
     """
-    audio = estimate_audio_duration(char_count, language)
+    audio = estimate_audio_duration(char_count, language, engine_id)
     wall = estimate_wall_time(audio, engine_id, device)
     cps_synth = (char_count / wall) if wall > 0 else 0.0
     if speed > 0:

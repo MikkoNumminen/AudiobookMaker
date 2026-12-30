@@ -166,7 +166,7 @@ logging.getLogger("huggingface_hub.utils._http").addFilter(_HfTokenNagFilter())
 # <install>\_internal\scripts\; if an app update ever leaves a stale copy
 # behind, the stamp in the user's log is the diagnostic. Bump when editing
 # this file.
-RUNNER_BUILD = "2026-12-29.2"
+RUNNER_BUILD = "2026-12-30.1"
 
 # Make `src.*` importable when the script is run from anywhere. APPEND, do not
 # prepend: in a frozen install _REPO_ROOT is the app's _internal bundle dir,
@@ -286,6 +286,21 @@ MEDIAN_SWEEP_MAX_RETRIES = 3
 # bad rolls — the text or the voice is off, and re-rolling half a book
 # would burn hours to fix nothing. Sweep the worst offenders and say so.
 MEDIAN_SWEEP_MAX_FRACTION = 0.25
+
+# A chapter with fewer chunks than MEDIAN_SWEEP_MIN_CHUNKS is compared with
+# the chapters before it. At the start of a book, or in a short text, it is
+# compared with the rate the voice had in earlier conversions. Another text in
+# the same voice can differ by some percent. A healthy chunk that is judged
+# short costs a few seconds of re-rolls, and a cut-off one a sentence.
+VOICE_RATES_FILE = Path.home() / ".audiobookmaker" / "voice_rates.json"
+VOICE_RATES_KEPT = 100
+# The two built-in voices, measured on 2026-12-30 (docs/FINDINGS.md F-027).
+BUILT_IN_VOICE_RATES = {"fi": 0.0687, "en": 0.0620}
+
+# The engine stops when a sound token repeats, to end a voice that is stuck. A
+# pause between two sentences repeats a token too. With 3 in a row, 19 of 39
+# Finnish chunks and 9 of 36 English ones lost their end; with 10, none did.
+STOP_AFTER_REPEATS = 10
 
 # Minimum chunk size handed to the chunker: fold stray sub-60-char clauses
 # into a neighbor so the model never sees a fragment it would ramble on.
@@ -1385,6 +1400,41 @@ def _skip_chinese_segmenter() -> None:
         print(f"[tts] tokenizer not adjusted: {exc}", flush=True)
 
 
+def _let_pauses_pass() -> None:
+    """Make the engine stop after STOP_AFTER_REPEATS equal tokens, not sooner.
+
+    The number is fixed in the library: 2 in chatterbox-tts 0.1.7 and 3 in a
+    development version. The engine installer edits the file, but that edit is
+    skipped when the file looks different. Every version looks at
+    ``generated_tokens``, so that list is only shown when it is long enough.
+    """
+    try:
+        from chatterbox.models.t3.inference.alignment_stream_analyzer import (
+            AlignmentStreamAnalyzer,
+        )
+        original = AlignmentStreamAnalyzer.step
+    except (ImportError, AttributeError) as exc:
+        print(f"[warn] pauses may cut speech short: {exc}", flush=True)
+        return
+    if getattr(original, "lets_pauses_pass", False):
+        return
+
+    def step(self, logits, next_token=None):
+        if next_token is not None:
+            token = int(next_token.reshape(-1)[0]
+                        if hasattr(next_token, "reshape") else next_token)
+            last, count = getattr(self, "_same_token", (None, 0))
+            count = count + 1 if token == last else 1
+            self._same_token = (token, count)
+            self.generated_tokens = (
+                [token] * STOP_AFTER_REPEATS
+                if count >= STOP_AFTER_REPEATS else [])
+        return original(self, logits, next_token=None)
+
+    step.lets_pauses_pass = True
+    AlignmentStreamAnalyzer.step = step
+
+
 def _load_engine(device: str, ref_override: str | None, language: str = "fi",
                  voice_pack_dir: Path | None = None):
     """Load Chatterbox. Returns (engine, ref_wav_path).
@@ -1403,6 +1453,7 @@ def _load_engine(device: str, ref_override: str | None, language: str = "fi",
     from safetensors.torch import load_file
 
     _skip_chinese_segmenter()
+    _let_pauses_pass()
     print(f"[tts] loading ChatterboxMultilingualTTS on {device}...", flush=True)
     t0 = time.time()
     with _checkpoints_onto_current_gpu(device):
@@ -1821,6 +1872,73 @@ def _best_of_takes(engine, text: str, language: str, ref_wav_path,
     return best[3], best[4], total_dt, best[5], scores, -best[2]
 
 
+def _chunk_rates(chunks_dir, chunk_texts, keys, skip_keys=frozenset()):
+    """``(chunk_index, chars, audio_seconds)`` of every chunk big enough to
+    judge."""
+    rates: list[tuple[int, int, float]] = []
+    for chi, text in enumerate(chunk_texts):
+        if len(text) < MIN_AUDIO_RETRY_CHAR_FLOOR or keys[chi] in skip_keys:
+            continue
+        secs = _cached_audio_seconds(_chunk_cache_path(chunks_dir, keys[chi]))
+        if secs > 0:
+            rates.append((chi, len(text), secs))
+    return rates
+
+
+def _read_voice_rates() -> dict:
+    try:
+        rates = json.loads(VOICE_RATES_FILE.read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in rates.items()
+                if MIN_AUDIO_S_PER_CHAR < float(v) < MAX_AUDIO_S_PER_CHAR}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _voice_rate_name(voice_key: str, language: str) -> str:
+    return hashlib.sha256(
+        f"{language}\0{voice_key}".encode("utf-8")).hexdigest()[:32]
+
+
+def _remember_voice_rate(voice_key: str, language: str, book_rates) -> None:
+    """Keep the usual rate of this voice for the next short text."""
+    import statistics
+
+    if len(book_rates) < MEDIAN_SWEEP_MIN_CHUNKS:
+        return
+    rates, name = _read_voice_rates(), _voice_rate_name(voice_key, language)
+    rates.pop(name, None)  # the newest goes last
+    rates[name] = round(statistics.median(book_rates), 5)
+    part = VOICE_RATES_FILE.with_name(f"{VOICE_RATES_FILE.name}.{os.getpid()}.tmp")
+    try:
+        VOICE_RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        part.write_text(json.dumps(
+            dict(list(rates.items())[-VOICE_RATES_KEPT:]), indent=1),
+            encoding="utf-8")
+        os.replace(part, VOICE_RATES_FILE)
+    except OSError:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+
+
+def _known_voice_rate(args, voice_key: str) -> float:
+    """The usual rate of this voice in other texts, 0.0 when not known."""
+    stored = _read_voice_rates().get(_voice_rate_name(voice_key, args.language))
+    if stored:
+        return stored
+    if getattr(args, "voice_pack", None) or getattr(args, "ref_audio", None):
+        return 0.0
+    return BUILT_IN_VOICE_RATES.get(args.language, 0.0)
+
+
+def _reference_rate(book_rates, known: float) -> float:
+    """What to compare a short chapter with: the book so far, or the voice."""
+    import statistics
+
+    if len(book_rates) >= MEDIAN_SWEEP_MIN_CHUNKS:
+        return statistics.median(book_rates)
+    return known
+
+
 def _median_sweep_candidates(
     rates: list[tuple[int, int, float]],
 ) -> tuple[float, list[tuple[int, int, float]]]:
@@ -1884,6 +2002,7 @@ def _run_median_sweep(
     skip_keys=frozenset(),
     settled=frozenset(),
     on_settled=None,
+    reference: float = 0.0,
 ) -> int:
     """Re-roll chunks that are short relative to their chapter's median.
 
@@ -1901,26 +2020,29 @@ def _run_median_sweep(
     silence: they are not short takes, and another try belongs to the next
     run. ``settled`` are chunks an earlier run already tried to improve; they
     still count toward the median. ``on_settled`` is called with the key of
-    every chunk this call is done with.
+    every chunk this call is done with, which leaves out one whose re-rolls
+    broke down: the next run tries that again. ``reference`` is the rate to compare a
+    chapter with that has too few chunks for a median of its own; 0.0 means
+    that nothing is known, and then such a chapter is left alone.
 
     Returns:
         The number of chunks actually replaced.
     """
-    rates: list[tuple[int, int, float]] = []
-    for chi, text in enumerate(chunk_texts):
-        if len(text) < MIN_AUDIO_RETRY_CHAR_FLOOR or keys[chi] in skip_keys:
-            continue
-        secs = _cached_audio_seconds(_chunk_cache_path(chunks_dir, keys[chi]))
-        if secs > 0:
-            rates.append((chi, len(text), secs))
-
-    median, suspects = _median_sweep_candidates(rates)
+    rates = _chunk_rates(chunks_dir, chunk_texts, keys, skip_keys)
+    if len(rates) < MEDIAN_SWEEP_MIN_CHUNKS and reference > 0:
+        median, what = reference, "usual rate"
+        suspects = sorted(
+            (r for r in rates if r[2] / r[1] < median * MEDIAN_SWEEP_REL_FLOOR),
+            key=lambda r: r[2] / r[1])
+    else:
+        median, suspects = _median_sweep_candidates(rates)
+        what = "chapter median"
     suspects = [s for s in suspects if keys[s[0]] not in settled]
     if not suspects:
         return 0
 
     print(
-        f"[sweep] chapter median {median:.4f} s/char; "
+        f"[sweep] {what} {median:.4f} s/char; "
         f"{len(suspects)} chunk(s) below {MEDIAN_SWEEP_REL_FLOOR:.0%} of it",
         flush=True,
     )
@@ -1944,7 +2066,7 @@ def _run_median_sweep(
         )
 
         text = chunk_texts[chi]
-        best_secs, best_wav = secs, None
+        best_secs, best_wav, broke = secs, None, False
         for attempt in range(1, MEDIAN_SWEEP_MAX_RETRIES + 1):
             try:
                 wav_r, secs_r, _ = _generate_chunk_or_fail(
@@ -1953,7 +2075,8 @@ def _run_median_sweep(
             except _ChunkFailed as exc:
                 # The original take exists and is merely short; keep it.
                 print(f"[sweep] ch{pos:02d} chunk{chi:04d}: re-roll failed "
-                      f"({exc}); keeping the original", flush=True)
+                      f"({exc}); keeping the best take so far", flush=True)
+                broke = True
                 break
             rate_r = secs_r / max(1, chars)
             # Reject a rambler outright, then prefer whichever attempt sits
@@ -1965,6 +2088,8 @@ def _run_median_sweep(
             if best_secs / max(1, chars) >= median * MEDIAN_SWEEP_REL_FLOOR:
                 break
 
+        if broke and best_wav is None:
+            continue
         if best_wav is None:
             print(
                 f"[sweep] ch{pos:02d} chunk{chi:04d}: no better take in "
@@ -1978,7 +2103,7 @@ def _run_median_sweep(
 
         cache_path = _chunk_cache_path(chunks_dir, keys[chi])
         _save_chunk_wav(cache_path, best_wav, engine.sr)
-        if on_settled is not None:
+        if on_settled is not None and not broke:
             on_settled(keys[chi])
         replaced += 1
         print(
@@ -3734,6 +3859,9 @@ def _run() -> int:
     unrecorded_silence: list[Path] = []
     consecutive_failures = 0
     accepted_now: list[str] = []
+    # Seconds per character of every finished chunk so far.
+    book_rates: list[float] = []
+    known_rate = _known_voice_rate(args, voice_key)
 
     def _skip_chunk(exc: Exception | None, *, why: str = "") -> None:
         """Put silence where the current chunk failed, and say which one.
@@ -4041,7 +4169,10 @@ def _run() -> int:
                     settled=settled,
                     on_settled=lambda key: _record_accepted(
                         accepted_path, [key]),
+                    reference=_reference_rate(book_rates, known_rate),
                 )
+            book_rates.extend(secs / chars for _chi, chars, secs in _chunk_rates(
+                chunks_dir, chunks, keys, frozenset(k for *_r, k in skipped)))
 
             # Concat + trim + postprocess this chapter.
             if stop_flag["stop"]:
@@ -4131,6 +4262,7 @@ def _run() -> int:
         print("[signal] saved partial progress; exit 0", flush=True)
         _write_progress(progress_path, _progress_state(interrupted=True))
         return 0
+    _remember_voice_rate(voice_key, args.language, book_rates)
 
     # Full-book concatenation.
     if len(chapter_mp3_paths) > 1 and whole_document:

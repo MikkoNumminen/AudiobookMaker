@@ -113,6 +113,7 @@ def make_runner(tmp_path, monkeypatch):
         chapter_mp3.write_bytes(b"mp3")
         return [(chapter_mp3, 1000)]
 
+    monkeypatch.setattr(gca, "VOICE_RATES_FILE", tmp_path / "voice_rates.json")
     monkeypatch.setattr(gca, "_ensure_flow_token_clamp", lambda: None)
     monkeypatch.setattr(gca, "_resolve_device", lambda d: "cpu")
     monkeypatch.setattr(gca, "_wait_for_gpu_turn", lambda: None)

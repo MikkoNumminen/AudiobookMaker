@@ -34,6 +34,7 @@ for, so check there when a detail matters.
 | `last_job.json` | versions up to 3.24 | The single job of older versions. Still read. |
 | `update_pending.json` | `_write_pending_marker` | An update was started, and to which version. |
 | `update_result.json` | the update script | `{"running": true}`, then `{"exit_code": n}`. |
+| `voice_rates.json` | `_remember_voice_rate` in the runner | How fast each voice usually speaks. A short text is checked against it. Safe to delete. |
 | `logs/audiobookmaker.log` | `error_log` | Diagnostic log with three older copies. |
 
 A job that says `running` but whose lock nobody holds belongs to a process
