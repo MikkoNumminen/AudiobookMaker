@@ -73,6 +73,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-040 | open | GUI | Rare window faults from the last review before the release |
 | F-041 | open | runner | A garbled clause of normal length is not noticed |
 | F-042 | open | release build | Every release adds an empty line to the README |
+| F-043 | open | runner (fi) | The default Finnish voice sinks and turns hoarse within every chunk |
 
 ## Entries
 
@@ -791,3 +792,21 @@ Status values: `open`, `fixed`, `dropped`.
   and writes it back with `Set-Content`, which adds a line break. The README no
   longer has a version number in it, so that empty line is all the commit has.
 - **Fix idea:** write with `-NoNewline`, or drop the step.
+
+### F-043: The default Finnish voice sinks and turns hoarse within every chunk
+
+- **Status:** open, high. The cause is likely but not proven yet.
+- **Found:** 2026-12-31, by measuring finished chunks after listeners reported
+  unclear speech and a changing voice.
+- **What:** from the first to the last quarter of a chunk, the default Finnish
+  voice falls 2.0 semitones, gets 5.7 dB quieter and loses clarity (harmonics
+  to noise from 10.0 to 7.7). The next chunk starts high again, so the voice
+  goes up and down through the whole book. 74 % of 175 chunks fell more than
+  1.5 semitones. The default English voice falls 0.3 semitones and keeps its
+  clarity (50 chunks, same sampling settings).
+- **Likely cause:** the default Finnish reference clip is 8.3 seconds long and
+  does the same: 3.7 semitones down, 5.3 dB quieter, 8.9 to 5.7 in clarity. The
+  engine copies the course of the clip, not only the timbre.
+- **Next step:** the same sentences and seeds with steadier reference clips of
+  the same voice, and with other sampling settings. A new clip also needs a
+  listening test against the approved voice in `docs/finnish_grandmom.md`.
