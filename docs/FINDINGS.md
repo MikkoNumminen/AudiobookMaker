@@ -56,7 +56,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-023 | fixed | runner | A failed write of `.progress.json` ends the whole conversion |
 | F-024 | fixed | GUI | "One MP3 per chapter" in the GUI does not make one MP3 per chapter |
 | F-025 | open | auto-update | Smaller leftovers from the 2026-12-27 auto-update review |
-| F-026 | open | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
+| F-026 | fixed | time estimate | The Finnish Chatterbox audio length estimate is about a fifth too short |
 | F-027 | open | runner | A chapter of fewer than eight chunks can lose a sentence without a retry |
 | F-028 | open | voice packs | Adapters trained with the old loss should be trained again |
 | F-029 | open | OCR | After Cancel, another scanned book waits for the abandoned reading |
@@ -448,14 +448,15 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-026: The Finnish Chatterbox audio length estimate is about a fifth too short
 
-- **Status:** open.
+- **Status:** fixed after 3.25.0. The rate now depends on the engine and the
+  language (`src/duration_estimate.py`).
 - **Found:** 2026-12-28, while measuring F-021.
-- **What:** `_CHARS_PER_SECOND_AUDIO["fi"]` is 20 characters per second for
-  every engine. A synthetic Finnish text measured 15.8 with the default
-  Chatterbox voice, so the length shown before a run is too short. The time
-  estimate is not affected: F-021 was measured against the same constant.
-- **Fix idea:** measure a second text and the other engines, then make the
-  rate depend on the engine.
+- **What:** one rate of 20 characters per second (English 22.5) was used for
+  every engine. Measured with two synthetic texts per language: Edge-TTS 13.8
+  and 15.6, Piper 14.2 and 18.7, Chatterbox 15.8 and 16.9. So the length
+  shown before a run was too short for every engine, by up to a third. The
+  speed factors were adjusted to match. The time estimate for Chatterbox gets
+  a little shorter, since far fewer chunks are made twice (F-027).
 
 ### F-027: A chapter of fewer than eight chunks can lose a sentence without a retry
 
