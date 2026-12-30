@@ -72,6 +72,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-039 | open | developer tools | Voice pack and narration tools: weak checks |
 | F-040 | open | GUI | Rare window faults from the last review before the release |
 | F-041 | open | runner | A garbled clause of normal length is not noticed |
+| F-042 | open | release build | Every release adds an empty line to the README |
 
 ## Entries
 
@@ -450,7 +451,7 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-026: The Finnish Chatterbox audio length estimate is about a fifth too short
 
-- **Status:** fixed after 3.25.0. The rate now depends on the engine and the
+- **Status:** fixed in 3.25.1. The rate now depends on the engine and the
   language (`src/duration_estimate.py`).
 - **Found:** 2026-12-28, while measuring F-021.
 - **What:** one rate of 20 characters per second (English 22.5) was used for
@@ -462,7 +463,7 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-027: A chapter of fewer than eight chunks can lose a sentence without a retry
 
-- **Status:** fixed after 3.25.0, in two parts.
+- **Status:** fixed in 3.25.1, in two parts.
 - **Found:** 2026-12-28, while checking synthesized audio by transcript.
 - **What:** in a two-chunk synthetic text the first chunk lost its last
   sentence at 0.0595 seconds per character. That is just above
@@ -780,3 +781,13 @@ Status values: `open`, `fixed`, `dropped`.
   regression.
 - **Workaround:** `--takes` picks the take whose transcript matches best, where
   faster-whisper is installed.
+
+### F-042: Every release adds an empty line to the README
+
+- **Status:** open, cosmetic.
+- **Found:** 2026-12-31, after the 3.25.1 release.
+- **What:** the "Update README version links" step in
+  `.github/workflows/build-release.yml` reads the file with `Get-Content -Raw`
+  and writes it back with `Set-Content`, which adds a line break. The README no
+  longer has a version number in it, so that empty line is all the commit has.
+- **Fix idea:** write with `-NoNewline`, or drop the step.
