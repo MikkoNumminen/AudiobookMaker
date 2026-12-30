@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -98,3 +99,43 @@ def copy_into_place(source: str | Path, target: str | Path) -> None:
         move_into_place(part, target)
     finally:
         discard(part)
+
+
+def _short_path(folder: Path) -> str:
+    """The 8.3 name of *folder*, or its own name where Windows has none."""
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(folder), buffer, 1024)
+    return buffer.value if 0 < length < 1024 else str(folder)
+
+
+def ascii_folder(folder: Path) -> Path:
+    """*folder* under a name that programs limited to plain letters can open.
+
+    espeak-ng (Piper) ends the whole process when its data folder has an "ä"
+    in the path, as with a Windows user name. Tesseract 5.5.3 stops with an
+    error there, 5.5.6 does not. Where the folder has no plain short name, its
+    files are copied to a place that does not contain the user name.
+    """
+    if sys.platform != "win32" or str(folder).isascii():
+        return folder
+    short = _short_path(folder)
+    if short.isascii():
+        return Path(short)
+    files = [p for p in folder.rglob("*") if p.is_file()]
+    mark = f"{len(files)}-{sum(p.stat().st_size for p in files)}"
+    root = Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData") / "AudiobookMaker"
+    target = root / f"{folder.name}-{mark}"
+    if not target.is_dir():
+        fresh = root / f"copy-{uuid.uuid4().hex}"
+        try:
+            shutil.copytree(folder, fresh)
+            fresh.rename(target)
+        except OSError:  # no room, no rights, or another run was first
+            shutil.rmtree(fresh, ignore_errors=True)
+    if not (str(target).isascii() and target.is_dir()):
+        raise RuntimeError(
+            "These files cannot be read in a folder with letters such as "
+            f"\u00e4 or \u00f6 in its name: {folder}")
+    return target

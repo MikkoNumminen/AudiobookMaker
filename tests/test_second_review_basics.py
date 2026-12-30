@@ -6,10 +6,11 @@ import builtins
 import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
-from src import job_state, tts_piper
+from src import file_moves, job_state, ocr_path
 from src.synthesis_orchestrator import can_write_to
 from src.tts_chunking import read_text_file
 from src.tts_normalizer import normalize_text
@@ -86,9 +87,9 @@ def test_piper_data_gets_a_name_espeak_can_open(tmp_path, monkeypatch, short_nam
     (folder / "phontab").write_bytes(b"x")
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "ProgramData"))
     if not short_names:
-        monkeypatch.setattr(tts_piper, "_short_path", str)
+        monkeypatch.setattr(file_moves, "_short_path", str)
     for _ in range(2):
-        found = tts_piper._ascii_folder(folder)
+        found = file_moves.ascii_folder(folder)
         assert str(found).isascii()
         assert (found / "phontab").read_bytes() == b"x"
 
@@ -98,9 +99,31 @@ def test_piper_says_so_when_there_is_no_such_name(tmp_path, monkeypatch):
     folder = tmp_path / "P\u00e4ivi" / "espeak-ng-data"
     folder.mkdir(parents=True)
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "\u00c4"))
-    monkeypatch.setattr(tts_piper, "_short_path", str)
-    with pytest.raises(RuntimeError, match="Piper cannot read"):
-        tts_piper._ascii_folder(folder)
+    monkeypatch.setattr(file_moves, "_short_path", str)
+    with pytest.raises(RuntimeError, match="cannot be read in a folder"):
+        file_moves.ascii_folder(folder)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file names")
+@pytest.mark.parametrize("room_for_a_copy", [True, False])
+def test_tesseract_gets_a_plain_data_folder(tmp_path, monkeypatch, room_for_a_copy):
+    """Tesseract 5.5.3 stopped with an error on a data folder with an "\u00e4"."""
+    ocr = tmp_path / "P\u00e4ivi" / "ocr"
+    (ocr / "tessdata").mkdir(parents=True)
+    (ocr / "tesseract.exe").write_bytes(b"x")
+    (ocr / "tessdata" / "eng.traineddata").write_bytes(b"data")
+    monkeypatch.setattr(ocr_path, "_candidate_dirs", lambda: [str(ocr)])
+    monkeypatch.setattr(file_moves, "_short_path", str)
+    monkeypatch.setenv(
+        "PROGRAMDATA", str(tmp_path / ("ProgramData" if room_for_a_copy else "\u00c4")))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("TESSDATA_PREFIX", "elsewhere")
+
+    ocr_path.setup_ocr_path()
+
+    found = os.environ["TESSDATA_PREFIX"]
+    assert (Path(found) / "eng.traineddata").read_bytes() == b"data"
+    assert found.isascii() == room_for_a_copy  # else as it was: 5.5.6 manages
 
 
 def test_the_app_starts_when_the_save_folder_is_away(monkeypatch, tmp_path):

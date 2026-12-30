@@ -196,6 +196,11 @@ broken in every installed app up to 3.24.4, for three separate reasons:
 modules that ocrmypdf imports were excluded, Tesseract's DLLs were replaced
 by pygame's, and ocrmypdf's plugins were packed twice.
 
+The app is also checked from a folder with an `ä` in its name. Tesseract
+5.5.3 cannot read its data there and 5.5.6 can, so a build made at home may
+pass where the release build stops. `ascii_folder` in
+[file_moves.py](../src/file_moves.py) gives it a plain path.
+
 The `tessdata/configs/` subdirectory is non-obvious but load-bearing.
 Without it, ocrmypdf reaches 100% then crashes trying to parse empty
 `.hocr` output. The PR #26 smoke test caught this against a 32-page

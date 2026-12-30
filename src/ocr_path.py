@@ -26,6 +26,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from src.file_moves import ascii_folder
+
 logger = logging.getLogger(__name__)
 
 
@@ -144,4 +146,8 @@ def setup_ocr_path() -> None:
     # the variable for a Tesseract of their own.
     tessdata = get_tessdata_dir()
     if tessdata is not None:
+        try:
+            tessdata = str(ascii_folder(Path(tessdata)))
+        except RuntimeError as exc:  # newer versions of Tesseract manage
+            logger.warning("Tesseract may not find its data: %s", exc)
         os.environ["TESSDATA_PREFIX"] = tessdata

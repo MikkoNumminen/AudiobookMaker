@@ -17,8 +17,6 @@ from __future__ import annotations
 import os
 import tempfile
 import time
-import uuid
-import sys
 import shutil
 import urllib.error
 import urllib.request
@@ -26,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from src.file_moves import ascii_folder
 from src.tts_base import (
     EngineStatus,
     ProgressCallback,
@@ -472,50 +471,10 @@ def download_voice(
 _PIPER_IMPORT: Optional[tuple[bool, Optional[str]]] = None
 
 
-def _short_path(folder: Path) -> str:
-    """The 8.3 name of *folder*, or its own name where Windows has none."""
-    import ctypes
-
-    buffer = ctypes.create_unicode_buffer(1024)
-    length = ctypes.windll.kernel32.GetShortPathNameW(str(folder), buffer, 1024)
-    return buffer.value if 0 < length < 1024 else str(folder)
-
-
-def _ascii_folder(folder: Path) -> Path:
-    """*folder* under a name espeak-ng can open.
-
-    espeak-ng opens its data with the ANSI file functions, and when that fails
-    it ends the whole process: the app vanished at the first chunk when the
-    Windows user name had an "ä" in it. Where the folder has no plain short
-    name, its files are copied to a place that does not contain the user name.
-    """
-    if sys.platform != "win32" or str(folder).isascii():
-        return folder
-    short = _short_path(folder)
-    if short.isascii():
-        return Path(short)
-    files = [p for p in folder.rglob("*") if p.is_file()]
-    mark = f"{len(files)}-{sum(p.stat().st_size for p in files)}"
-    root = Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData") / "AudiobookMaker"
-    target = root / f"{folder.name}-{mark}"
-    if not target.is_dir():
-        fresh = root / f"copy-{uuid.uuid4().hex}"
-        try:
-            shutil.copytree(folder, fresh)
-            fresh.rename(target)
-        except OSError:  # no room, no rights, or another run was first
-            shutil.rmtree(fresh, ignore_errors=True)
-    if not (str(target).isascii() and target.is_dir()):
-        raise RuntimeError(
-            "Piper cannot read its files in a folder with letters such as "
-            f"\u00e4 or \u00f6 in its name: {folder}")
-    return target
-
-
 def _espeak_data_dir() -> Path:
     from piper.phonemize_espeak import ESPEAK_DATA_DIR
 
-    return _ascii_folder(Path(ESPEAK_DATA_DIR))
+    return ascii_folder(Path(ESPEAK_DATA_DIR))
 
 
 def _probe_piper_import() -> tuple[bool, Optional[str]]:
