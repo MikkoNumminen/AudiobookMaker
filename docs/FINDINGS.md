@@ -817,8 +817,9 @@ Status values: `open`, `fixed`, `dropped`.
 - **Repair that works by measurement:** taking the steady slope out of pitch
   (Praat overlap-add) and loudness after synthesis. Chunks falling more than 1.5
   semitones: 42 % to 2 %. With the steadier clip as well: 2 %, loudness fall
-  0.9 dB, clarity at the end 10.7. The transcripts of all 96 clips matched their
-  texts as well as before (0.990 with the current clip, 0.991 with both changes).
+  0.9 dB, clarity at the end 10.7. The transcripts of 96 clips match their texts
+  about as well as before: 0.990 to 0.988 with the current clip, and 0.990 to
+  0.991 with the steadier one.
 - **Limits:** the steadier clip measures a little less like the approved voice
   (0.90 against 0.94), and it was made from three of the test texts. Neither
   change has been judged by ear, and neither is in the app.
