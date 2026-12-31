@@ -73,6 +73,8 @@ Status values: `open`, `fixed`, `dropped`.
 | F-040 | open | GUI | Rare window faults from the last review before the release |
 | F-041 | open | runner | A garbled clause of normal length is not noticed |
 | F-042 | open | release build | Every release adds an empty line to the README |
+| F-043 | open | runner (fi) | The default Finnish voice sinks and turns hoarse within every chunk |
+| F-044 | open | runner (fi) | "Sh" at the start of a Finnish chunk is often garbled |
 
 ## Entries
 
@@ -791,3 +793,46 @@ Status values: `open`, `fixed`, `dropped`.
   and writes it back with `Set-Content`, which adds a line break. The README no
   longer has a version number in it, so that empty line is all the commit has.
 - **Fix idea:** write with `-NoNewline`, or drop the step.
+
+### F-043: The default Finnish voice sinks and turns hoarse within every chunk
+
+- **Status:** open, high. Cause tested, repair not in the app yet.
+- **Found:** 2026-12-31, by measuring finished chunks after listeners reported
+  unclear speech and a changing voice.
+- **What:** from the first to the last quarter of a chunk, the default Finnish
+  voice falls 2.0 semitones, gets 5.7 dB quieter and loses clarity (harmonics
+  to noise from 10.0 to 7.7). The next chunk starts high again, so the voice
+  goes up and down through the whole book. 74 % of 175 chunks fell more than
+  1.5 semitones. The default English voice falls 0.3 semitones and keeps its
+  clarity (50 chunks, same sampling settings).
+- **Cause:** two separate things, tested on 2026-12-31 with 48 texts, two seeds
+  and ten variants (65 clips long enough to measure in all of them).
+  - The pitch fall is not from the reference clip. The same clip with its pitch
+    slope taken out gave the same fall (1.3 against 1.4 semitones). Neither did
+    any other clip, temperature 0.3, CFG weight 0.5, repetition penalty 1.2 or
+    exaggeration 0.3 change it measurably.
+  - The hoarse end is partly from the reference clip. A clip joined from the
+    voice's own steadiest speech raised the clarity at the end of a chunk from
+    7.6 to 9.8, and the loudness fell 3.6 dB instead of 5.1.
+- **Repair that works by measurement:** taking the steady slope out of pitch
+  (Praat overlap-add) and loudness after synthesis. Chunks falling more than 1.5
+  semitones: 42 % to 2 %. With the steadier clip as well: 2 %, loudness fall
+  0.9 dB, clarity at the end 10.7. The transcripts of 96 clips match their texts
+  about as well as before: 0.990 to 0.988 with the current clip, and 0.990 to
+  0.991 with the steadier one.
+- **Limits:** the steadier clip measures a little less like the approved voice
+  (0.90 against 0.94), and it was made from three of the test texts. Neither
+  change has been judged by ear, and neither is in the app.
+- **Next step:** a listening test against the approved voice in
+  `docs/finnish_grandmom.md`. Then the repair in the runner, which needs a pitch
+  library that is not in the shipped engine environment, or the new clip, or both.
+
+### F-044: "Sh" at the start of a Finnish chunk is often garbled
+
+- **Status:** open. Related to F-041.
+- **Found:** 2026-12-31, in the test for F-043.
+- **What:** in two test texts that begin with "sh", the first word was
+  transcribed wrong in 12 of 42 clips, usually with an "h" or an extra syllable
+  in front. Over all texts the first word is wrong in 2.4 % of clips and the
+  words in the middle in 1.8 %, so the start of a chunk is not a problem as such.
+- **Next step:** test other respellings of the sound at the start of a chunk.
