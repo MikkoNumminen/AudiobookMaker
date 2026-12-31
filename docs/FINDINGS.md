@@ -807,6 +807,13 @@ Status values: `open`, `fixed`, `dropped`.
 - **Likely cause:** the default Finnish reference clip is 8.3 seconds long and
   does the same: 3.7 semitones down, 5.3 dB quieter, 8.9 to 5.7 in clarity. The
   engine copies the course of the clip, not only the timbre.
+- **Possible repair after synthesis:** taking only the steady slope out of the
+  pitch (Praat overlap-add) and the loudness, on 27 finished Finnish chunks:
+  pitch fall 2.2 to 0.4 semitones, chunks falling more than 1.5 semitones 70 %
+  to 15 %, loudness fall 5.2 to 1.3 dB. The end of a chunk stays hoarser than
+  its start. 11 of the chunks were transcribed before and after: 174 words both
+  times, with small spelling differences. Not judged by ear yet, and not in the
+  app.
 - **Next step:** the same sentences and seeds with steadier reference clips of
   the same voice, and with other sampling settings. A new clip also needs a
   listening test against the approved voice in `docs/finnish_grandmom.md`.
