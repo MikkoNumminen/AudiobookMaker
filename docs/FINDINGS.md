@@ -74,6 +74,7 @@ Status values: `open`, `fixed`, `dropped`.
 | F-041 | open | runner | A garbled clause of normal length is not noticed |
 | F-042 | open | release build | Every release adds an empty line to the README |
 | F-043 | open | runner (fi) | The default Finnish voice sinks and turns hoarse within every chunk |
+| F-044 | open | runner (fi) | "Sh" at the start of a Finnish chunk is often garbled |
 
 ## Entries
 
@@ -795,7 +796,7 @@ Status values: `open`, `fixed`, `dropped`.
 
 ### F-043: The default Finnish voice sinks and turns hoarse within every chunk
 
-- **Status:** open, high. The cause is likely but not proven yet.
+- **Status:** open, high. Cause tested, repair not in the app yet.
 - **Found:** 2026-12-31, by measuring finished chunks after listeners reported
   unclear speech and a changing voice.
 - **What:** from the first to the last quarter of a chunk, the default Finnish
@@ -804,16 +805,33 @@ Status values: `open`, `fixed`, `dropped`.
   goes up and down through the whole book. 74 % of 175 chunks fell more than
   1.5 semitones. The default English voice falls 0.3 semitones and keeps its
   clarity (50 chunks, same sampling settings).
-- **Likely cause:** the default Finnish reference clip is 8.3 seconds long and
-  does the same: 3.7 semitones down, 5.3 dB quieter, 8.9 to 5.7 in clarity. The
-  engine copies the course of the clip, not only the timbre.
-- **Possible repair after synthesis:** taking only the steady slope out of the
-  pitch (Praat overlap-add) and the loudness, on 27 finished Finnish chunks:
-  pitch fall 2.2 to 0.4 semitones, chunks falling more than 1.5 semitones 70 %
-  to 15 %, loudness fall 5.2 to 1.3 dB. The end of a chunk stays hoarser than
-  its start. 11 of the chunks were transcribed before and after: 174 words both
-  times, with small spelling differences. Not judged by ear yet, and not in the
-  app.
-- **Next step:** the same sentences and seeds with steadier reference clips of
-  the same voice, and with other sampling settings. A new clip also needs a
-  listening test against the approved voice in `docs/finnish_grandmom.md`.
+- **Cause:** two separate things, tested on 2026-12-31 with 48 texts, two seeds
+  and ten variants (65 clips long enough to measure in all of them).
+  - The pitch fall is not from the reference clip. The same clip with its pitch
+    slope taken out gave the same fall (1.3 against 1.4 semitones). Neither did
+    any other clip, temperature 0.3, CFG weight 0.5, repetition penalty 1.2 or
+    exaggeration 0.3 change it measurably.
+  - The hoarse end is partly from the reference clip. A clip joined from the
+    voice's own steadiest speech raised the clarity at the end of a chunk from
+    7.6 to 9.8, and the loudness fell 3.6 dB instead of 5.1.
+- **Repair that works by measurement:** taking the steady slope out of pitch
+  (Praat overlap-add) and loudness after synthesis. Chunks falling more than 1.5
+  semitones: 42 % to 2 %. With the steadier clip as well: 2 %, loudness fall
+  0.9 dB, clarity at the end 10.7. The transcripts of all 96 clips matched their
+  texts as well as before (0.990 with the current clip, 0.991 with both changes).
+- **Limits:** the steadier clip measures a little less like the approved voice
+  (0.90 against 0.94), and it was made from three of the test texts. Neither
+  change has been judged by ear, and neither is in the app.
+- **Next step:** a listening test against the approved voice in
+  `docs/finnish_grandmom.md`. Then the repair in the runner, which needs a pitch
+  library that is not in the shipped engine environment, or the new clip, or both.
+
+### F-044: "Sh" at the start of a Finnish chunk is often garbled
+
+- **Status:** open. Related to F-041.
+- **Found:** 2026-12-31, in the test for F-043.
+- **What:** in two test texts that begin with "sh", the first word was
+  transcribed wrong in 12 of 42 clips, usually with an "h" or an extra syllable
+  in front. Over all texts the first word is wrong in 2.4 % of clips and the
+  words in the middle in 1.8 %, so the start of a chunk is not a problem as such.
+- **Next step:** test other respellings of the sound at the start of a chunk.
